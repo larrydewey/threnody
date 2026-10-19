@@ -693,6 +693,8 @@ object Threnody {
                 when (cmd.substringBefore(' ')) {
                     "keepalive" -> arg.toUIntOrNull()?.let { node.setStandbyKeepalive(it) }
                     "warm" -> forceWarm = when (arg) { "on" -> true; "off" -> false; else -> null }
+                    "contacts" -> for (c in node.contacts()) say("* contact ${c.fingerprint} ${c.name ?: "-"}")
+                    "forget" -> try { node.deleteConversation(arg) } catch (e: Exception) { say("! forget: ${e.message}") }
                 }
                 updateStandby()
                 say("* debug: $cmd")
