@@ -39,8 +39,13 @@ final class PrefsTests: TempDirTestCase {
         for key in Prefs.protective {
             XCTAssertTrue(Prefs.flag(key), key)
         }
-        XCTAssertEqual(Prefs.protective.count, 8)
-        XCTAssertTrue(Prefs.protective.contains(Prefs.pace), "hiding when you send is a protection")
+        XCTAssertEqual(Prefs.protective.count, 7)
+        // Hiding when you send is off until turned on: it made every
+        // message wait for a cover tick.
+        XCTAssertFalse(Prefs.protective.contains(Prefs.pace))
+        XCTAssertFalse(Prefs.flag(Prefs.pace))
+        Prefs.setFlag(Prefs.pace, true)
+        XCTAssertTrue(Prefs.flag(Prefs.pace))
         XCTAssertNil(Prefs.number(Prefs.timer))
         Prefs.setFlag(Prefs.cover, false)
         Prefs.reset()
