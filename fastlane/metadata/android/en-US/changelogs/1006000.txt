@@ -1,0 +1,5 @@
+- Voice messages: slide up to lock, then play back, delete or send the recording. Nothing sends until you tap Send.
+- Faster sending: "Hide when I send" is now off by default, so messages and voice notes go at once, even over a VPN. Turn it back on in settings.
+- Secrets in cards can be kept for good, and you can keep the secrets you send.
+- Calls: optionally show or say who's calling while the phone is unlocked.
+- Save to Downloads now works for albums and for files you sent.
