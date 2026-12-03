@@ -1,0 +1,2 @@
+- Downloaded files now go to Downloads/Threnody. Large ones used to stay inside the app. Photos, voice and video messages, and sensitive or disappearing files still stay private.
+- Tap the arrow or the file name to start a download.
