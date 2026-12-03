@@ -811,8 +811,18 @@ object Threnody {
                             disappearing { node.history(e.peer, 1u) })
                     }
                 }
-                is NodeEvent.TransferChanged -> if (e.state is TransferState.Failed || e.state is TransferState.NoSpace) {
-                    say("* download from ${short(e.peer)}: ${e.state}")
+                is NodeEvent.TransferChanged -> {
+                    if (e.state is TransferState.Failed || e.state is TransferState.NoSpace) {
+                        say("* download from ${short(e.peer)}: ${e.state}")
+                    }
+                    if (persona == null && e.state is TransferState.Done) {
+                        // Chats hear it is done once it is where it belongs.
+                        Threading.io {
+                            toDownloads(ctx, node, e.peer, e.id)
+                            for (l in listeners) l(e)
+                        }
+                        continue
+                    }
                 }
                 is NodeEvent.GroupMessage -> {
                     say("* group ${e.group.take(6)}: message from ${short(e.from)} (${e.text.length} chars)")
@@ -979,6 +989,32 @@ object Threnody {
     fun nameOf(node: ThrenodyNode, fp: String): String = when (fp) {
         node.deviceFingerprint() -> "You"
         else -> node.contacts().firstOrNull { it.fingerprint == fp }?.name ?: short(fp)
+    }
+
+    /**
+     * Moves a finished download (a file too large for one message) to
+     * Downloads/Threnody, where [keep] puts smaller ones. The node sealed it
+     * into the private folder; photos, clips and files that are sensitive or
+     * disappear stay there. If it can't be copied it stays there too, and
+     * says so.
+     */
+    private fun toDownloads(ctx: Context, node: ThrenodyNode, peer: String, id: ULong) {
+        try {
+            val f = node.finishedDownload(peer, id) ?: return
+            val to = Media.copyToDownloads(ctx, f.location, f.name)
+            if (to == null) {
+                if (!wiping) android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(ctx, "Couldn't save ${f.name} to Downloads. It's still in the chat.",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+                return
+            }
+            if (node.moveFile(peer, f.location, to.toString())) Media.forget(ctx, f.location)
+            // Its message was deleted meanwhile: the copy goes too.
+            else ctx.contentResolver.delete(to, null, null)
+        } catch (e: Exception) {
+            say("! moving a download to Downloads: ${e.message}")
+        }
     }
 
     /** Saves a received file to Downloads/Threnody; null if that fails. */

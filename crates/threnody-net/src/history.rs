@@ -1576,6 +1576,15 @@ impl Node {
             .map_err(NetError::from)
     }
 
+    /// The app moved the file `conv` keeps at `from` to `to`. Returns
+    /// whether a message there names it.
+    pub fn move_file(&self, conv: ConversationId, from: &str, to: &str) -> Result<bool> {
+        self.shared
+            .home
+            .move_file_location(self.identity_ref(), conv, from, to, now_ms())
+            .map_err(NetError::from)
+    }
+
     /// Searches one conversation, or all of them (`None`), for `query`;
     /// at most `limit` hits, newest first.
     pub fn search(

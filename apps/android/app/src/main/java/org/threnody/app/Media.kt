@@ -247,8 +247,12 @@ object Media {
      * messages and any app can read them, so this happens only when the
      * user asks for it.
      */
-    fun saveToDownloads(ctx: Context, location: String, name: String): Boolean {
-        if (Threnody.wiping) return false
+    fun saveToDownloads(ctx: Context, location: String, name: String): Boolean =
+        copyToDownloads(ctx, location, name) != null
+
+    /** [saveToDownloads], returning where the copy is; null if it couldn't be made. */
+    fun copyToDownloads(ctx: Context, location: String, name: String): Uri? {
+        if (Threnody.wiping) return null
         val r = ctx.contentResolver
         val values = android.content.ContentValues().apply {
             // Strip any path the sender put in the name.
@@ -262,7 +266,7 @@ object Media {
         } catch (e: Exception) {
             Threnody.say("! saving $name to Downloads: ${e.message}")
             null
-        } ?: return false
+        } ?: return null
         val ok = try {
             r.openOutputStream(out)?.use { sink ->
                 val sealed = sealedPath(location)
@@ -285,22 +289,22 @@ object Media {
                     (input ?: throw java.io.IOException("unreadable")).use { it.copyTo(sink) }
                 }
                 true
-            } ?: false
+            } ?: throw java.io.IOException("couldn't write there")
+            // Only now do other apps see it: if this fails, it isn't saved.
+            r.update(out, android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+            }, null, null)
+            true
         } catch (e: Exception) {
             Threnody.say("! saving $name to Downloads: ${e.message}")
             false
         }
+        if (ok) return out
         try {
-            if (ok) {
-                r.update(out, android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
-                }, null, null)
-            } else {
-                r.delete(out, null, null)
-            }
+            r.delete(out, null, null)
         } catch (_: Exception) {
         }
-        return ok
+        return null
     }
 
     /** How much of a sealed file [saveToDownloads] decrypts at a time. */

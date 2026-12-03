@@ -2554,9 +2554,8 @@ impl ChatView {
     /// row says so; once it is here, the chat shows the file.
     pub fn offer_changed(self: &Rc<Self>, id: u64, s: TransferState) {
         if s == TransferState::Done {
-            if self.offered.borrow().iter().any(|o| o.0 == id) {
-                self.reload();
-            }
+            // Even if it no longer shows as offered: it moved to Downloads.
+            self.reload();
             return;
         }
         for (i, label, button, size) in self.offered.borrow().iter() {

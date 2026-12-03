@@ -1350,10 +1350,7 @@ impl Core {
         let written = if persona.is_some() || how.privately(name) {
             write_sealed(&self.main, &self.media_dir(persona), name, data)
         } else {
-            let dir = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads)
-                .unwrap_or_else(|| self.home.join("downloads"))
-                .join("Threnody");
-            write_new(&dir, name, data)
+            write_new(&self.downloads(), name, data)
         };
         match written {
             Ok(path) => Some(path.display().to_string()),
@@ -1361,6 +1358,22 @@ impl Core {
                 self.say(format!("! saving {name}: {e}"));
                 None
             }
+        }
+    }
+
+    /// Where received files go that other applications may read.
+    fn downloads(&self) -> PathBuf {
+        gtk::glib::user_special_dir(gtk::glib::UserDirectory::Downloads)
+            .unwrap_or_else(|| self.home.join("downloads"))
+            .join("Threnody")
+    }
+
+    /// Moves a finished download (a file too large for one message) to
+    /// Downloads/Threnody, where [`Core::keep`] puts smaller ones. If that
+    /// fails it stays where the node sealed it.
+    fn to_downloads(&self, node: &ThrenodyNode, peer: &str, id: u64) {
+        if let Err(e) = move_download(node, &self.downloads(), peer, id) {
+            self.say(format!("! moving a download to Downloads: {e}"));
         }
     }
 
@@ -1423,6 +1436,25 @@ impl Core {
                         continue;
                     };
                     let Some(core) = core.upgrade() else { return };
+                    if let NodeEvent::TransferChanged {
+                        peer,
+                        id,
+                        state: threnody_ffi::TransferState::Done,
+                    } = &e
+                        && persona.is_none()
+                    {
+                        // The window hears it is done once it is where it
+                        // belongs.
+                        let (node, peer, id) = (node.clone(), peer.clone(), *id);
+                        std::thread::spawn(move || {
+                            core.to_downloads(&node, &peer, id);
+                            let _ = core.ui.send_blocking(UiEvent::Node {
+                                persona: None,
+                                event: e,
+                            });
+                        });
+                        continue;
+                    }
                     let e = core.handle(&node, persona.as_deref(), e);
                     let _ = core.ui.send_blocking(UiEvent::Node {
                         persona: persona.clone(),
@@ -2024,6 +2056,42 @@ fn write_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Moves the file `peer` offered as message `id`, now downloaded and
+/// sealed, into `dir`, plain, if it belongs there; where it went.
+fn move_download(
+    node: &ThrenodyNode,
+    dir: &Path,
+    peer: &str,
+    id: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    let other = |e: threnody_ffi::ThrenodyError| std::io::Error::other(e.to_string());
+    let Some(f) = node.finished_download(peer.to_owned(), id).map_err(other)? else {
+        return Ok(None);
+    };
+    if WIPING.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir)?;
+    // The empty file holds the name; it goes if it can't be filled.
+    let (path, _) = create_free(dir, &f.name, 0o666)?;
+    let to = path.display().to_string();
+    let moved = node
+        .open_media_file(f.location.clone(), to.clone())
+        .and_then(|()| node.move_file(peer.to_owned(), f.location.clone(), to));
+    match moved {
+        Ok(true) => {
+            let _ = std::fs::remove_file(&f.location);
+            Ok(Some(path))
+        }
+        // Its message was deleted meanwhile: the copy goes too.
+        Ok(false) => std::fs::remove_file(&path).map(|()| None),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            Err(other(e))
+        }
+    }
+}
+
 /// Seals `data` (under `node`'s identity: the main one's) into a new file
 /// in `dir` (made 0700) named `name`, or numbered if that is taken; 0600.
 fn write_sealed(
@@ -2597,7 +2665,21 @@ mod tests {
         );
         assert!(store.free_space().is_some_and(|f| f > 0));
 
-        // Sent on from where it is kept, sealed: read through the node.
+        // It then moves to Downloads, as a small file would go there.
+        let down = dir.join("downloads");
+        let moved = move_download(&bob, &down, &alice_fp, id).unwrap().unwrap();
+        assert_eq!(moved, down.join("data.bin"));
+        assert_eq!(std::fs::read(&moved).unwrap(), data);
+        assert!(!kept_path.exists(), "only one copy stays");
+        let kept = bob.history(alice_fp.clone(), 1).unwrap()[0]
+            .file
+            .clone()
+            .unwrap()
+            .location
+            .unwrap();
+        assert_eq!(kept, moved.display().to_string());
+
+        // Sent on from where it is now: read through the node.
         bob.send_file_at(alice_fp.clone(), "again.bin".into(), kept, options())
             .unwrap();
         let NodeEvent::FileOffered { id, .. } =

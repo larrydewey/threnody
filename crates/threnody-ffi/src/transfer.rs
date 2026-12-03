@@ -78,6 +78,15 @@ impl From<threnody_net::TransferState> for TransferState {
     }
 }
 
+/// A finished download that belongs in Downloads, as `finished_download`
+/// finds it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FinishedDownload {
+    pub name: String,
+    /// Where it is kept now, sealed.
+    pub location: String,
+}
+
 /// The app's [`LargeFileStore`] as the node's, sealing received files
 /// under `key` as the app seals received media.
 struct AppLarge {
@@ -121,6 +130,38 @@ impl ThrenodyNode {
 
 #[uniffi::export]
 impl ThrenodyNode {
+    /// The file `peer` offered as message `id`, once downloaded, if it
+    /// belongs in Downloads as a small file does: not a photo, a voice or
+    /// video message, or one that is sensitive or disappears. Those stay
+    /// private, with their message. Copy it there, then say so with
+    /// `move_file`. Reads the whole history: call off the main thread.
+    pub fn finished_download(&self, peer: String, id: u64) -> Result<Option<FinishedDownload>> {
+        let h = self.node.history(self.conv_of(&peer)?).map_err(fail)?;
+        Ok(h.entries()
+            .iter()
+            .rev()
+            .filter(|e| !e.outgoing && e.remote_id == id && e.expires_at_ms.is_none())
+            .find_map(|e| e.file.as_ref())
+            .filter(|f| {
+                !f.sensitive && f.clip.is_none() && !threnody_core::media::looks_like_image(&f.name)
+            })
+            .and_then(|f| {
+                Some(FinishedDownload {
+                    name: f.name.clone(),
+                    location: f.location.clone()?,
+                })
+            }))
+    }
+
+    /// Records that the app moved the file kept at `from`, in the chat
+    /// with `peer`, to `to`. Returns whether a message there names it: if
+    /// none does, it was deleted meanwhile.
+    pub fn move_file(&self, peer: String, from: String, to: String) -> Result<bool> {
+        self.node
+            .move_file(self.conv_of(&peer)?, &from, &to)
+            .map_err(fail)
+    }
+
     /// Where this device keeps files too large for one message, so it can
     /// send them by location and download offered ones. Received files
     /// are sealed under this node's identity, as `seal_media` seals them:
