@@ -1980,6 +1980,31 @@ impl Home {
         Ok(true)
     }
 
+    /// Records that the file conversation `c` keeps at `from` is now at
+    /// `to`. Returns whether any entry named it.
+    pub fn move_file_location(
+        &self,
+        identity: &Identity,
+        c: ConversationId,
+        from: &str,
+        to: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let _lock = history_lock();
+        let mut h = self.load_history(identity, c, now_ms)?;
+        let mut moved = false;
+        for f in h.entries.iter_mut().filter_map(|e| e.file.as_mut()) {
+            if f.location.as_deref() == Some(from) {
+                f.location = Some(to.to_owned());
+                moved = true;
+            }
+        }
+        if moved {
+            self.save_history(identity, c, &h)?;
+        }
+        Ok(moved)
+    }
+
     /// The newest entry recording the file `r` names. Expired entries are
     /// pruned on load, so they are never found.
     pub fn find_file(
@@ -3056,6 +3081,30 @@ mod tests {
                 .set_file_location(&id, c, &other, "/m/c.png", 6)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn move_file_location_follows_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let id = Identity::generate();
+        let c = ConversationId::Peer([4; 32]);
+        let e = photo(2, 10, "a.bin", 5);
+        let r = file_ref(&e).unwrap();
+        home.append_history(&id, c, e, 2).unwrap();
+        assert!(home.set_file_location(&id, c, &r, "/m/a.bin", 3).unwrap());
+        assert!(
+            !home
+                .move_file_location(&id, c, "/m/b.bin", "/d/b.bin", 4)
+                .unwrap()
+        );
+        assert!(
+            home.move_file_location(&id, c, "/m/a.bin", "/d/a.bin", 4)
+                .unwrap()
+        );
+        let found = home.find_file(&id, c, &r, 5).unwrap().unwrap();
+        assert_eq!(found.file.unwrap().location.as_deref(), Some("/d/a.bin"));
+        assert_eq!(home.file_locations(&id, 5).unwrap(), ["/d/a.bin"]);
     }
 
     #[test]

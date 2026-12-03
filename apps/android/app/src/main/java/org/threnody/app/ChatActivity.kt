@@ -2281,7 +2281,6 @@ class ChatActivity : Activity() {
                     setTypeface(typeface, Typeface.BOLD)
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                    if (uri != null) setOnClickListener { open(uri) }
                 })
                 if (f.location == null) missingText(f, r.entry)?.let { t ->
                     names.addView(TextView(this).apply {
@@ -2296,11 +2295,17 @@ class ChatActivity : Activity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, dp(2), 0, dp(4))
-                    addView(iconTile(if (f.location == null) R.drawable.ic_download else R.drawable.ic_file, 44, fg, withAlpha(fg, 0x2A)))
+                    val tile = iconTile(if (f.location == null) R.drawable.ic_download else R.drawable.ic_file, 44, fg, withAlpha(fg, 0x2A))
+                    addView(tile)
                     addView(names, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(Design.md) })
-                    if (uri != null) setOnClickListener { open(uri) }
                     // The tile and name fetch it too, as its status line does.
-                    else names.getChildAt(1)?.let { status -> setOnClickListener { status.performClick() } }
+                    // The bubble's long press makes them take touches, so
+                    // they have to answer taps themselves.
+                    val status = names.getChildAt(1)
+                    val tap = if (uri != null) View.OnClickListener { open(uri) }
+                    else if (status != null) View.OnClickListener { status.performClick() }
+                    else null
+                    if (tap != null) for (v in listOf(this, tile, names.getChildAt(0))) v.setOnClickListener(tap)
                 })
                 if (f.location == null) offerImage(f, r.entry)?.let { body.addView(it) }
             }
