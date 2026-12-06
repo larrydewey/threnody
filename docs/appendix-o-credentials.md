@@ -24,6 +24,13 @@ issuer_id = KDF("… issuer id", identity, le32(generation), bbs_pk, mldsa_pk)  
 
 Decoding an issuer key verifies both signatures. Pinning `issuer_id` (as a directory link does, Appendix P) pins the ML-DSA key with it.
 
+**One key between peers.** Every presentation shows `issuer_id`, and an identity can sign an issuer key of any generation, or any number of bundles of its own making. An issuer that gave each holder a key of its own would recognise every presentation as that holder's, and verifiers comparing notes could link a holder's presentations. So peer credentials always use generation 0, and each side holds an issuer to the first key it showed:
+
+- A holder refuses (declines, telling its user why) an offer whose key isn't generation 0, or isn't the key that issuer showed it before, in an earlier offer or a credential it holds. It never presents a credential under such a key.
+- A verifier refuses a presentation under such a key: not generation 0, or not the key that issuer showed it before, in an earlier presentation or a credential the verifier holds itself.
+
+Each remembers up to 1024 issuers' keys (the oldest are forgotten first), in its encrypted `credential-issuers` state. Honest issuers derive their key from their seed, so it never changes. Relay directories (Appendix P) are pinned by their link instead and may use other generations.
+
 ## Credentials
 
 ```
@@ -32,7 +39,7 @@ attribute = [ key tstr, value tstr ]            one BBS message each; ≤ 16, li
 committed = [ link_secret (32) ]                hidden from the issuer, with one pseudonym secret
 ```
 
-`expires_day` counts days since 1970-01-01 (UTC). A credential is valid through the end of that day.
+`expires_day` counts days since 1970-01-01 (UTC). A credential is valid through the end of that day. Every presentation shows it, so an expiry of "a year from today" would tell the issuer on which day, and so to whom, it issued the credential being presented. Since 2.0.0, peer credentials are offered through the last day of the month the asked-for expiry falls in. Holders still accept other days, as older issuers chose them, and apps show the date with the offer.
 
 ## Issuance
 
@@ -87,7 +94,7 @@ CredMsg = { 0: op, 1: id u64, ? 2: issuer key, ? 3: schema, ? 4: [* attribute], 
 op: 1 offer, 2 request, 3 issued, 4 decline, 5 ask, 6 proof
 ```
 
-- **Issuing.** The issuer offers (1), naming itself. An offer whose key isn't the sender's own is ignored. The holder's user accepts, and the holder sends a request with its commitment (2). The issuer issues (3) only for an offer it made to that peer. The holder keeps the credential only if its schema, attributes and expiry are exactly those of the offer its user accepted: every presentation shows the expiry and the number of attributes, so an issuer that signed something else could tell that holder's presentations apart.
+- **Issuing.** The issuer offers (1), naming itself. An offer whose key isn't the sender's own is ignored. The holder's user accepts, and the holder sends a request with its commitment (2). The issuer issues (3) only for an offer it made to that peer. The offer's key must be the issuer's one peer key (see [One key between peers](#issuer-keys)). The holder keeps the credential only if its schema, attributes and expiry are exactly those of the offer its user accepted: every presentation shows the expiry and the number of attributes, so an issuer that signed something else could tell that holder's presentations apart.
 - **Proving.** A verifier asks (5) for keys of a schema, with a nonce. The holder's user chooses a credential, and the holder shows the asked-for keys among those the user allows (6). Keys nobody asked for are never shown. The verifier refuses a proof showing more, or of another schema.
 - Either side may decline (4). Every step that gives something away waits for the user. Apps show who issued a credential and when it expires.
 - **Who may ask.** Offers and asks wait for the user only from a peer whose messages the user has accepted (a stranger's land among message requests, Appendix C), at most 8 of each from one peer and 64 of each in all. Anything else is declined (4) at once, so the sender learns of it rather than waiting.
@@ -96,5 +103,5 @@ op: 1 offer, 2 request, 3 issued, 4 decline, 5 ask, 6 proof
 
 - **Post-quantum.** Issuer keys, issuance receipts and the sessions credentials travel in are post-quantum (X-Wing and ML-DSA). BBS proofs are not. An adversary able to break discrete logarithms in BLS12-381 could forge a presentation. Unlinkability is perfect, so recorded presentations stay unlinkable even then. There is no standardised post-quantum anonymous credential to use instead.
 - **Sharing.** A holder can't hand a presentation to someone else (it is bound to the session). It could still share its whole credential and secrets, as with any bearer credential.
-- **Issuers know what they issued**, and to whom. They can't recognise its presentations.
+- **Issuers know what they issued**, and to whom. They can't recognise its presentations, provided every holder has the same key and expiry from them. A holder sees only the key it was offered, so an issuer could still make up a second generation-0 key for one holder without that holder noticing; any verifier that has seen the other key refuses that holder's presentations, which exposes it. An issuer could also give one holder an unusual expiry, which the holder's app shows with the offer.
 - **Not audited.** `zkryptium` follows IETF drafts and has not been audited. Threnody checks every size before passing network bytes to it, and contains any panic it raises as a failed verification. The mutation tests (`robustness.rs`) and the `credential` fuzz target exercise these paths.

@@ -95,6 +95,49 @@ pub fn day(now_ms: u64) -> u32 {
     u32::try_from(now_ms / 86_400_000).unwrap_or(u32::MAX)
 }
 
+/// The generation of every issuer key used between peers (Appendix O).
+/// An identity can sign an issuer key of any generation, and every one has
+/// its own `issuer_id`, which every presentation shows: an issuer that gave
+/// each holder a key of its own would recognise their presentations, and
+/// verifiers comparing notes could link them. So peer credentials have one
+/// key per issuer, of this generation, and holders and verifiers refuse
+/// others. (Relay directories pin their keys by id instead, Appendix P.)
+pub const PEER_ISSUER_GENERATION: u32 = 0;
+
+/// The civil date (UTC) of `day` (days since 1970): year, month 1..=12,
+/// day of the month 1..=31.
+pub fn date(day: u32) -> (i64, u32, u32) {
+    // H. Hinnant, "chrono-compatible low-level date algorithms", in a
+    // 400-year era starting on 1 March.
+    let z = i64::from(day) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    // Both are in range by construction (1..=31, 1..=12).
+    (y, m as u32, d as u32)
+}
+
+/// The last day (days since 1970, UTC) of the month `day` falls in. Peer
+/// credentials expire at the end of a month: every presentation shows the
+/// expiry, and a day picked as "a year from today" would tell the issuer
+/// which day the credential was issued, and so to whom.
+pub fn end_of_month(day: u32) -> u32 {
+    let (y, m, d) = date(day);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let len = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day.saturating_add(len - d)
+}
+
 // ----- Issuer keys -----
 
 /// An issuer's public key bundle: its BBS key and an ML-DSA key, both
@@ -1233,6 +1276,33 @@ impl RelayToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn months_end_where_the_calendar_says() {
+        // 1970-01-01, 1970-02-01, 2000-02-15 (leap), 2024-02-10 (leap),
+        // 2025-02-10, 2025-12-31.
+        assert_eq!(end_of_month(0), 30);
+        assert_eq!(end_of_month(31), 58);
+        assert_eq!(end_of_month(11_002), 11_016);
+        assert_eq!(end_of_month(19_763), 19_782);
+        assert_eq!(end_of_month(20_129), 20_147);
+        assert_eq!(end_of_month(20_453), 20_453);
+        assert_eq!(end_of_month(u32::MAX), u32::MAX);
+        assert_eq!(date(0), (1970, 1, 1));
+        assert_eq!(date(11_016), (2000, 2, 29));
+        assert_eq!(date(20_453), (2025, 12, 31));
+        // Every day ends its month 0..=30 days later, on a day after which
+        // a month of 28 to 31 days starts.
+        let mut d = 0;
+        while d < 200_000 {
+            let end = end_of_month(d);
+            assert!(end >= d && end - d <= 30);
+            assert_eq!(end_of_month(end), end);
+            let next = end_of_month(end + 1) - end;
+            assert!((28..=31).contains(&next), "{d}");
+            d += 1;
+        }
+    }
 
     fn attrs() -> Profile {
         vec![

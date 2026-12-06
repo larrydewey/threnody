@@ -1202,11 +1202,11 @@ impl Ui {
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
                     say!(
-                        "  {}. {} from {} (expires day {}): {}",
+                        "  {}. {} from {} (valid through {}): {}",
                         i + 1,
                         c.schema,
                         c.issuer,
-                        c.expires_day,
+                        expiry(c.expires_day),
                         attrs.join(", ")
                     );
                 }
@@ -1243,10 +1243,11 @@ impl Ui {
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
                     say!(
-                        "  {:x}  {} from {}: {}",
+                        "  {:x}  {} from {} (valid through {}): {}",
                         o.id,
                         o.schema,
                         self.name(&o.peer),
+                        expiry(o.expires_day),
                         attrs.join(", ")
                     );
                 }
@@ -1637,11 +1638,21 @@ impl Ui {
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
+                // Every proof shows the expiry: one that isn't the end of
+                // a month, as issuers since 2.0 choose, may set us apart.
+                let own =
+                    threnody_core::credential::end_of_month(offer.expires_day) != offer.expires_day;
                 say!(
-                    "* {} offers you a credential ({}): {}. /cred accept {:x} or /cred decline {:x}",
+                    "* {} offers you a credential ({}): {}, valid through {}{}. /cred accept {:x} or /cred decline {:x}",
                     self.name(&offer.peer),
                     offer.schema,
                     attrs.join(", "),
+                    expiry(offer.expires_day),
+                    if own {
+                        " (every proof shows that date, and it isn't a month's end as most are)"
+                    } else {
+                        ""
+                    },
                     offer.id,
                     offer.id
                 );
@@ -2961,6 +2972,12 @@ fn hex8(b: &[u8]) -> String {
 }
 
 /// A local time for display.
+/// A credential's expiry (days since 1970), as the date it is valid through.
+fn expiry(day: u32) -> String {
+    let (y, m, d) = threnody_core::credential::date(day);
+    format!("{y}-{m:02}-{d:02}")
+}
+
 fn fmt_time(ms: u64) -> String {
     jiff::Timestamp::from_millisecond(i64::try_from(ms).unwrap_or(0))
         .map(|t| {

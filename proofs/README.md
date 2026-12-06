@@ -157,5 +157,5 @@ Abstractions specific to this model:
 ## Abstractions and limits
 
 - Primitives are ideal. KEM breaks are modelled as an oracle that leaks a component's decapsulation key.
-- Suite negotiation, identity hiding, header-encryption metadata properties and ratchet message authenticity are not modelled yet. Neither are unlinkability of credentials and tokens, or client anonymity on onion circuits; all three are equivalence properties.
+- Suite negotiation, identity hiding, header-encryption metadata properties and ratchet message authenticity are not modelled yet. Neither are unlinkability of credentials and tokens, or client anonymity on onion circuits; all three are equivalence properties. Credential unlinkability also assumes each issuer shows every holder the same key, which the code enforces between peers (Appendix O) but the model takes as given.
 - These models are not computational proofs.
