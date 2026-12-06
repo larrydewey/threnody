@@ -810,19 +810,41 @@ async fn approved_peers_rediscover_each_other_on_the_lan() {
     alice.start_discovery(cfg(pa, pb), a_tcp.port()).unwrap();
     bob.start_discovery(cfg(pb, pa), b_tcp.port()).unwrap();
 
-    next(
+    // Each side discovers the other, and one side dials (smaller key), so
+    // both end up connected again. The side that is dialled can be
+    // connected before its own beacon listener has heard the other, so
+    // the two events are awaited in either order.
+    let alice_id = alice.identity();
+    both(
         &mut arx,
         |e| matches!(e, Event::Discovered { peer, .. } if *peer == bob_id),
-    )
-    .await;
-    next(&mut brx, |e| matches!(e, Event::Discovered { .. })).await;
-    // One side dials (smaller key), and both end up connected again.
-    next(
-        &mut arx,
         |e| matches!(e, Event::Connected { peer, .. } if *peer == bob_id),
     )
     .await;
-    next(&mut brx, |e| matches!(e, Event::Connected { .. })).await;
+    both(
+        &mut brx,
+        |e| matches!(e, Event::Discovered { peer, .. } if *peer == alice_id),
+        |e| matches!(e, Event::Connected { peer, .. } if *peer == alice_id),
+    )
+    .await;
+}
+
+/// Waits for two events that may arrive in either order.
+async fn both(
+    rx: &mut UnboundedReceiver<Event>,
+    first: impl Fn(&Event) -> bool,
+    second: impl Fn(&Event) -> bool,
+) {
+    let (mut a, mut b) = (false, false);
+    timeout(Duration::from_secs(10), async {
+        while !(a && b) {
+            let e = rx.recv().await.expect("event stream open");
+            a |= first(&e);
+            b |= second(&e);
+        }
+    })
+    .await
+    .expect("expected events did not arrive");
 }
 
 #[tokio::test]
