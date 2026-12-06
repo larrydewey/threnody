@@ -64,8 +64,10 @@ final class NfcTap: NSObject, NFCTagReaderSessionDelegate {
             return .failed(why: .moved)
         }
         var apdu = reader.start()
-        // Bounded by the reader, which fails a run that goes on too long.
-        while true {
+        // The reader never asks the same thing twice, so an exchange ends
+        // within a few round trips; capped all the same, at what the
+        // node's own loop allows (MAX_ROUND_TRIPS in threnody_core::tap).
+        for _ in 0..<32 {
             guard let command = NFCISO7816APDU(data: apdu) else { return .failed(why: .garbled) }
             let response: Data
             do {
@@ -81,6 +83,7 @@ final class NfcTap: NSObject, NFCTagReaderSessionDelegate {
             case let .failed(why): return .failed(why: why)
             }
         }
+        return .failed(why: .garbled)
     }
 
     private static func deliver(_ outcome: NfcOutcome, to d: @escaping @MainActor (NfcOutcome) -> Void) {

@@ -52,7 +52,7 @@ struct SettingsView: View {
                 }
                 Section {
                     PrefToggle(title: "Cover traffic", key: Prefs.cover,
-                               on: "Traffic no longer shows when you send. On mobile data and Low Data Mode it slows to every ten seconds.",
+                               on: "Threnody sends steadily, so an observer can't tell when you're idle. What you send still goes at once and can be seen, unless Hide when I send is on. On mobile data and Low Data Mode it slows to every ten seconds.",
                                off: "An observer can see when messages are sent.")
                     PrefToggle(title: "Hide when I send", key: Prefs.pace,
                                on: "With cover traffic, messages wait for its next beat, so sending looks like idling.",
