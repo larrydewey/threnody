@@ -60,7 +60,7 @@ You also need:
 - An NDK under `$ANDROID_HOME/ndk`. `build.sh` takes the newest one there unless `ANDROID_NDK_HOME` is set, and links for API 35 with its clang. CI uses NDK 28.2.13676358.
 - Rust 1.99 or later (`rust-version` in `Cargo.toml`) with the target `aarch64-linux-android` (and `x86_64-linux-android` for `--emulator`).
 
-Gradle comes from the wrapper (Gradle 9.9.2, with Android Gradle Plugin 9.5.3).
+Gradle comes from the wrapper (Gradle 9.9.2, with Android Gradle Plugin 9.5.3). `build.sh` also runs the unit tests in `app/src/test` (`./gradlew testDebugUnitTest` on their own), which check the app's own logic on the build machine's JVM.
 
 To try it on an emulator against the desktop CLI, run `threnody run --listen 127.0.0.1:7460` on the host and give the app the invite for `10.0.2.2:7460` (the host as the emulator sees it). For example, `adb shell am start -a android.intent.action.VIEW -d 'threnody://…@10.0.2.2:7460'`.
 

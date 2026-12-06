@@ -94,6 +94,9 @@ dependencies {
     // WebRTC's Java half for calls (audio devices), from LiveKit's prebuilt
     // WebRTC; build.sh copies it here.
     if (calls) implementation(files("libs/libwebrtc.jar"))
+    // Unit tests (src/test) of the app's own logic, on the build machine's
+    // JVM; build.sh runs them with every build.
+    testImplementation("junit:junit:4.13.2")
 }
 
 /** The `[workspace.package]` version in the repository's Cargo.toml. */

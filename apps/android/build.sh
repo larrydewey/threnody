@@ -75,11 +75,12 @@ echo "sdk.dir=$sdk" > local.properties
 gradle_props=()
 (( calls )) || gradle_props=(-Pthrenody.calls=false)
 # The wrapper pins the Gradle version the Android plugin needs.
+# The unit tests (app/src/test) run with every build.
 if (( release )); then
-    ./gradlew -q "${gradle_props[@]}" assembleRelease
+    ./gradlew -q "${gradle_props[@]}" assembleRelease testReleaseUnitTest
     apk="$(ls "$here"/app/build/outputs/apk/release/app-release*.apk | head -1)"
 else
-    ./gradlew -q "${gradle_props[@]}" assembleDebug
+    ./gradlew -q "${gradle_props[@]}" assembleDebug testDebugUnitTest
     apk="$here/app/build/outputs/apk/debug/app-debug.apk"
 fi
 echo "built $apk"
