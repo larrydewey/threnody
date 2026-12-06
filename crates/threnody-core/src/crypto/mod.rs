@@ -20,11 +20,16 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 
 /// Returns `n` bytes from the OS CSPRNG as a Vec.
 pub fn random_bytes_vec(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    fill_random(&mut b);
+    b
+}
+
+/// Fills `buf` from the operating system's random source.
+pub fn fill_random(buf: &mut [u8]) {
     use getrandom::SysRng;
     use rand_core::{Rng as RandRng, UnwrapErr};
-    let mut b = vec![0u8; n];
-    UnwrapErr(SysRng).fill_bytes(&mut b);
-    b
+    UnwrapErr(SysRng).fill_bytes(buf);
 }
 
 /// Whether `a` and `b` are equal, in time that depends only on their

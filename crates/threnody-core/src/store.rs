@@ -441,14 +441,14 @@ pub fn secure_delete(path: &Path) -> Result<()> {
     // levelling may keep old blocks; what this deletes was written sealed
     // where it mattered, and this is a second line.
     let mut f = fs::OpenOptions::new().write(true).open(path)?;
+    let mut chunk = vec![0u8; size.min(64 * 1024)];
     for pass in 0..4 {
         f.seek(std::io::SeekFrom::Start(0))?;
         let mut left = size;
-        let mut chunk = vec![0u8; size.min(64 * 1024)];
         while left > 0 {
             let n = left.min(chunk.len());
             if pass < 3 {
-                chunk[..n].copy_from_slice(&crate::crypto::random_bytes_vec(n));
+                crate::crypto::fill_random(&mut chunk[..n]);
             } else {
                 chunk[..n].fill(0);
             }
