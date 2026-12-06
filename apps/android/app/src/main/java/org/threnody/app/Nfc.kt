@@ -46,10 +46,15 @@ object NfcShare {
 
     /**
      * Serves [link] to the next phone that taps this one; [onTapped] gets
-     * its fingerprint, once, on the main thread. False if it can't.
+     * its fingerprint, once, on the main thread. False if it can't (a link
+     * longer than [MAX_TAP_LINK] bytes): then nothing is served.
      */
     fun arm(ctx: Context, link: String, onTapped: (String) -> Unit): Boolean {
-        val c = try { NfcCard(link) } catch (_: Exception) { return false }
+        val c = try { NfcCard(link) } catch (e: Exception) {
+            Threnody.say("! NFC: can't serve this invite (${e.message})")
+            disarm(ctx)
+            return false
+        }
         listener = onTapped
         card = c
         val pm = ctx.packageManager
@@ -82,6 +87,24 @@ object NfcShare {
         val app = ctx.applicationContext
         main.postDelayed({ if (card == null) disarm(app) }, 1000)
     }
+}
+
+/** The longest invite link a tap carries: `threnody_core::tap::MAX_LINK`. */
+const val MAX_TAP_LINK = 512
+
+/**
+ * What "My invite" adds about tapping: nothing on a phone that can't
+ * emulate a card ([hce] false); how to tap only when the invite is served
+ * ([armed]) and NFC is on; otherwise why tapping won't work.
+ * [linkBytes] is the invite link's length in UTF-8 bytes.
+ */
+fun nfcTapHint(hce: Boolean, armed: Boolean, nfcOn: Boolean, linkBytes: Int): String? = when {
+    !hce -> null
+    !armed && linkBytes > MAX_TAP_LINK ->
+        "This invite lists too many addresses to send by tapping: let them scan the code or send them the link."
+    !armed -> "Tapping isn't working right now: let them scan the code or send them the link."
+    nfcOn -> "Or let them tap: they choose Scan and hold their phone to the back of yours."
+    else -> "Turn on NFC to let them add you by tapping."
 }
 
 /**

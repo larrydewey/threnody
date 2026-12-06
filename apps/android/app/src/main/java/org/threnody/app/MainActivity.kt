@@ -1370,22 +1370,22 @@ class MainActivity : Activity() {
         if (addr.isEmpty() && !n.reachInternet()) return failed("No network: connect to a network to make an invite.")
         val link = n.inviteLink(addr)
         val hce = NfcShare.hce(this)
+        // Armed before the dialog shows, so its text says whether tapping
+        // works; a tap can't come before the dialog is up anyway.
+        var shown: android.app.AlertDialog? = null
+        // Only the main identity's invite is ever served over NFC.
+        val armed = hce && NfcShare.arm(this, link) { fp -> shown?.let { onTapped(it, fp) } }
         val dialog = showCode(
             "Your invite",
             "Let the other person scan this, or send them the link. " +
                 "Anyone with it can contact this device.",
             link,
             "Device ${n.deviceFingerprint()}",
-            extraHelp = when {
-                !hce -> null
-                NfcShare.on(this) -> "Or let them tap: they choose Scan and hold their phone to the back of yours."
-                else -> "Turn on NFC to let them add you by tapping."
-            },
+            extraHelp = nfcTapHint(hce, armed, NfcShare.on(this), link.toByteArray().size),
         )
-        // Only the main identity's invite is ever served over NFC.
-        if (hce) {
+        shown = dialog
+        if (armed) {
             nfcInvite = dialog to link
-            armNfc(dialog, link)
             dialog.setOnDismissListener {
                 NfcShare.disarm(this)
                 nfcInvite = null

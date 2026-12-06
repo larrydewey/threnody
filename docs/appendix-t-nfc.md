@@ -98,7 +98,7 @@ The reader also calls `expect_contact` before dialing, so that a card that reach
 
 | Platform | Card | Reader |
 |---|---|---|
-| Android | "My invite", while the dialog shows, the app is in front and the phone is unlocked | "Scan a QR code" (or "Add a contact → Scan") listens for a tap beside the camera, also with the camera permission refused |
+| Android | "My invite", while the dialog shows, the app is in front and the phone is unlocked; its text offers tapping only when the invite is served (not one over `MAX_LINK`, which it says to scan instead) | "Scan a QR code" (or "Add a contact → Scan") listens for a tap beside the camera, also with the camera permission refused |
 | iOS | No: card emulation needs a restricted Apple entitlement | "Tap an Android phone" (Core NFC, ISO 7816 tag session) |
 | Linux | No: a PC/SC reader can't act as a card | "Tap a phone" in "Add a contact", shown when `pcscd` answers and a reader is empty or holds a contactless card; it waits up to 30 s for a phone |
 
