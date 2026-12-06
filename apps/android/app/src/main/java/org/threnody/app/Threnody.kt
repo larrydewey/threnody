@@ -43,6 +43,15 @@ object Threnody {
      * group id. Its messages don't notify.
      */
     @Volatile var visibleChat: Set<String> = emptySet()
+
+    /**
+     * Whether the chat with `id` (a device, account or group) is on screen
+     * and can be seen: its notification would say nothing new. Not behind
+     * the app lock's screen, where a chat can stay started (an activity
+     * opened while locked, or beside the lock in split screen) though
+     * nobody sees it.
+     */
+    private fun onScreen(ctx: Context, id: String) = visible > 0 && id in visibleChat && !AppLock.covered(ctx)
     /** Number of started Activities; zero means the app is in the background. */
     @Volatile var visible = 0
         set(v) {
@@ -781,7 +790,7 @@ object Threnody {
                         say("* message from ${short(e.peer)} (${e.text.length} chars)")
                         val contacts = node.contacts()
                         val k = key(contacts, e.peer)
-                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                        if (!e.quiet && !onScreen(ctx, e.peer)) {
                             val name = contacts.firstOrNull { it.fingerprint == e.peer }?.name ?: short(e.peer)
                             ThrenodyService.notifyMessage(ctx, k, e.peer, name, e.text, persona,
                                 disappearing { node.history(e.peer, 1u) })
@@ -798,7 +807,7 @@ object Threnody {
                         } catch (x: Exception) {
                             say("! recording a file: ${x.message}")
                         }
-                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                        if (!e.quiet && !onScreen(ctx, e.peer)) {
                             val contacts = node.contacts()
                             ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
                                 fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
@@ -808,7 +817,7 @@ object Threnody {
                     is NodeEvent.FileOffered -> {
                         // Recorded by the node; it may be downloading already.
                         say("* ${short(e.peer)} offered a file (${e.size} bytes)")
-                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                        if (!e.quiet && !onScreen(ctx, e.peer)) {
                             val contacts = node.contacts()
                             ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
                                 fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
@@ -831,7 +840,7 @@ object Threnody {
                     is NodeEvent.GroupMessage -> {
                         say("* group ${e.group.take(6)}: message from ${short(e.from)} (${e.text.length} chars)")
                         // Our own other device's messages aren't news.
-                        if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
+                        if (!e.ours && !e.quiet && !onScreen(ctx, e.group)) {
                             val group = node.groups().firstOrNull { it.id == e.group }
                             ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group", "${nameOf(node, e.from)}: ${e.text}", persona,
                                 disappearing { node.groupHistory(e.group, 1u) })
@@ -847,7 +856,7 @@ object Threnody {
                         } catch (x: Exception) {
                             say("! recording a file: ${x.message}")
                         }
-                        if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
+                        if (!e.ours && !e.quiet && !onScreen(ctx, e.group)) {
                             val group = node.groups().firstOrNull { it.id == e.group }
                             ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group",
                                 "${nameOf(node, e.from)}: ${fileLabel(e.name, e.sensitive, e.caption, e.clip)}", persona,
@@ -877,7 +886,7 @@ object Threnody {
                     }
                     is NodeEvent.CredentialOffered -> {
                         say("* ${short(e.offer.peer)} offers a credential (${e.offer.schema})")
-                        if (visible == 0 || e.offer.peer !in visibleChat) {
+                        if (!onScreen(ctx, e.offer.peer)) {
                             val contacts = node.contacts()
                             ThrenodyService.notifyMessage(ctx, key(contacts, e.offer.peer), e.offer.peer,
                                 nameOf(node, e.offer.peer), "Offers you a credential", persona)
@@ -885,7 +894,7 @@ object Threnody {
                     }
                     is NodeEvent.CredentialAsked -> {
                         say("* ${short(e.ask.peer)} asks for a proof (${e.ask.schema})")
-                        if (visible == 0 || e.ask.peer !in visibleChat) {
+                        if (!onScreen(ctx, e.ask.peer)) {
                             val contacts = node.contacts()
                             ThrenodyService.notifyMessage(ctx, key(contacts, e.ask.peer), e.ask.peer,
                                 nameOf(node, e.ask.peer), "Asks you to prove something", persona)
@@ -905,7 +914,7 @@ object Threnody {
                     is NodeEvent.MessageRequest -> {
                         say("* message request from ${short(e.peer)}")
                         val k = key(node.contacts(), e.peer)
-                        if (visible == 0 || e.peer !in visibleChat) {
+                        if (!onScreen(ctx, e.peer)) {
                             // Not even who: a stranger's name can be a message in itself.
                             ThrenodyService.notifyMessage(ctx, k, e.peer, "Threnody", "New message request", persona)
                         }

@@ -60,6 +60,13 @@ object AppLock {
     /** Whether the gate is closed now. */
     fun locked(): Boolean = clock.isLocked()
 
+    /**
+     * Whether app lock is on and closed: nothing the app shows can be seen,
+     * whatever has started. Chats don't mark messages read or send read
+     * receipts then, and their notifications aren't held back.
+     */
+    fun covered(ctx: Context): Boolean = enabled(ctx) && clock.isLocked()
+
     /** From Application.onCreate: before any activity starts. */
     fun init(app: Application) {
         val on = enabled(app)

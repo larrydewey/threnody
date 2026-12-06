@@ -359,6 +359,8 @@ Without a key 3 the lock is the device's own (biometrics with the device credent
 
 With a lock secret and key 2 set, biometrics stand in for the secret, but never the device credential (which could get around the secret and the duress secret), and only the biometrics enrolled when key 2 was set: anyone who knows the device's passcode can enrol a face or fingerprint of their own. Android binds the unlock to a Keystore key invalidated by a new enrolment; iOS reads a Keychain item made with `.biometryCurrentSet` using the very authentication just evaluated. When a new enrolment has invalidated it, the app asks for the lock secret instead: Android turns biometric unlock off until the user turns it on again; iOS makes the item afresh once the lock secret itself (not the duress secret) has been entered.
 
+On Android and iOS nothing behind the lock screen counts as seen: while the app is locked, a chat that stays open under it (or beside it, in Android's split screen) marks nothing read and sends no read receipts, and its messages notify as if it were closed; once unlocked, what it shows is read.
+
 Calls ring while the app is locked. While app lock is on, call notifications (ringing, in progress, missed) say only that there is a call, never who; Telecom is only ever given "Threnody call". On Android the call screen opens over the lock without unlocking and, while locked, shows no caller or participant names; answering doesn't unlock, and the app is still locked when the call ends. On Linux the call is answered after unlocking.
 
 ### Erasing

@@ -89,6 +89,8 @@ class ChatActivity : Activity() {
     /** The chat's shared theme, whether we keep our own look, and whether we may change it. */
     private var look: uniffi.threnody_ffi.ThemeInfo? = null
     private var ownLook = false
+    /** A refresh found the app locked: nothing was marked read (see onResume). */
+    @Volatile private var unseenBehindLock = false
     private var mayTheme = true
     private lateinit var messages: LinearLayout
     private lateinit var scroll: ScrollView
@@ -959,7 +961,8 @@ class ChatActivity : Activity() {
         callBanner.start()
         Threnody.visible++
         Threnody.visibleChat = setOf(key, device) + (convo?.devices ?: emptyList())
-        ThrenodyService.clearNotification(this, ThrenodyService.notificationKey(key, persona))
+        // Behind the app lock's screen nothing here is seen yet (onResume).
+        if (!AppLock.covered(this)) ThrenodyService.clearNotification(this, ThrenodyService.notificationKey(key, persona))
         unsubscribe = Threnody.subscribe { e ->
             if (!concerns(e)) return@subscribe
             if (e is NodeEvent.Typing) {
@@ -995,6 +998,13 @@ class ChatActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // Unlocked with this chat still started: what came meanwhile is
+        // read now that it can be seen.
+        if (unseenBehindLock && !AppLock.covered(this)) {
+            unseenBehindLock = false
+            ThrenodyService.clearNotification(this, ThrenodyService.notificationKey(key, persona))
+            if (::node.isInitialized) refreshSoon()
+        }
         // Exact alarms may have been allowed meanwhile: set the alarm again.
         Threading.background { Scheduled.arm(applicationContext) }
     }
@@ -1117,8 +1127,11 @@ class ChatActivity : Activity() {
         }
         val me = node.deviceFingerprint()
         myDevice = me
-        // On screen: what's here is read now.
-        if (started) try { node.markSeen(if (note) "notes" else g ?: key) } catch (_: Exception) {}
+        // On screen: what's here is read now. Not behind the app lock's
+        // screen, where this can be started though nobody sees it.
+        val seen = started && !AppLock.covered(this)
+        if (started && !seen) unseenBehindLock = true
+        if (seen) try { node.markSeen(if (note) "notes" else g ?: key) } catch (_: Exception) {}
         val items = history.map { Item(it) } + synchronized(pending) {
             pending.map { (text, quote) -> Item(HistoryEntry(atMs = ULong.MAX_VALUE, outgoing = true, device = me, text = text, disappearing = false, file = null, delivered = false, read = false, id = 0uL, edited = false, recipients = 0u, deliveredTo = 0u, reactions = emptyList(), quote = quote, mentions = emptyList(), poll = null, forwarded = false, list = null, tick = TickMark.None), sending = true) }
         }
@@ -1209,7 +1222,7 @@ class ChatActivity : Activity() {
                 }
             }
             // Incoming messages now on screen are read (1:1 chats only).
-            if (g == null && !note && started && Privacy.sendReadReceipts(this)) {
+            if (g == null && !note && seen && Privacy.sendReadReceipts(this)) {
                 val ids = synchronized(sentRead) {
                     items.filter { !it.entry.outgoing && it.entry.id != 0uL && it.entry.id !in sentRead }.map { it.entry.id }
                 }
