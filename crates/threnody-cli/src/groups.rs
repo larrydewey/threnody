@@ -75,7 +75,7 @@ impl GroupUi {
                     .map(|i| i.name.clone())
             })
             .unwrap_or_default();
-        format!("{name}#{}", short(id))
+        format!("{}#{}", crate::out::clean(&name), short(id))
     }
 
     /// Finds a group by exact name, `name#hex`, or hex id prefix.
@@ -189,7 +189,12 @@ impl GroupUi {
                     ours: true,
                     ..
                 } => {
-                    say!("[{}] <me, on {}> {text}", self.label(&group), name(&from));
+                    say!(
+                        "[{}] <me, on {}> {}",
+                        self.label(&group),
+                        name(&from),
+                        crate::out::text(&text)
+                    );
                 }
                 Update::Text {
                     group,
@@ -199,9 +204,14 @@ impl GroupUi {
                     ..
                 } => {
                     if mentioned {
-                        say_part!("\x07");
+                        crate::out::bell();
                     }
-                    say!("[{}] <{}> {text}", self.label(&group), name(&from));
+                    say!(
+                        "[{}] <{}> {}",
+                        self.label(&group),
+                        name(&from),
+                        crate::out::text(&text)
+                    );
                 }
                 Update::File {
                     group,
@@ -224,16 +234,27 @@ impl GroupUi {
                     let saved = crate::chat::save_download(&self.downloads, &file, &data);
                     let mark = crate::chat::file_mark(sensitive, clip);
                     match &saved {
-                        Ok(p) => say!(
-                            "[{}] <{who}> sent {file}{mark} ({} bytes) -> {}",
+                        // A service's log gets no file names.
+                        Ok(_) if crate::out::private() => say!(
+                            "[{}] <{who}> sent a file{mark} ({} bytes; /ghistory to see it)",
                             self.label(&group),
-                            data.len(),
-                            p.display()
+                            data.len()
                         ),
-                        Err(e) => say!("! could not save {file} from {who}: {e:#}"),
+                        Ok(p) => say!(
+                            "[{}] <{who}> sent {}{mark} ({} bytes) -> {}",
+                            self.label(&group),
+                            crate::out::clean(&file),
+                            data.len(),
+                            crate::out::clean(&p.display().to_string())
+                        ),
+                        Err(e) => say!("! could not save a file from {who}: {e:#}"),
                     }
                     if !caption.is_empty() && !crate::out::private() {
-                        say!("[{}] <{who}> {caption}", self.label(&group));
+                        say!(
+                            "[{}] <{who}> {}",
+                            self.label(&group),
+                            crate::out::text(&caption)
+                        );
                     }
                     let note = FileNote {
                         name: file,
@@ -612,11 +633,11 @@ impl GroupUi {
                 i + 1,
                 crate::chat::clock(e.at_ms),
                 if e.poll.is_some() { "📊 " } else { "" },
-                threnody_core::history::snippet(e)
+                crate::out::text(threnody_core::history::snippet(e))
             );
             if let Some(p) = &e.poll {
                 for (j, (o, n)) in p.options.iter().zip(p.counts()).enumerate() {
-                    say!("       {}. {o} ({n})", j + 1);
+                    say!("       {}. {} ({n})", j + 1, crate::out::clean(o));
                 }
                 if p.closed {
                     say!("       (closed)");

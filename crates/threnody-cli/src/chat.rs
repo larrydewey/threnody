@@ -15,6 +15,7 @@ use threnody_net::{AcceptPolicy, DiscoveryConfig, Event, Node, NodeConfig};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::groups::GroupUi;
+use crate::out;
 use crate::tunnel::Tunnels;
 use crate::{describe_contact, find_contact, target};
 
@@ -707,7 +708,7 @@ impl Ui {
                 if let Some(q) = quote {
                     say!("<{who}> {}", quoted(&q, &|d| self.name(d)));
                 }
-                say!("<{who}> {body}");
+                say!("<{who}> {}", out::text(&body));
             }
             AppMessage::File {
                 name,
@@ -722,15 +723,22 @@ impl Ui {
                 let saved = save_download(&self.downloads, &name, &data);
                 let mark = file_mark(sensitive, clip);
                 match &saved {
+                    // A service's log gets no file names (the sender chose
+                    // them): /history shows them.
+                    Ok(_) if out::private() => say!(
+                        "* {who} sent a file{mark} ({} bytes; /history to see it)",
+                        data.len()
+                    ),
                     Ok(p) => say!(
-                        "* {who} sent {name}{mark} ({} bytes) -> {}",
+                        "* {who} sent {}{mark} ({} bytes) -> {}",
+                        out::clean(&name),
                         data.len(),
-                        p.display()
+                        out::clean(&p.display().to_string())
                     ),
                     Err(e) => say!("! could not save file from {who}: {e:#}"),
                 }
-                if !caption.is_empty() && !crate::out::private() {
-                    say!("<{who}> {caption}");
+                if !caption.is_empty() && !out::private() {
+                    say!("<{who}> {}", out::text(&caption));
                 }
                 self.node.record_received_file(
                     &peer,
@@ -754,14 +762,18 @@ impl Ui {
                         .transfer_state(self.node.conversation_for(&peer), o.id);
                     say!(
                         "* {who} offered {}{} ({} bytes): {} — /download {}",
-                        o.name,
+                        if out::private() {
+                            "a file".into()
+                        } else {
+                            out::clean(&o.name)
+                        },
                         file_mark(o.sensitive, o.clip),
                         o.size,
                         state.map_or("here".into(), |s| format!("{s:?}")),
                         o.id
                     );
-                    if !o.caption.is_empty() && !crate::out::private() {
-                        say!("<{who}> {}", o.caption);
+                    if !o.caption.is_empty() && !out::private() {
+                        say!("<{who}> {}", out::text(&o.caption));
                     }
                 }
                 Err(e) => say!("! {who} offered a file that doesn't decode: {e}"),
@@ -849,9 +861,9 @@ impl Ui {
                 PublicIdentity::from_bytes(&e.device).map_or_else(|_| "?".into(), |d| self.name(&d))
             };
             let body = match &e.file {
-                Some(f) if e.text.is_empty() => format!("file {}", f.name),
-                Some(f) => format!("file {}: {}", f.name, e.text),
-                None => e.text.clone(),
+                Some(f) if e.text.is_empty() => format!("file {}", out::clean(&f.name)),
+                Some(f) => format!("file {}: {}", out::clean(&f.name), out::text(&e.text)),
+                None => out::text(&e.text).into_owned(),
             };
             if scope.is_some_and(|(p, _)| p.is_some()) {
                 say_part!("{:>3}", i + 1);
@@ -923,19 +935,23 @@ impl Ui {
                 Some(f) => say!(
                     "  [{}] <{who}> file {}{} ({} bytes){}{}{mark}",
                     clock(e.at_ms),
-                    f.name,
+                    out::clean(&f.name),
                     if f.sensitive { " [sensitive]" } else { "" },
                     f.size,
                     f.location
                         .as_ref()
-                        .map_or_else(String::new, |l| format!(" at {l}")),
+                        .map_or_else(String::new, |l| format!(" at {}", out::clean(l))),
                     if e.text.is_empty() {
                         String::new()
                     } else {
-                        format!(": {}", e.text)
+                        format!(": {}", out::text(&e.text))
                     }
                 ),
-                None => say!("  [{}] <{who}> {}{mark}", clock(e.at_ms), e.text),
+                None => say!(
+                    "  [{}] <{who}> {}{mark}",
+                    clock(e.at_ms),
+                    out::text(&e.text)
+                ),
             }
         }
         Ok(())
@@ -1403,9 +1419,10 @@ impl Ui {
             }
             Event::MessageRequest { peer, msg } => {
                 let what = match &msg {
-                    AppMessage::Text { .. } if crate::out::private() => "a message".into(),
+                    AppMessage::Text { .. } if out::private() => "a message".into(),
                     AppMessage::Text { body, .. } => format!("{body:?}"),
-                    AppMessage::File { name, .. } => format!("a file ({name})"),
+                    AppMessage::File { .. } if out::private() => "a file".into(),
+                    AppMessage::File { name, .. } => format!("a file ({})", out::clean(name)),
                     _ => "a message".into(),
                 };
                 say!(
@@ -2494,7 +2511,7 @@ impl Ui {
                                     "  {}: {} {} psm {} rssi {}",
                                     i + 1,
                                     f.addr,
-                                    f.name.as_deref().unwrap_or("-"),
+                                    out::clean(f.name.as_deref().unwrap_or("-")),
                                     f.psm,
                                     f.rssi.map_or("?".into(), |r| r.to_string())
                                 );
@@ -2997,6 +3014,6 @@ pub(crate) fn quoted(
     if q.text.is_empty() {
         format!("> {who}: (message gone)")
     } else {
-        format!("> {who}: {}", q.text)
+        format!("> {who}: {}", crate::out::clean(&q.text))
     }
 }

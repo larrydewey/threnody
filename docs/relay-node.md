@@ -99,7 +99,7 @@ WantedBy=multi-user.target
 - `--constant-rate-ms 10000` keeps cover traffic on, but at the rate phones use on mobile data, so the relay doesn't cost them more than any other contact.
 - `--no-discover`: there is no LAN to announce on.
 
-The log (`journalctl -u threnody`) shows sessions and events, but never message text or the answers to `threnody ctl`.
+The log (`journalctl -u threnody`) shows sessions and events, but never message text, captions, the names of files sent or offered (only who sent one, its size and its id), or the answers to `threnody ctl`. Names and other text that come from others are written with control characters escaped, so nothing anyone sends can add lines to the log.
 
 ```sh
 sudo systemctl daemon-reload
