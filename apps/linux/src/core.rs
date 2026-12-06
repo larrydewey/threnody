@@ -2363,11 +2363,11 @@ pub fn save_plain(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `dir/name` with any path the sender put in the name stripped, and a
 /// number added if a file of that name exists.
 fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .unwrap_or("file");
+    // Short enough for a numbered suffix to fit (a name over 255 bytes
+    // can't be created, and the file was lost), without what could
+    // escape `dir`, hide, or fail to open (a NUL).
+    let base = threnody_core::media::safe_file_name(name, threnody_core::media::MAX_SAVED_NAME);
+    let base = base.as_str();
     let candidate = dir.join(base);
     if !candidate.exists() {
         return candidate;
@@ -2512,6 +2512,30 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name too long for the file system (90 Japanese characters are
+    /// 270 bytes), with a NUL, or with a path, is still saved, numbered
+    /// when taken, inside the directory.
+    #[test]
+    fn received_names_always_make_a_file() {
+        let dir = std::env::temp_dir().join(format!("threnody-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = format!("{}.pdf", "資".repeat(90));
+        for name in [
+            long.as_str(),
+            long.as_str(),
+            "a\0b.txt",
+            "../../x.txt",
+            "..",
+        ] {
+            let (path, _) = create_free(&dir, name, 0o600).unwrap();
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert!(path.file_name().unwrap().len() <= 255);
+        }
+        assert!(dir.join("ab.txt").exists() && dir.join("x.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_plain_files_go_to_downloads() {

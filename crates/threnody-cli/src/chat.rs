@@ -2817,17 +2817,13 @@ pub(crate) fn save_download(dir: &Path, name: &str, data: &[u8]) -> Result<PathB
 /// fails.
 fn save_download_from(dir: &Path, name: &str, src: &mut dyn std::io::Read) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let base: String = Path::new(name)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
-        .collect();
-    let base = match base.trim_start_matches('.') {
-        "" => "file".to_owned(),
-        b => b.to_owned(),
-    };
+    // Short enough for a numbered prefix to fit (a name over 255 bytes
+    // can't be created), without what could escape `dir` or hide. Colons
+    // go too, for Windows.
+    let base = threnody_core::media::safe_file_name(
+        &name.replace(':', ""),
+        threnody_core::media::MAX_SAVED_NAME,
+    );
     for i in 0..1000 {
         let candidate = if i == 0 {
             dir.join(&base)
@@ -2873,6 +2869,21 @@ mod tests {
             save_download(dir.path(), ".bashrc", b"z").unwrap(),
             dir.path().join("bashrc")
         );
+    }
+
+    /// Names too long for the file system (90 Japanese characters are 270
+    /// bytes), or holding a NUL, are still saved, twice over.
+    #[test]
+    fn long_and_odd_names_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("{}.pdf", "資".repeat(90));
+        for _ in 0..2 {
+            let p = save_download(dir.path(), &long, b"x").unwrap();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.len() <= 255 && name.ends_with(".pdf"), "{name}");
+        }
+        let p = save_download(dir.path(), "a\0b.txt", b"x").unwrap();
+        assert_eq!(p, dir.path().join("ab.txt"));
     }
 }
 

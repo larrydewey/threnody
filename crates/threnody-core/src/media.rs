@@ -422,6 +422,59 @@ pub fn neutral_name(name: &str, data: &[u8]) -> Option<String> {
     (neutral != name).then_some(neutral)
 }
 
+/// Longest name, in bytes, [`safe_file_name`] gives a received file by
+/// default: room for a numbered suffix (` (12)`, `12-`) within the 255
+/// bytes file systems allow a name.
+pub const MAX_SAVED_NAME: usize = 200;
+
+/// A name to save a received file called `name` under: its last path
+/// component, without control characters (NUL among them) or the
+/// characters that reorder text (`photo\u{202e}gpj.exe` would show as
+/// `photoexe.jpg`), without leading dots or spaces, and cut to at most
+/// `max_bytes` on a character boundary, keeping an extension of up to 16
+/// bytes. `file` if nothing is left. The sender chooses names, and one
+/// over 255 bytes (90 Japanese characters are 270) can't be created, so
+/// the file would be lost. Only for the name on disk: history keeps the
+/// name as sent.
+pub fn safe_file_name(name: &str, max_bytes: usize) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let kept: String = last
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let kept = kept.trim_start_matches(['.', ' ']).trim_end();
+    if kept.is_empty() {
+        return "file".into();
+    }
+    if kept.len() <= max_bytes {
+        return kept.to_owned();
+    }
+    let cut = |s: &str, max: usize| -> String {
+        let mut end = max.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_owned()
+    };
+    match kept.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 && ext.len() + 1 < max_bytes => {
+            let stem = cut(stem, max_bytes - ext.len() - 1);
+            if stem.is_empty() {
+                cut(kept, max_bytes)
+            } else {
+                format!("{stem}.{ext}")
+            }
+        }
+        _ => cut(kept, max_bytes),
+    }
+}
+
 const BAD: Error = Error::Malformed("image");
 
 fn strip_jpeg(d: &[u8]) -> Result<Vec<u8>> {
@@ -1413,6 +1466,32 @@ mod tests {
                 let _ = dimensions(&d[..cut]);
             }
         }
+    }
+
+    #[test]
+    fn received_names_are_made_safe_to_save() {
+        assert_eq!(safe_file_name("../../etc/passwd", 200), "passwd");
+        assert_eq!(safe_file_name("C:\\x\\a.txt", 200), "a.txt");
+        assert_eq!(safe_file_name("..", 200), "file");
+        assert_eq!(safe_file_name("", 200), "file");
+        assert_eq!(safe_file_name(".bashrc", 200), "bashrc");
+        assert_eq!(safe_file_name("a\0b\nc.txt", 200), "abc.txt");
+        assert_eq!(safe_file_name("photo\u{202e}gpj.exe", 200), "photogpj.exe");
+        // 90 Japanese characters (270 bytes): cut on a character
+        // boundary, the extension kept.
+        let long = format!("{}.pdf", "資".repeat(90));
+        let safe = safe_file_name(&long, MAX_SAVED_NAME);
+        assert!(
+            safe.len() <= MAX_SAVED_NAME && safe.ends_with("資.pdf"),
+            "{safe}"
+        );
+        assert!(safe.len() + " (1000)".len() <= 255);
+        // No extension, or one too long to be one.
+        let plain = "x".repeat(300);
+        assert_eq!(safe_file_name(&plain, 200).len(), 200);
+        let odd = format!("a.{}", "y".repeat(300));
+        assert_eq!(safe_file_name(&odd, 200).len(), 200);
+        assert_eq!(safe_file_name("short.jpg", 200), "short.jpg");
     }
 
     #[test]
