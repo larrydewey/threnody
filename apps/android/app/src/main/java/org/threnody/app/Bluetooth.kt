@@ -16,6 +16,8 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -46,19 +48,47 @@ object Bluetooth {
 
     val running get() = server != null
 
-    fun permitted(ctx: Context) = permissions.all { granted(ctx, it) }
+    /** Everything Bluetooth needs here, scanning included. */
+    fun permitted(ctx: Context) = canScan(ctx)
 
-    /** Enough to listen and advertise; scanning additionally needs BLUETOOTH_SCAN. */
-    fun canListen(ctx: Context) =
-        granted(ctx, Manifest.permission.BLUETOOTH_CONNECT) && granted(ctx, Manifest.permission.BLUETOOTH_ADVERTISE)
+    /** Enough to listen and advertise. */
+    fun canListen(ctx: Context) = bluetoothPermissions(Build.VERSION.SDK_INT, scan = false).all { granted(ctx, it) }
+
+    /** Enough to scan as well. */
+    fun canScan(ctx: Context) = bluetoothPermissions(Build.VERSION.SDK_INT, scan = true).all { granted(ctx, it) }
 
     private fun granted(ctx: Context, p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
-    val permissions = arrayOf(
-        Manifest.permission.BLUETOOTH_CONNECT,
-        Manifest.permission.BLUETOOTH_ADVERTISE,
-        Manifest.permission.BLUETOOTH_SCAN,
-    )
+    /**
+     * Whether Bluetooth starts on its own with the app. From Android 12,
+     * granting *Nearby devices* is the user's choice. Android 10 and 11 ask
+     * nothing to listen and advertise, so there it starts on its own only
+     * once the user has started it (*Start Bluetooth* in Diagnostics).
+     */
+    fun wanted(ctx: Context) =
+        Build.VERSION.SDK_INT >= 31 || ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(CHOSEN, false)
+
+    /** The user started Bluetooth: see [wanted]. */
+    fun chosen(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(CHOSEN, true).apply()
+    }
+
+    private const val PREFS = "bluetooth"
+    private const val CHOSEN = "started_by_user"
+
+    /** What to ask for to listen, advertise and scan, on this phone's Android. */
+    val permissions: Array<String> get() = bluetoothPermissions(Build.VERSION.SDK_INT, scan = true).toTypedArray()
+
+    /**
+     * Android 10 and 11 report no BLE scan results while Location is off
+     * in quick settings, whatever was granted. Null where that isn't so.
+     */
+    fun scanBlocked(ctx: Context): String? {
+        if (Build.VERSION.SDK_INT >= 31) return null
+        val lm = ctx.getSystemService(LocationManager::class.java) ?: return null
+        return if (lm.isLocationEnabled) null
+        else "Bluetooth scanning on Android 10 and 11 needs Location turned on (nothing is located)"
+    }
 
     private fun adapter(ctx: Context): BluetoothAdapter? =
         ctx.getSystemService(BluetoothManager::class.java)?.adapter
@@ -80,8 +110,10 @@ object Bluetooth {
             }
         }.apply { isDaemon = true }.start()
         main.post { advertise(adapter, node, s.psm) }
-        if (granted(ctx, Manifest.permission.BLUETOOTH_SCAN)) main.post { watch(adapter, node) }
-        else Threnody.say("* Bluetooth: not scanning (no permission); contacts can still reach us")
+        if (canScan(ctx)) {
+            scanBlocked(ctx)?.let { Threnody.say("* $it") }
+            main.post { watch(adapter, node) }
+        } else Threnody.say("* Bluetooth: not scanning (no permission); contacts can still reach us")
     }
 
     private fun advertise(adapter: BluetoothAdapter, node: ThrenodyNode, psm: Int) {
@@ -232,4 +264,27 @@ object Bluetooth {
             }
         }.apply { isDaemon = true }.start()
     }
+}
+
+/**
+ * The permissions Bluetooth LE needs on Android [sdk]: to listen and
+ * advertise, and with [scan] to scan too. Android 12 and later have their
+ * own (BLUETOOTH_SCAN declared never to locate). Android 10 and 11 have
+ * BLUETOOTH and BLUETOOTH_ADMIN, granted at install, and scanning needs
+ * ACCESS_FINE_LOCATION, so only there is location asked for, and only to
+ * scan.
+ */
+fun bluetoothPermissions(sdk: Int, scan: Boolean): List<String> = if (sdk >= 31) {
+    listOfNotNull(
+        Manifest.permission.BLUETOOTH_CONNECT,
+        Manifest.permission.BLUETOOTH_ADVERTISE,
+        Manifest.permission.BLUETOOTH_SCAN.takeIf { scan },
+    )
+} else {
+    @Suppress("DEPRECATION")
+    listOfNotNull(
+        Manifest.permission.BLUETOOTH,
+        Manifest.permission.BLUETOOTH_ADMIN,
+        Manifest.permission.ACCESS_FINE_LOCATION.takeIf { scan },
+    )
 }

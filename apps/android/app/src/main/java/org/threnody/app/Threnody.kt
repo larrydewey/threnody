@@ -77,7 +77,7 @@ object Threnody {
         it.setFileStore(AndroidFiles(ctx.applicationContext))
         say("listening on $listenAddr")
         pump(ctx.applicationContext, it, null)
-        if (Bluetooth.canListen(ctx)) Bluetooth.start(ctx.applicationContext, it)
+        if (Bluetooth.canListen(ctx) && Bluetooth.wanted(ctx)) Bluetooth.start(ctx.applicationContext, it)
         openPersonas(ctx.applicationContext, it)
         applyPrivacy(ctx)
         // Settings applied: scheduled messages may go out now.

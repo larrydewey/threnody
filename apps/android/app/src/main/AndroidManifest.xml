@@ -6,6 +6,12 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Keeps a standby path open on mobile data while on Wi-Fi. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Bluetooth LE (Appendix K). Android 12 and later: the three below,
+         scanning never used for location. Android 10 and 11: BLUETOOTH and
+         BLUETOOTH_ADMIN (granted at install), and ACCESS_FINE_LOCATION
+         (below) to scan, asked for only there (Bluetooth.kt). -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
@@ -26,8 +32,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
-    <!-- Wi-Fi Direct needs it through Android 12; from Android 13 only a
-         location card the user chose to send does (asked for then). -->
+    <!-- Wi-Fi Direct needs it through Android 12, and Bluetooth scanning
+         on Android 10 and 11; from Android 13 only a location card the
+         user chose to send does (asked for then). -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

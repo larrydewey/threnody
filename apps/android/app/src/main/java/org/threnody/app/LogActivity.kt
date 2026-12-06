@@ -2,7 +2,6 @@ package org.threnody.app
 
 import android.app.Activity
 import android.bluetooth.BluetoothDevice
-import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.method.ScrollingMovementMethod
@@ -95,19 +94,25 @@ class LogActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        if (results.isEmpty() || results.any { it != PackageManager.PERMISSION_GRANTED }) {
-            say("! Bluetooth permission denied")
-        } else if (code == 2) scanBluetooth() else startBluetooth()
+        // Starting listens and advertises with less than scanning needs
+        // (on Android 10 and 11, without location).
+        when {
+            code == 2 && Bluetooth.canScan(this) -> scanBluetooth()
+            code == 1 && Bluetooth.canListen(this) -> startBluetooth()
+            else -> say("! Bluetooth permission denied")
+        }
     }
 
     private fun startBluetooth() {
         val n = node ?: return
         if (Bluetooth.running) return say("* Bluetooth already on")
+        Bluetooth.chosen(this)
         Threading.background { Bluetooth.start(applicationContext, n) }
     }
 
     private fun scanBluetooth() {
         val n = node ?: return
+        Bluetooth.scanBlocked(this)?.let { say("! $it") }
         say("* scanning Bluetooth for 8s…")
         Bluetooth.scanOnce(this, n) { found ->
             seen = found
