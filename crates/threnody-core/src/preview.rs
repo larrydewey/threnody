@@ -3,9 +3,12 @@
 //! tags of the page, so receivers never contact the site).
 
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::Url;
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
 
@@ -13,6 +16,8 @@ use scraper::{Html, Selector};
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum response size to process.
 const MAX_RESPONSE_SIZE: usize = 1_000_000; // 1 MB
+/// Most redirects followed.
+const MAX_REDIRECTS: usize = 5;
 
 /// Preview information extracted from a URL's Open Graph meta tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,16 +174,22 @@ fn is_bidi_control(c: char) -> bool {
 /// [`MAX_PREVIEW_IMAGE`] bytes before sending ([`LinkPreview::for_text`]
 /// drops anything else). Blocks; None if the page has nothing to show.
 ///
-/// Like [`fetch_preview`], it goes straight from this device: only fetch
-/// a link the user chose to preview.
+/// Like [`fetch_preview`], it goes straight from this device, and only to
+/// public addresses: only fetch a link the user chose to preview.
 pub fn fetch_link_preview(url: &str) -> Option<LinkPreview> {
-    let page = fetch_preview(url)?;
+    fetch_link_preview_in(url, PUBLIC)
+}
+
+fn fetch_link_preview_in(url: &str, reach: Reach) -> Option<LinkPreview> {
+    let client = client(reach)?;
+    let page = fetch_page(&client, url, reach)?;
     let image = page
         .image_url
         .as_deref()
-        .and_then(|i| reqwest::Url::parse(url).ok()?.join(i).ok())
-        .filter(|i| matches!(i.scheme(), "http" | "https"))
-        .and_then(|i| fetch_image(i.as_str()))
+        .and_then(|i| Url::parse(url).ok()?.join(i).ok())
+        // Not over plain HTTP for a page that came over HTTPS.
+        .filter(|i| goes(reach, Url::parse(url).ok().as_ref(), i))
+        .and_then(|i| fetch_image(&client, i.as_str()))
         .unwrap_or_default();
     Some(LinkPreview {
         url: page.url,
@@ -191,12 +202,7 @@ pub fn fetch_link_preview(url: &str) -> Option<LinkPreview> {
 
 /// An image's bytes, if `url` answers with an image of at most
 /// [`MAX_FETCHED_IMAGE`] bytes.
-fn fetch_image(url: &str) -> Option<Vec<u8>> {
-    let client = Client::builder()
-        .timeout(PREVIEW_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
+fn fetch_image(client: &Client, url: &str) -> Option<Vec<u8>> {
     let response = client.get(url).send().ok()?;
     let is_image = response
         .headers()
@@ -212,6 +218,100 @@ fn fetch_image(url: &str) -> Option<Vec<u8>> {
         .read_to_end(&mut body)
         .ok()?;
     (body.len() <= MAX_FETCHED_IMAGE).then_some(body)
+}
+
+/// Where a preview fetch may go: hosts whose every address it connects
+/// to passes `ip` ([`crate::push::public_ip`] outside tests).
+#[derive(Clone, Copy)]
+struct Reach {
+    ip: fn(&IpAddr) -> bool,
+}
+
+/// Public addresses only: a page a contact links to must not make this
+/// device reach into its own network (routers, printers, local
+/// services, cloud metadata, the overlay to our tunnel peers) and put
+/// what it finds into a message.
+const PUBLIC: Reach = Reach {
+    ip: crate::push::public_ip,
+};
+
+/// Whether a fetch may go to `to`, coming from `from` (a redirect, or a
+/// page's image) if anything: http or https, never from https to http,
+/// and to a host that may be public. An address written in the URL must
+/// pass `reach` here, since it is never looked up; names are checked
+/// when they are looked up ([`Resolver`]), which catches every address
+/// they have, at every hop, and a name that changes its answer.
+fn goes(reach: Reach, from: Option<&Url>, to: &Url) -> bool {
+    let secure = from.is_some_and(|f| f.scheme() == "https");
+    let scheme_ok = match to.scheme() {
+        "https" => true,
+        "http" => !secure,
+        _ => false,
+    };
+    let host = to.host_str().unwrap_or("");
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>();
+    let host_ok = match ip {
+        Ok(ip) => (reach.ip)(&ip),
+        Err(_) => public_name(host),
+    };
+    scheme_ok && host_ok
+}
+
+/// Whether `name` may be a host on the internet: not `localhost` or under
+/// it, and with a dot (a single label is a name on the local network).
+fn public_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    name.contains('.') && !name.ends_with(".localhost") && !name.ends_with(".local")
+}
+
+/// Looks names up as the system does, then keeps only the addresses
+/// `reach` allows: a name with none of those fails, so no connection is
+/// made to a name that answers with a private address, whenever it
+/// answers.
+struct Resolver(Reach);
+
+impl reqwest::dns::Resolve for Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let reach = self.0;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if !public_name(&host) {
+                return Err("not a public host".into());
+            }
+            // The blocking client runs this on its own thread, one request
+            // at a time, so looking up here holds up nothing else.
+            let found: Vec<SocketAddr> = (host.as_str(), 0)
+                .to_socket_addrs()?
+                .filter(|a| (reach.ip)(&a.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err("no public address".into());
+            }
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The client every preview fetch uses: its lookups go through
+/// [`Resolver`], and each redirect must pass [`goes`].
+fn client(reach: Reach) -> Option<Client> {
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        let ok = attempt.previous().len() <= MAX_REDIRECTS
+            && goes(reach, attempt.previous().last(), attempt.url());
+        if ok { attempt.follow() } else { attempt.stop() }
+    });
+    Client::builder()
+        .timeout(PREVIEW_TIMEOUT)
+        .redirect(redirects)
+        .dns_resolver(Arc::new(Resolver(reach)))
+        // A proxy would look names up itself, past the check.
+        .no_proxy()
+        .build()
+        .ok()
 }
 
 /// A web link found in message text.
@@ -336,21 +436,23 @@ fn trimmed_len(link: &str) -> usize {
 ///
 /// The request goes straight from this device, not through onion routes, so
 /// the site sees its address. An app should only fetch a link the user chose
-/// to preview, never one a contact sent on its own.
+/// to preview, never one a contact sent on its own. Only public addresses
+/// are reached, at every redirect: never this device, its network, or the
+/// overlay; and a redirect from https never goes to http.
 pub fn fetch_preview(url: &str) -> Option<UrlPreview> {
-    // Validate URL
+    fetch_page(&client(PUBLIC)?, url, PUBLIC)
+}
+
+fn fetch_page(client: &Client, url: &str, reach: Reach) -> Option<UrlPreview> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
+    if !goes(reach, None, &Url::parse(url).ok()?) {
+        return None;
+    }
 
-    // Create HTTP client with timeout
-    let client = Client::builder()
-        .timeout(PREVIEW_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
-
-    // Fetch the page
+    // Fetch the page. A redirect refused stops at the redirect itself,
+    // which isn't a page.
     let response = client.get(url).send().ok()?;
     if !response.status().is_success() {
         return None;
@@ -687,8 +789,145 @@ mod tests {
             while s.write_all(chunk.as_bytes()).is_ok() {}
         });
         let started = std::time::Instant::now();
-        let p = fetch_preview(&format!("http://{addr}/")).expect("a preview");
+        let url = format!("http://{addr}/");
+        let p = fetch_page(&client(LOOPBACK).unwrap(), &url, LOOPBACK).expect("a preview");
         assert_eq!(p.title.as_deref(), Some("Endless"));
         assert!(started.elapsed() < PREVIEW_TIMEOUT);
+    }
+
+    /// For tests: 127.0.0.1 stands for the internet, and the rest of
+    /// 127/8 for the user's own network.
+    fn only_127_0_0_1(ip: &IpAddr) -> bool {
+        *ip == IpAddr::from([127, 0, 0, 1])
+    }
+
+    const LOOPBACK: Reach = Reach { ip: only_127_0_0_1 };
+
+    /// A server on `ip` answering one request with `response`.
+    fn serve(ip: [u8; 4], response: String) -> SocketAddr {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind((IpAddr::from(ip), 0)).unwrap();
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = server.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(response.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// A listener on the "private" 127.0.0.2 that must never be reached.
+    fn private() -> std::net::TcpListener {
+        let l = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        l
+    }
+
+    fn untouched(l: &std::net::TcpListener) -> bool {
+        std::thread::sleep(Duration::from_millis(100));
+        matches!(l.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    fn page(head: &str) -> String {
+        let body = format!("<html><head>{head}</head></html>");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect(to: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    /// Previews reach only public addresses: never this device, its
+    /// network, link-local (cloud metadata), the overlay or other private
+    /// space, however the address is written.
+    #[test]
+    fn previews_go_only_to_public_hosts() {
+        let to = |u: &str| goes(PUBLIC, None, &Url::parse(u).unwrap());
+        for no in [
+            "http://127.0.0.1/",
+            "http://10.1.2.3/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://[fd54:6872:6e6f::1]/",
+            "http://[::ffff:192.168.0.1]/",
+            "http://[64:ff9b::a00:1]/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://localhost/",
+            "http://LOCALHOST./",
+            "http://a.localhost/",
+            "http://router/",
+            "http://printer.local/",
+            "ftp://example.com/",
+        ] {
+            assert!(!to(no), "{no}");
+        }
+        for yes in [
+            "https://example.com/",
+            "http://example.com./",
+            "http://93.184.216.34/",
+            "http://[2606:2800:220:1:248:1893:25c8:1946]/",
+            "http://[64:ff9b::5db8:d822]/",
+        ] {
+            assert!(to(yes), "{yes}");
+        }
+        // Never from https down to http.
+        let https = Url::parse("https://a.example/").unwrap();
+        let http = Url::parse("http://a.example/").unwrap();
+        assert!(!goes(PUBLIC, Some(&https), &http));
+        assert!(goes(PUBLIC, Some(&http), &https));
+        assert!(goes(PUBLIC, Some(&http), &http));
+    }
+
+    /// A link to this device isn't fetched at all.
+    #[test]
+    fn previews_of_private_addresses_connect_nowhere() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        assert!(fetch_preview(&format!("http://{addr}/")).is_none());
+        assert!(fetch_link_preview(&format!("http://{addr}/")).is_none());
+        assert!(untouched(&l));
+    }
+
+    /// A public page can't redirect a preview into the user's network,
+    /// nor name an image there.
+    #[test]
+    fn redirects_and_images_stay_public() {
+        let inside = private();
+        let target = inside.local_addr().unwrap();
+        for to in [
+            format!("http://{target}/admin"),
+            format!("http://localhost:{}/admin", target.port()),
+        ] {
+            let outside = serve([127, 0, 0, 1], redirect(&to));
+            let url = format!("http://{outside}/x");
+            assert!(fetch_link_preview_in(&url, LOOPBACK).is_none(), "{to}");
+        }
+        let outside = serve(
+            [127, 0, 0, 1],
+            page(&format!(
+                "<title>Public</title><meta property='og:image' content='http://{target}/cam.jpg'>"
+            )),
+        );
+        let p = fetch_link_preview_in(&format!("http://{outside}/"), LOOPBACK).unwrap();
+        assert_eq!(p.title, "Public");
+        assert!(p.image.is_empty());
+        assert!(untouched(&inside));
+        // Redirects between public addresses are followed.
+        let end = serve([127, 0, 0, 1], page("<title>Moved</title>"));
+        let start = serve([127, 0, 0, 1], redirect(&format!("http://{end}/")));
+        let p = fetch_link_preview_in(&format!("http://{start}/"), LOOPBACK).unwrap();
+        assert_eq!(p.title, "Moved");
     }
 }
