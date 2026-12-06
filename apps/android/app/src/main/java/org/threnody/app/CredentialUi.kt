@@ -23,6 +23,23 @@ import uniffi.threnody_ffi.ThrenodyNode
 object CredentialUi {
     private fun attrs(list: List<ProfileAttr>) = list.joinToString("\n") { "${it.key}: ${it.value}" }
 
+    /** The day a credential expires at the end of (days since 1970, UTC), as a date. */
+    private fun day(expires: UInt): java.time.LocalDate = java.time.LocalDate.ofEpochDay(expires.toLong())
+
+    private fun date(expires: UInt): String =
+        day(expires).format(java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.LONG))
+
+    /**
+     * Every proof shows the expiry. Issuers since 2.0 offer through the end
+     * of a month, so a date of its own could set this holder's proofs apart.
+     */
+    private fun expiryNote(expires: UInt): String {
+        val d = day(expires)
+        val own = d.dayOfMonth != d.lengthOfMonth()
+        return "Valid through ${date(expires)}." +
+            if (own) " Every proof shows this date, and it isn't the end of a month as most are: it could set your proofs apart from other holders'." else ""
+    }
+
     private fun box(a: Activity) = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(a.dp(24), a.dp(8), a.dp(24), 0)
@@ -41,7 +58,7 @@ object CredentialUi {
     fun list(a: Activity, node: ThrenodyNode) {
 Threading.background {
             val held = node.credentials()
-            val names = held.map { "${it.schema} · from ${Threnody.nameOf(node, it.issuer)}\n${attrs(it.attributes)}" }
+            val names = held.map { "${it.schema} · from ${Threnody.nameOf(node, it.issuer)} · until ${date(it.expiresDay)}\n${attrs(it.attributes)}" }
             a.runOnUiThread {
                 val b = SecureBuilder(a).setTitle("Credentials").setNegativeButton("Close", null)
                 if (held.isEmpty()) {
@@ -66,7 +83,7 @@ Threading.background {
         val v = box(a)
         val schema = field(a, "Kind, e.g. hackspace/member")
         val body = field(a, "One per line: key=value", multiLine = true).apply { setText("name=\nmember=yes") }
-        val days = field(a, "Valid for (days)").apply {
+        val days = field(a, "Valid for (days, to the end of that month)").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             setText("365")
         }
@@ -132,7 +149,7 @@ Threading.background {
         val who = Threnody.nameOf(node, offer.peer)
         SecureBuilder(a)
             .setTitle("$who offers you a credential")
-            .setMessage("${offer.schema}\n\n${attrs(offer.attributes)}\n\nKeep it to prove these later, choosing what to show each time.")
+            .setMessage("${offer.schema}\n\n${attrs(offer.attributes)}\n\n${expiryNote(offer.expiresDay)}\n\nKeep it to prove these later, choosing what to show each time.")
             .setPositiveButton("Accept") { _, _ ->
                 Threading.background {
                     try { node.acceptCredentialOffer(offer.id) } catch (e: Exception) { toast(a, "Couldn't accept: ${e.message}") }

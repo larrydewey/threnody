@@ -4466,9 +4466,10 @@ impl App {
                     let row = adw::ActionRow::builder()
                         .title(glib::markup_escape_text(&c.schema))
                         .subtitle(glib::markup_escape_text(&format!(
-                            "{} · from {}",
+                            "{} · from {} · until {}",
                             attrs.join(", "),
-                            this.name(None, &c.issuer)
+                            this.name(None, &c.issuer),
+                            expiry_date(c.expires_day)
                         )))
                         .build();
                     let del = gtk::Button::from_icon_name("user-trash-symbolic");
@@ -4492,7 +4493,8 @@ impl App {
         );
     }
 
-    /// Reviews a credential offer: Later (also Escape) leaves it waiting.
+    /// Reviews a credential offer, with its expiry: Later (also Escape)
+    /// leaves it waiting.
     pub(crate) fn credential_offer(
         self: &Rc<Self>,
         persona: Option<String>,
@@ -4509,9 +4511,10 @@ impl App {
                 self.title_of(persona.as_deref(), &offer.peer)
             ),
             &format!(
-                "{}\n\n{}\n\nKeep it to prove these later, choosing what to show each time.",
+                "{}\n\n{}\n\n{}\n\nKeep it to prove these later, choosing what to show each time.",
                 offer.schema,
-                attrs.join("\n")
+                attrs.join("\n"),
+                expiry_note(offer.expires_day)
             ),
             &[
                 ("later", "Later"),
@@ -4898,6 +4901,29 @@ fn role_notice(role: u8) -> &'static str {
     }
 }
 
+/// The day a credential expires at the end of (days since 1970, UTC).
+fn expiry_date(day: u32) -> String {
+    glib::DateTime::from_unix_utc(i64::from(day) * 86_400)
+        .and_then(|d| d.format("%-d %B %Y"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| format!("day {day}"))
+}
+
+/// An offer's expiry, as the holder should weigh it: every proof shows it,
+/// and issuers since 2.0 offer through the end of a month, so a date of
+/// its own could set this holder's proofs apart (Appendix O).
+fn expiry_note(day: u32) -> String {
+    let date = expiry_date(day);
+    if threnody_core::credential::end_of_month(day) == day {
+        format!("Valid through {date}.")
+    } else {
+        format!(
+            "Valid through {date}. Every proof shows this date, and it isn't the end of a \
+             month as most are: it could set your proofs apart from other holders'."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4971,5 +4997,18 @@ mod connect_tests {
         assert_eq!(connect_stage(0, false), "Trying the addresses in the link…");
         assert_eq!(connect_stage(0, true), "Looking them up…");
         assert!(connect_stage(60_000, true).starts_with("Still trying"));
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    #[test]
+    fn offers_say_when_they_expire_and_whether_that_stands_out() {
+        // 2025-02-28 ends its month; 2025-02-27 doesn't.
+        // (Month names follow the locale.)
+        let date = super::expiry_date(20_147);
+        assert!(date.starts_with("28 ") && date.ends_with(" 2025"), "{date}");
+        assert_eq!(super::expiry_note(20_147), format!("Valid through {date}."));
+        assert!(super::expiry_note(20_146).contains("isn't the end of a month"));
     }
 }

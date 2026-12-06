@@ -5207,7 +5207,10 @@ impl ChatView {
         ));
         b.append(&attrs);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.append(&ui::label("Valid for (days)", &[]));
+        row.append(&ui::label(
+            "Valid for (days, to the end of that month)",
+            &[],
+        ));
         row.append(&days);
         b.append(&row);
         d.set_extra_child(Some(&b));
