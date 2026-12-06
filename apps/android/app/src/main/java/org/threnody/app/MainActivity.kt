@@ -1073,7 +1073,9 @@ class MainActivity : Activity() {
         SettingsPage(this, "Settings").apply {
             section("Privacy")
             toggle("Cover traffic", { Privacy.coverTraffic(ctx) }, {
-                if (it) "Traffic doesn't show when you send. Costs data: about 110 MB a day per contact on mobile data"
+                if (it) "An observer can't tell a busy connection from an idle one, and sizes are padded. What you send " +
+                    "still goes at once, so when you send shows unless \u201cHide when I send\u201d is on. Costs data: " +
+                    "about 110 MB a day per contact on mobile data"
                 else "An observer can see when messages are sent"
             }) { Privacy.setCoverTraffic(ctx, it) }
             toggle("Hide when I send", { Privacy.paceMessages(ctx) }, {

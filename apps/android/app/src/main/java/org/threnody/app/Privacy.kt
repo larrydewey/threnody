@@ -10,7 +10,10 @@ import android.view.WindowManager
  * - screen security: no screenshots or screen recording of the app, and a
  *   blank thumbnail in recent apps;
  * - cover traffic: each session sends a padded frame at a constant rate,
- *   so traffic doesn't show when messages are sent (spec §9 layer 1);
+ *   so an observer can't tell a busy session from an idle one and every
+ *   message is the same size (spec §9 layer 1). What is sent still goes at
+ *   once, so when the user sends shows, unless "Hide when I send" (off
+ *   unless chosen) holds it for the next frame;
  * - onion first: contacts are reached through two-relay onion circuits
  *   when approved relays allow (spec §9 layer 2);
  * - photo metadata: location, camera and times are removed from images
