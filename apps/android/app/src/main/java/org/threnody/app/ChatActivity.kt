@@ -983,12 +983,9 @@ class ChatActivity : Activity() {
                 is NodeEvent.CredentialFailed -> runOnUiThread {
                     Toast.makeText(this, "Credential: ${e.reason}", Toast.LENGTH_LONG).show()
                 }
-                is NodeEvent.GroupMembersChanged -> memberNotice(e)?.let { text ->
-                    runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
-                }
-                is NodeEvent.GroupRoleChanged -> roleNotice(e)?.let { text ->
-                    runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
-                }
+                // "Carol was removed by Bob", "You are now an admin": the
+                // group's history notes these as notices, so the reload
+                // below shows them; a toast as well said it twice.
                 else -> {}
             }
             refreshSoon()
@@ -1382,41 +1379,6 @@ class ChatActivity : Activity() {
                 banner("Only you are in this group. Invite contacts to it.", "Invite" to { inviteToGroup() })
             } else banner("Only you are in this group.")
             null -> {}
-        }
-    }
-
-    /**
-     * "Carol was removed by Bob", "Carol left", or "You removed Carol" for a
-     * change made on another of our devices; nothing for one made on this
-     * device (the screen shows it).
-     */
-    private fun memberNotice(e: NodeEvent.GroupMembersChanged): String? {
-        val who = (e.added + e.removed).firstOrNull() ?: return null
-        val added = e.added.isNotEmpty()
-        val name = Threnody.nameOf(node, who)
-        val by = e.by
-        // No one said, or the member itself: it joined or left.
-        if (by == null || by == who) return if (added) "$name joined" else "$name left"
-        val ours = try {
-            if (by == node.deviceFingerprint()) return null
-            node.devices().any { it.fingerprint == by }
-        } catch (_: Exception) { return null }
-        return when {
-            ours && added -> "You added $name"
-            ours -> "You removed $name"
-            added -> "$name was added by ${Threnody.nameOf(node, by)}"
-            else -> "$name was removed by ${Threnody.nameOf(node, by)}"
-        }
-    }
-
-    /** "You are now an admin", when this device's role changes. */
-    private fun roleNotice(e: NodeEvent.GroupRoleChanged): String? {
-        val me = try { node.deviceFingerprint() } catch (_: Exception) { return null }
-        if (e.member != me) return null
-        return when (e.role.toInt()) {
-            0 -> "You are now an owner"
-            1 -> "You are now an admin"
-            else -> "You are now a member"
         }
     }
 
