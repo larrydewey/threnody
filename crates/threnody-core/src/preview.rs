@@ -853,11 +853,13 @@ mod tests {
         addr
     }
 
-    /// A listener on the "private" 127.0.0.2 that must never be reached.
-    fn private() -> std::net::TcpListener {
-        let l = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+    /// A listener on the "private" 127.0.0.2 that must never be reached,
+    /// where the system has that address (macOS gives loopback only
+    /// 127.0.0.1 unless it is aliased).
+    fn private() -> Option<std::net::TcpListener> {
+        let l = std::net::TcpListener::bind("127.0.0.2:0").ok()?;
         l.set_nonblocking(true).unwrap();
-        l
+        Some(l)
     }
 
     fn untouched(l: &std::net::TcpListener) -> bool {
@@ -939,7 +941,10 @@ mod tests {
     /// nor name an image there.
     #[test]
     fn redirects_and_images_stay_public() {
-        let inside = private();
+        let Some(inside) = private() else {
+            eprintln!("skipped: 127.0.0.2 is not available here");
+            return;
+        };
         let target = inside.local_addr().unwrap();
         for to in [
             format!("http://{target}/admin"),
