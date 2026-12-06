@@ -1,6 +1,7 @@
-- Security release after a full review: safer link previews, pictures and videos from others, meeting points, mailboxes, groups and credentials.
+- Security release after a full review: safer link previews, pictures, videos, mailboxes, groups and credentials.
+- Credential proofs can no longer be forged; proofs and relay tokens from versions before 2.0 are refused.
 - Bluetooth now works on Android 10 and 11.
 - A warning when an account's device history forks.
-- Removing a device from your account now removes it from your groups too.
-- Secret and view-once cards no longer go to your other devices.
-- Messages aren't marked read behind the app lock.
+- Removing a device from your account removes it from your groups.
+- Secret and view-once cards stay on the device that has them.
+- Nothing is marked read behind the app lock.
