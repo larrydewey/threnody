@@ -17,8 +17,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use const_cbor::Decoder;
@@ -159,6 +159,27 @@ pub(crate) struct VolunteerState {
     upkeep: AtomicBool,
     /// Tests only: how to (mis)pay relays.
     test_pay: Mutex<Option<TestPay>>,
+    /// Turns at checking relay tokens (see [`Node::check_token`]).
+    checks: Arc<tokio::sync::Semaphore>,
+    /// Token checks waiting for a turn.
+    checks_waiting: Arc<AtomicUsize>,
+}
+
+/// Relay tokens checked at once, on blocking threads: each costs
+/// pairings (milliseconds), and a burst mustn't stall the async workers
+/// every circuit, directory and meeting point relies on.
+const TOKEN_CHECKS_AT_ONCE: usize = 2;
+/// Token checks that may wait for a turn; past it, a token is refused
+/// at once (the CREATE or Listen goes on unpaid, or is refused).
+const MAX_TOKEN_CHECKS_WAITING: usize = 256;
+
+/// A place among the token checks waiting, given back on drop.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Ways a test client can misbehave toward volunteer relays.
@@ -186,6 +207,8 @@ impl VolunteerState {
             threshold: AtomicUsize::new(0),
             upkeep: AtomicBool::new(false),
             test_pay: Mutex::new(None),
+            checks: Arc::new(tokio::sync::Semaphore::new(TOKEN_CHECKS_AT_ONCE)),
+            checks_waiting: Arc::default(),
         }
     }
 }
@@ -825,6 +848,25 @@ impl Node {
             return false;
         };
         self.spend_pseudonym(token.epoch, nym)
+    }
+
+    /// [`Node::accept_token`] on a blocking thread, a few at a time, so
+    /// checks don't hold up the async workers; false at once when too many
+    /// are waiting already.
+    pub(crate) async fn check_token(&self, token: Vec<u8>, e_pub: Vec<u8>) -> bool {
+        let v = self.vol();
+        let waiting = Waiting(v.checks_waiting.clone());
+        if v.checks_waiting.fetch_add(1, Ordering::Relaxed) >= MAX_TOKEN_CHECKS_WAITING {
+            return false;
+        }
+        let Ok(_turn) = v.checks.clone().acquire_owned().await else {
+            return false;
+        };
+        drop(waiting);
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || node.accept_token(&token, &e_pub))
+            .await
+            .unwrap_or(false)
     }
 
     /// Records a token pseudonym as spent in `epoch`; false if it was
@@ -1530,6 +1572,46 @@ mod tests {
         for i in 0..SEEN_FOLD + 10 {
             assert!(!v.spend_pseudonym(today, nym(i)), "{i} paid again");
         }
+    }
+
+    #[tokio::test]
+    async fn token_checks_queue_only_so_deep() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = threnody_core::store::Home::new(dir.path().join("v"));
+        let identity = home.create_identity(None).unwrap();
+        let (v, _rx) = Node::new(crate::NodeConfig {
+            home,
+            identity,
+            policy: crate::AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        v.set_volunteer(Some(vec!["127.0.0.1:7450".into()]))
+            .unwrap();
+        // A junk token is checked (and refused) off the async workers.
+        assert!(!v.check_token(vec![1; 64], vec![2; 32]).await);
+        assert_eq!(v.vol().checks_waiting.load(Ordering::Relaxed), 0);
+        // With the queue full, the next is refused without waiting.
+        v.vol()
+            .checks_waiting
+            .store(MAX_TOKEN_CHECKS_WAITING, Ordering::Relaxed);
+        let _turns = v
+            .vol()
+            .checks
+            .clone()
+            .acquire_many_owned(TOKEN_CHECKS_AT_ONCE as u32)
+            .await
+            .unwrap();
+        let quick = tokio::time::timeout(
+            Duration::from_secs(1),
+            v.check_token(vec![1; 64], vec![2; 32]),
+        );
+        assert_eq!(quick.await, Ok(false));
+        assert_eq!(
+            v.vol().checks_waiting.load(Ordering::Relaxed),
+            MAX_TOKEN_CHECKS_WAITING
+        );
     }
 
     #[test]

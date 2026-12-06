@@ -20,8 +20,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threnody_core::crypto::random_bytes;
@@ -93,16 +93,10 @@ impl Listeners {
     }
 }
 
-/// Relay tokens a meeting relay checks at once, off the async workers:
-/// each costs pairings, and a burst of them mustn't stall every circuit,
-/// directory and meeting point it serves.
-const MAX_TOKEN_CHECKS_AT_ONCE: usize = 2;
-
+#[derive(Default)]
 pub(crate) struct MeetingState {
     /// Relay side: cookie → the anonymous link registered for it.
     listeners: Mutex<Listeners>,
-    /// Relay side: `Listen` tokens being checked.
-    checks: Arc<tokio::sync::Semaphore>,
     /// Our own meeting point and the link it rides on.
     own: Mutex<Option<(MeetingPoint, PublicIdentity)>>,
     /// `Listen`s waiting for their `Listening`.
@@ -112,19 +106,6 @@ pub(crate) struct MeetingState {
     forced: AtomicBool,
     /// Wakes the loop: something changed that may call for a meeting point.
     kick: tokio::sync::Notify,
-}
-
-impl Default for MeetingState {
-    fn default() -> Self {
-        Self {
-            listeners: Mutex::default(),
-            checks: Arc::new(tokio::sync::Semaphore::new(MAX_TOKEN_CHECKS_AT_ONCE)),
-            own: Mutex::default(),
-            waiting: Mutex::default(),
-            forced: AtomicBool::default(),
-            kick: tokio::sync::Notify::default(),
-        }
-    }
 }
 
 impl Node {
@@ -186,14 +167,7 @@ impl Node {
         };
         let (node, t) = (self.clone(), t.to_vec());
         rt.spawn(async move {
-            let Ok(_turn) = node.meet_state().checks.clone().acquire_owned().await else {
-                return;
-            };
-            let check = node.clone();
-            let paid = tokio::task::spawn_blocking(move || check.accept_token(&t, &cookie))
-                .await
-                .unwrap_or(false);
-            if paid {
+            if node.check_token(t, cookie.to_vec()).await {
                 node.meeting_register(from, cookie, net);
             }
         });

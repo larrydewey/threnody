@@ -284,6 +284,17 @@ impl OnionRoute {
 }
 type CreatedFields = ([u8; 32], Vec<u8>, [u8; 64]);
 
+/// A CREATE being answered, and what was decided about it on arrival.
+#[derive(Clone, Copy)]
+struct Create {
+    from: PublicIdentity,
+    circ: u64,
+    contact: bool,
+    net: Option<[u8; 16]>,
+    anon: bool,
+    meeting: bool,
+}
+
 /// This node as a hop on someone's circuit.
 struct RelayHop {
     keys: HopKeys,
@@ -569,19 +580,70 @@ impl Node {
             self.onion_send_via(&old.0, &OnionMsg::Destroy { circ: old.1 }, true);
             self.onion_destroy(old, true);
         }
-        let admitted = {
-            let st = lock(&self.shared.onion);
-            !st.link_in_use(&(from, circ))
-                && st.hops.keys().filter(|(p, _)| *p == from).count() < MAX_CIRCUITS_PER_PEER
-                && (contact || st.stranger_room(net))
-        };
+        let admitted = self.create_admitted(from, circ, contact, net);
         // A stranger's circuit may end here; it goes further only if paid.
-        let paid = !contact
-            && token.is_some_and(|t| {
-                admitted
-                    && lock(&self.shared.onion).token_check_allowed(Carrier::of(&(from, circ), net))
-                    && self.accept_token(t, e_pub)
-            });
+        // A token costs pairings to check: that happens on a blocking
+        // thread (see `Node::check_token`), and the CREATE is answered
+        // once it is done.
+        let pay = token.filter(|_| !contact && admitted).filter(|_| {
+            lock(&self.shared.onion).token_check_allowed(Carrier::of(&(from, circ), net))
+        });
+        let finish = Create {
+            from,
+            circ,
+            contact,
+            net,
+            anon,
+            meeting,
+        };
+        match (pay, tokio::runtime::Handle::try_current()) {
+            (Some(t), Ok(rt)) => {
+                let (node, t, e_pub) = (self.clone(), t.to_vec(), e_pub.to_vec());
+                rt.spawn(async move {
+                    let paid = node.check_token(t, e_pub.clone()).await;
+                    // Still there, and still room, after the wait?
+                    let live = if anon {
+                        node.anon_addr(&from).is_some()
+                    } else {
+                        node.session_addr(&from).is_some()
+                    };
+                    let admitted = live && node.create_admitted(from, circ, contact, net);
+                    node.finish_create(finish, &e_pub, admitted, paid);
+                });
+            }
+            (Some(t), Err(_)) => {
+                let paid = self.accept_token(t, e_pub);
+                self.finish_create(finish, e_pub, admitted, paid);
+            }
+            (None, _) => self.finish_create(finish, e_pub, admitted, false),
+        }
+    }
+
+    /// Whether a CREATE for link circuit `(from, circ)` fits: a free id,
+    /// room among `from`'s circuits and, for a stranger, among strangers'.
+    fn create_admitted(
+        &self,
+        from: PublicIdentity,
+        circ: u64,
+        contact: bool,
+        net: Option<[u8; 16]>,
+    ) -> bool {
+        let st = lock(&self.shared.onion);
+        !st.link_in_use(&(from, circ))
+            && st.hops.keys().filter(|(p, _)| *p == from).count() < MAX_CIRCUITS_PER_PEER
+            && (contact || st.stranger_room(net))
+    }
+
+    /// Answers a CREATE: CREATED and a new hop if `admitted`, else DESTROY.
+    fn finish_create(&self, c: Create, e_pub: &[u8], admitted: bool, paid: bool) {
+        let Create {
+            from,
+            circ,
+            contact,
+            net,
+            anon,
+            meeting,
+        } = c;
         let responded = admitted
             .then(|| onion::respond(self.identity_ref(), e_pub).ok())
             .flatten();
