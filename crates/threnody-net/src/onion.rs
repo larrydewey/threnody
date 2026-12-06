@@ -390,10 +390,12 @@ impl OnionState {
             || self.creating.contains_key(link)
     }
 
-    /// Whether another stranger's hop fits, from network `net`.
+    /// Whether another stranger's hop fits, from network `net`. Every hop
+    /// that didn't come from a mutually approved neighbour's session is a
+    /// stranger's, whether it came over an anonymous link or a session.
     fn stranger_room(&self, net: Option<[u8; 16]>) -> bool {
-        let strangers = self.hops.iter().filter(|(l, _)| self.anon.contains(l));
-        let (all, here) = strangers.fold((0, 0), |(a, n), (_, h)| {
+        let strangers = self.hops.values().filter(|h| !h.contact);
+        let (all, here) = strangers.fold((0, 0), |(a, n), h| {
             (a + 1, n + usize::from(net.is_some() && h.net == net))
         });
         all < MAX_STRANGER_HOPS && here < MAX_STRANGER_HOPS_PER_NETWORK
@@ -511,10 +513,18 @@ impl Node {
         anon: bool,
     ) {
         let contact = !anon && self.shared.mutual(&from);
-        let net = self
-            .anon_addr(&from)
-            .filter(|_| anon)
-            .map(|a| crate::volunteer::network(a.ip()));
+        // Anyone else is a stranger, however the circuit came: over an
+        // anonymous link or over a session our policy let a stranger
+        // open. Identities cost nothing, so a stranger's limits key on
+        // where it is (a /24 or a /56), the way its connections are let in.
+        let net = if contact {
+            None
+        } else if anon {
+            self.anon_addr(&from)
+        } else {
+            self.session_addr(&from)
+        }
+        .map(|a| crate::volunteer::network(a.ip()));
         let admitted = {
             let st = lock(&self.shared.onion);
             !st.link_in_use(&(from, circ))
@@ -841,18 +851,26 @@ impl Node {
     /// We are the circuit's last hop and a mailbox: someone, hidden from us,
     /// leaves a sealed message for one of our contacts.
     fn onion_deposit_start(&self, up: Link, data: &[u8]) {
-        let anon = lock(&self.shared.onion).anon.contains(&up);
-        let head_len = DEPOSIT_HEAD + if anon { DEPOSIT_TAG } else { 0 };
+        // Only a circuit a mutually approved neighbour carried may leave a
+        // deposit untagged: there the neighbour answers for it. Any other
+        // (over an anonymous link, or over a stranger's session) must show
+        // it holds our deposit key first.
+        let tagged = lock(&self.shared.onion)
+            .hops
+            .get(&up)
+            .is_none_or(|h| !h.contact);
+        let head_len = DEPOSIT_HEAD + if tagged { DEPOSIT_TAG } else { 0 };
         let head = data.get(..head_len).and_then(|h| {
             let to: [u8; 32] = h[..32].try_into().ok()?;
             let total = u32::from_be_bytes(h[32..36].try_into().ok()?) as usize;
             (total <= crate::mailbox::MAX_HELD_BYTES).then_some((to, total))
         });
-        // Over an anonymous link, only a contact's circuit (it holds our
-        // deposit key) gets an answer that depends on who it is for. The
-        // check comes first, so a stranger learns nothing from the answer.
+        // Unless a contact carried it, only a contact's circuit (it holds
+        // our deposit key) gets an answer that depends on who it is for.
+        // The check comes first, so a stranger learns nothing from the
+        // answer.
         let head = head.filter(|(to, _)| {
-            !anon || {
+            !tagged || {
                 let key = *lock(&self.shared.deposit_key);
                 let want = lock(&self.shared.onion)
                     .hops
@@ -1956,6 +1974,83 @@ mod tests {
         node.onion_deposit_start(up, &deposit(up, &contact, max));
         data(up, max - 200);
         assert_eq!(pending(&node), nets + 1);
+    }
+
+    #[tokio::test]
+    async fn a_strangers_session_deposits_only_with_the_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _mrx, maddr) = listening(&dir, "m").await;
+        let contact = threnody_core::Identity::generate().public();
+        m.set_approval(&contact, true).unwrap();
+        lock(&m.shared.contacts)
+            .get_mut(&contact)
+            .unwrap()
+            .remote_approved = true;
+        // A stranger with an ordinary session (our policy lets anyone in).
+        let (a, _arx, _) = listening(&dir, "a").await;
+        a.connect(&maddr, None).await.unwrap();
+        let aid = a.identity();
+        eventually("M has the stranger's session", || {
+            m.session_addr(&aid).is_some()
+        })
+        .await;
+        let here = Some(crate::volunteer::network("127.0.0.1".parse().unwrap()));
+        let hop_from_stranger = |circ| {
+            let (_, e_pub) = CreateState::new(m.identity().fingerprint());
+            m.on_onion_from(aid, &create(circ, e_pub), false);
+            let st = lock(&m.shared.onion);
+            let hop = &st.hops[&(aid, circ)];
+            // A stranger's hop, limited by where the stranger is.
+            assert!(!hop.contact && !hop.full);
+            assert_eq!(hop.net, here);
+            (aid, circ)
+        };
+        let head = |to: &PublicIdentity| {
+            let mut d = to.as_bytes().to_vec();
+            d.extend_from_slice(&8u32.to_be_bytes());
+            d
+        };
+        // Untagged, the deposit is declined whoever it names, so the
+        // answer says nothing about who M's contacts are, and nothing of
+        // it is kept.
+        for (circ, to) in [contact, threnody_core::Identity::generate().public()]
+            .into_iter()
+            .enumerate()
+        {
+            let up = hop_from_stranger(100 + circ as u64);
+            let mut d = head(&to);
+            d.extend_from_slice(&[0; 8]);
+            m.onion_deposit_start(up, &d);
+            assert!(!lock(&m.shared.onion).hops.contains_key(&up), "declined");
+        }
+        assert_eq!(m.held_messages(), 0);
+        // A stranger holding M's deposit key (as a contact's circuit
+        // would) still gets through.
+        let up = hop_from_stranger(1);
+        let key = *lock(&m.shared.deposit_key);
+        let tag = lock(&m.shared.onion).hops[&up]
+            .keys
+            .deposit_tag(&key, contact.as_bytes());
+        let mut d = head(&contact);
+        d.extend_from_slice(&tag);
+        d.extend_from_slice(&[0; 8]);
+        m.onion_deposit_start(up, &d);
+        assert_eq!(m.held_messages(), 1);
+        // A stranger's hops count against its network's share, however
+        // many identities it uses.
+        {
+            let mut st = lock(&m.shared.onion);
+            for i in 0..MAX_STRANGER_HOPS_PER_NETWORK {
+                let (_, e_pub) = CreateState::new(m.identity().fingerprint());
+                let (keys, _, _) = onion::respond(m.identity_ref(), &e_pub).unwrap();
+                let link = (threnody_core::Identity::generate().public(), i as u64);
+                st.hops
+                    .insert(link, RelayHop::new(keys, false, false, here));
+            }
+        }
+        let (_, e_pub) = CreateState::new(m.identity().fingerprint());
+        m.on_onion_from(aid, &create(5000, e_pub), false);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&(aid, 5000)));
     }
 
     #[test]

@@ -2004,6 +2004,15 @@ impl Node {
             .collect()
     }
 
+    /// Where the far end of our direct session with `peer` is (for
+    /// per-network limits on what a stranger's session may do).
+    pub(crate) fn session_addr(&self, peer: &PublicIdentity) -> Option<SocketAddr> {
+        lock(&self.shared.sessions)
+            .get(peer)
+            .filter(|h| h.info.via.is_none())
+            .map(|h| h.info.addr)
+    }
+
     pub fn contacts(&self) -> Contacts {
         lock(&self.shared.contacts).clone()
     }
