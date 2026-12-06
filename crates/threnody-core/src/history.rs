@@ -2194,6 +2194,37 @@ impl Home {
 
     /// Every conversation with stored history. Its files' names don't say
     /// (see [`ConversationId::state_name`]), so this reads each one.
+    /// Every stored conversation with its history, as
+    /// [`Home::load_history`] gives it (expired entries gone), each file
+    /// read and decrypted once. The history lock is held for one file at
+    /// a time, so recording meanwhile waits for one file, not the scan.
+    /// Histories that can't be read are left out.
+    pub fn histories(&self, identity: &Identity, now_ms: u64) -> Vec<(ConversationId, History)> {
+        {
+            let _lock = history_lock();
+            self.migrate_history_names(identity);
+        }
+        let names: Vec<String> = self
+            .state_names()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| is_keyed_name(n))
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let _lock = history_lock();
+                let b = self.load_state(identity, &name).ok()??;
+                let (mut h, c) = History::decode_stored(&b).ok()?;
+                let c = c.filter(|c| c.state_name(identity) == name)?;
+                if h.prune(now_ms) {
+                    self.save_history(identity, c, &h).ok()?;
+                }
+                Some((c, h))
+            })
+            .collect()
+    }
+
     pub fn conversations(&self, identity: &Identity) -> Vec<ConversationId> {
         let _lock = history_lock();
         self.migrate_history_names(identity);

@@ -83,12 +83,15 @@ fn is_change(m: &AppMessage) -> bool {
 /// What an acknowledgement means: our outgoing history entry `local_id`
 /// (in the 1:1 conversation with the acknowledging peer, or in `group`),
 /// or, with `relay_for`, a group message we forwarded for that member,
-/// who sent it with reference `local_id` and wants a receipt.
+/// who sent it with reference `local_id` and wants a receipt; or, with
+/// `sync`, part `local_id` of a run of transcripts to our own device
+/// (`sync`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tag {
     pub local_id: u64,
     pub group: Option<[u8; 16]>,
     pub relay_for: Option<[u8; 32]>,
+    pub sync: bool,
 }
 
 impl Tag {
@@ -96,14 +99,19 @@ impl Tag {
         local_id: 0,
         group: None,
         relay_for: None,
+        sync: false,
     };
     /// Encoded length (see [`Tag::encode`]).
     pub const LEN: usize = 57;
 
-    /// `local id (u64 BE) | flags (1 group, 2 relay_for) | group (16) | relay_for (32)`
+    /// `local id (u64 BE) | flags (1 group, 2 relay_for, 4 sync) | group (16) | relay_for (32)`
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.local_id.to_be_bytes());
-        out.push(u8::from(self.group.is_some()) | (u8::from(self.relay_for.is_some()) << 1));
+        out.push(
+            u8::from(self.group.is_some())
+                | (u8::from(self.relay_for.is_some()) << 1)
+                | (u8::from(self.sync) << 2),
+        );
         out.extend_from_slice(&self.group.unwrap_or_default());
         out.extend_from_slice(&self.relay_for.unwrap_or_default());
     }
@@ -117,6 +125,7 @@ impl Tag {
             local_id,
             group,
             relay_for,
+            sync: b[8] & 4 != 0,
         }
     }
 }
@@ -391,6 +400,20 @@ impl Delivery {
     }
 
     /// Stops sending what `gone` picks out, to whichever peer.
+    /// Stops tracking what is held for `peer` with a tag `gone` picks.
+    pub fn drop_tagged(&mut self, peer: &PublicIdentity, gone: impl Fn(&Tag) -> bool) {
+        if let Some(q) = self.unacked.get_mut(peer) {
+            q.retain(|(_, _, len, tag)| {
+                let keep = !gone(tag);
+                self.unacked_dirty |= !keep && *len <= MAX_PERSISTED;
+                keep
+            });
+            if q.is_empty() {
+                self.unacked.remove(peer);
+            }
+        }
+    }
+
     pub fn drop_where(&mut self, mut gone: impl FnMut(&PublicIdentity, &AppMessage) -> bool) {
         self.unacked.retain(|p, q| {
             q.retain(|(_, m, len, _)| {
@@ -560,6 +583,7 @@ mod tests {
                 local_id: 5,
                 group: Some([7; 16]),
                 relay_for: Some([3; 32]),
+                sync: false,
             },
         ) else {
             panic!()
@@ -573,6 +597,7 @@ mod tests {
                 local_id: 5,
                 group: Some([7; 16]),
                 relay_for: Some([3; 32]),
+                sync: false,
             }]
         );
         assert!(d.acked(&p, &[id]).0.is_empty(), "only once");
@@ -663,6 +688,7 @@ mod tests {
             local_id: 1,
             group: Some([4; 16]),
             relay_for: None,
+            sync: true,
         };
         let mut b = Vec::new();
         t.encode(&mut b);

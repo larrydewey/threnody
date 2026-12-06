@@ -10,7 +10,8 @@
 //! - when a session with one of our devices starts, we send it our outgoing
 //!   entries newer than what it has had from us. The first time, we send
 //!   all of our history, 1:1 and group, so a newly linked device starts
-//!   complete.
+//!   complete. Either goes in bounded runs, oldest first, and the device's
+//!   position moves only as it acknowledges a whole run (`next_run`).
 //!
 //! Receivers merge entries, skipping ones already present, and only from
 //! devices of our own account. Files travel as records (name, size); their
@@ -91,35 +92,111 @@ pub fn decode_left_groups(b: &[u8]) -> Vec<[u8; 16]> {
     }
 }
 
+/// Most transcript messages in one run (see [`Run`]): well within what
+/// delivery tracks for a device.
+pub const RUN_MESSAGES: usize = 32;
+/// And about this many bytes of entries.
+pub(crate) const RUN_BYTES: usize = 4 * 1024 * 1024;
+
 /// Per own device: the time up to which it has our outgoing entries (or,
 /// as `Shared::ticks_sync`, our ticks).
 #[derive(Default)]
 pub(crate) struct SyncState {
     synced: HashMap<[u8; 32], u64>,
+    /// Devices whose first, full transcript is still under way: they
+    /// have everything up to their time in `synced`, and get everything
+    /// after it, not only our own entries.
+    full: BTreeSet<[u8; 32]>,
+    /// The run of transcripts on its way to each device (not saved: a
+    /// run cut short starts again from the device's time).
+    runs: HashMap<[u8; 32], Run>,
+}
+
+/// Transcripts on their way to one of our devices: its time moves to
+/// `upto` once it has acknowledged all `left` of them.
+pub(crate) struct Run {
+    id: u64,
+    left: usize,
+    upto: u64,
+    /// Everything, not only our own entries (a first transcript).
+    everything: bool,
+    /// Whether it carried everything up to now (else another follows).
+    done: bool,
 }
 
 impl SyncState {
-    /// `VERSION (1) || * ( device (32) | until (u64 BE) )`
+    /// `VERSION (1) || * ( device (32) | until (u64 BE) )`, or, with a
+    /// first transcript under way, `2 || * ( device (32) | until (u64
+    /// BE) | flags (1: full) )` (older versions read that as nothing
+    /// synced yet and start over).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![1];
+        let v2 = !self.full.is_empty();
+        let mut out = vec![if v2 { 2 } else { 1 }];
         for (d, t) in &self.synced {
             out.extend_from_slice(d);
             out.extend_from_slice(&t.to_be_bytes());
+            if v2 {
+                out.push(u8::from(self.full.contains(d)));
+            }
         }
         out
     }
 
     pub fn decode(b: &[u8]) -> Self {
         let mut s = Self::default();
-        if let Some((1, rest)) = b.split_first() {
-            for c in rest.as_chunks::<40>().0 {
-                let d: [u8; 32] = c[..32].try_into().unwrap_or_default();
-                let t = u64::from_be_bytes(c[32..].try_into().unwrap_or_default());
-                s.synced.insert(d, t);
+        match b.split_first() {
+            Some((1, rest)) => {
+                for c in rest.as_chunks::<40>().0 {
+                    let d: [u8; 32] = c[..32].try_into().unwrap_or_default();
+                    let t = u64::from_be_bytes(c[32..].try_into().unwrap_or_default());
+                    s.synced.insert(d, t);
+                }
             }
+            Some((2, rest)) => {
+                for c in rest.as_chunks::<41>().0 {
+                    let d: [u8; 32] = c[..32].try_into().unwrap_or_default();
+                    let t = u64::from_be_bytes(c[32..40].try_into().unwrap_or_default());
+                    s.synced.insert(d, t);
+                    if c[40] & 1 != 0 {
+                        s.full.insert(d);
+                    }
+                }
+            }
+            _ => {}
         }
         s
     }
+}
+
+/// Which of `picked` (time, conversation index, size) a run carries: in
+/// time order, up to [`RUN_MESSAGES`] messages of [`CHUNK`] entries per
+/// conversation and about [`RUN_BYTES`], never splitting entries of the
+/// same time. Returns the last time it carries, or None for all of them.
+fn run_cutoff(picked: &mut [(u64, usize, usize)]) -> Option<u64> {
+    picked.sort_unstable();
+    let mut per_conv: HashMap<usize, usize> = HashMap::new();
+    let (mut messages, mut bytes) = (0, 0);
+    let mut i = 0;
+    while i < picked.len() {
+        // Entries of one time go together.
+        let t = picked[i].0;
+        let j = i + picked[i..].iter().take_while(|p| p.0 == t).count();
+        let (mut m, mut b) = (messages, bytes);
+        for &(_, c, size) in &picked[i..j] {
+            let n = per_conv.entry(c).or_default();
+            if n.is_multiple_of(CHUNK) {
+                m += 1;
+            }
+            *n += 1;
+            b += size;
+        }
+        // The first time always goes, so a run always moves on.
+        if i > 0 && (m > RUN_MESSAGES || b > RUN_BYTES) {
+            return Some(picked[i - 1].0);
+        }
+        (messages, bytes, i) = (m, b, j);
+    }
+    None
 }
 
 /// An entry as another device should store it: a file's location is a
@@ -240,55 +317,154 @@ impl Node {
         self.shared.save_state("history-sync", Ok(s.encode()));
     }
 
-    /// Whether `peer` has had our history before.
+    /// Whether `peer` has had our history before, or is getting it.
     pub(crate) fn has_synced(&self, peer: &PublicIdentity) -> bool {
-        lock(&self.shared.sync).synced.contains_key(peer.as_bytes())
+        let s = lock(&self.shared.sync);
+        s.synced.contains_key(peer.as_bytes()) || s.runs.contains_key(peer.as_bytes())
     }
 
-    /// Transcripts to send our own device `peer` as its session starts.
-    pub(crate) fn transcripts_for(&self, peer: &PublicIdentity) -> Vec<AppMessage> {
+    /// Starts sending our own device `peer` the history it lacks, off
+    /// the calling task (it reads every conversation): a run of
+    /// transcripts, and further ones as each is acknowledged.
+    pub(crate) fn start_history_sync(&self, peer: &PublicIdentity) {
+        if !self.is_own_device(peer) {
+            return;
+        }
+        let (node, peer) = (self.clone(), *peer);
+        let work = move || node.next_run(&peer);
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(work);
+            }
+            Err(_) => work(),
+        }
+    }
+
+    /// Sends our own device `peer` the next run of transcripts: entries
+    /// newer than its time (the first time, all of them; after that, our
+    /// own and every group's), oldest first, as much as a run holds. Its
+    /// time moves on only once it acknowledged the whole run
+    /// ([`Node::on_sync_ack`]), so nothing is lost with a session, a
+    /// restart, or a run too big to keep for it.
+    pub(crate) fn next_run(&self, peer: &PublicIdentity) {
         let me = *self.identity().as_bytes();
-        let since = lock(&self.shared.sync).synced.get(peer.as_bytes()).copied();
+        let key = *peer.as_bytes();
+        let (since, full) = {
+            let s = lock(&self.shared.sync);
+            (s.synced.get(&key).copied(), s.full.contains(&key))
+        };
+        let everything = since.is_none() || full;
         let now = now_ms();
         if since.is_none() {
             // The full transcript carries every entry's ticks as they are
-            // now, and every file a contact sent us: nothing to catch up
-            // on beyond it.
+            // when it goes, and every file a contact sent us: nothing to
+            // catch up on before now.
             let mut t = lock(&self.shared.ticks_sync);
-            t.synced.insert(*peer.as_bytes(), now);
+            t.synced.insert(key, now);
             self.shared.save_state(TICKS_STATE, Ok(t.encode()));
             drop(t);
             let mut f = lock(&self.shared.files_sync);
-            f.synced.insert(*peer.as_bytes(), now);
+            f.synced.insert(key, now);
             self.shared.save_state(FILES_STATE, Ok(f.encode()));
         }
-        let mut out = Vec::new();
         let notes = self.notes();
-        for conv in self.shared.home.conversations(self.identity_ref()) {
+        let mut convs: Vec<(ConversationId, Vec<Entry>)> = Vec::new();
+        let mut picked: Vec<(u64, usize, usize)> = Vec::new();
+        for (conv, h) in self.shared.home.histories(self.identity_ref(), now) {
             let group = matches!(conv, ConversationId::Group(_));
-            let Ok(h) = self.history(conv) else { continue };
             let entries: Vec<Entry> = h
                 .entries()
                 .iter()
-                .filter(|e| match since {
-                    // First sync: everything we have.
-                    None => true,
-                    Some(t) => e.at_ms > t && (group || (e.outgoing && e.device == me)),
-                })
+                .filter(|e| since.is_none_or(|t| e.at_ms > t))
+                .filter(|e| everything || group || (e.outgoing && e.device == me))
+                // Each device records the group's goings-on itself.
+                .filter(|e| everything || !group || e.notice.is_none())
                 .cloned()
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            let c = convs.len();
+            picked.extend(entries.iter().map(|e| (e.at_ms, c, e.text.len() + 128)));
+            convs.push((conv, entries));
+        }
+        let cutoff = run_cutoff(&mut picked);
+        drop(picked);
+        let mut out = Vec::new();
+        for (conv, entries) in convs {
+            let entries: Vec<Entry> = entries
+                .into_iter()
+                .filter(|e| cutoff.is_none_or(|t| e.at_ms <= t))
                 .map(|e| portable(e, conv == notes))
                 .collect();
             for chunk in entries.chunks(CHUNK) {
-                // Tracked, so a transcript lost with a dying session is resent.
-                if let Some(m) = self.transcript_message(conv, chunk.to_vec()) {
-                    out.push(self.shared.delivery(|d| d.track(peer, m, Tag::NONE)));
-                }
+                out.extend(self.transcript_message(conv, chunk.to_vec()));
             }
         }
-        let mut s = lock(&self.shared.sync);
-        s.synced.insert(*peer.as_bytes(), now);
-        self.save_sync(&s);
-        out
+        let id = u64::from_le_bytes(threnody_core::crypto::random_bytes()).max(1);
+        {
+            let mut s = lock(&self.shared.sync);
+            s.runs.insert(
+                key,
+                Run {
+                    id,
+                    left: out.len(),
+                    upto: cutoff.unwrap_or(now),
+                    everything,
+                    done: cutoff.is_none(),
+                },
+            );
+        }
+        // An earlier run's transcripts, still held for it, are part of
+        // this one.
+        self.shared.delivery(|d| d.drop_tagged(peer, |t| t.sync));
+        if out.is_empty() {
+            self.on_sync_ack(peer, id);
+            return;
+        }
+        let tag = Tag {
+            local_id: id,
+            sync: true,
+            ..Tag::NONE
+        };
+        for m in out {
+            // Tracked, so one lost with a dying session is resent; none
+            // sent, the run waits for the next session.
+            if self.send_tagged_tracked(peer, m, tag).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// `peer` acknowledged a transcript of run `id`: once it has them all,
+    /// its time moves on, and the next run goes if there is more.
+    pub(crate) fn on_sync_ack(&self, peer: &PublicIdentity, id: u64) {
+        let key = *peer.as_bytes();
+        let more = {
+            let mut s = lock(&self.shared.sync);
+            let Some(r) = s.runs.get_mut(&key).filter(|r| r.id == id) else {
+                return;
+            };
+            r.left = r.left.saturating_sub(1);
+            if r.left > 0 {
+                return;
+            }
+            let Some(r) = s.runs.remove(&key) else {
+                return;
+            };
+            let t = s.synced.entry(key).or_default();
+            *t = (*t).max(r.upto);
+            if r.everything && !r.done {
+                s.full.insert(key);
+            } else {
+                s.full.remove(&key);
+            }
+            self.save_sync(&s);
+            !r.done
+        };
+        if more {
+            self.start_history_sync(peer);
+        }
     }
 
     /// Pushes a new outgoing 1:1 entry to our connected other devices.
@@ -311,9 +487,18 @@ impl Node {
         };
         let mut s = lock(&self.shared.sync);
         for p in own {
+            let k = *p.as_bytes();
             // Devices that never synced get everything when they next connect.
-            if s.synced.contains_key(p.as_bytes()) && self.send_tracked(&p, m.clone()).is_ok() {
-                let t = s.synced.entry(*p.as_bytes()).or_default();
+            if !s.synced.contains_key(&k) && !s.runs.contains_key(&k) {
+                continue;
+            }
+            // Past it, unless a run is under way: its time moves only as
+            // the run is acknowledged.
+            if self.send_tracked(&p, m.clone()).is_ok()
+                && !s.runs.contains_key(&k)
+                && !s.full.contains(&k)
+            {
+                let t = s.synced.entry(k).or_default();
                 *t = (*t).max(entry.at_ms);
             }
         }
@@ -495,8 +680,7 @@ impl Node {
             .copied();
         let notes = self.notes();
         let mut out = Vec::new();
-        for conv in self.shared.home.conversations(self.identity_ref()) {
-            let Ok(h) = self.history(conv) else { continue };
+        for (conv, h) in self.shared.home.histories(self.identity_ref(), now) {
             if self.with_contact(conv) {
                 // As live: never a message request's.
                 let files: Vec<Entry> = received_files_since(h.entries(), files_since)
@@ -638,6 +822,46 @@ mod tests {
             "partial record dropped"
         );
         assert!(SyncState::decode(&[9]).synced.is_empty());
+    }
+
+    #[test]
+    fn a_first_transcript_under_way_is_kept_as_such() {
+        let mut s = SyncState::default();
+        s.synced.insert([1; 32], 5);
+        assert_eq!(s.encode()[0], 1, "as before when nothing is under way");
+        s.synced.insert([2; 32], 7);
+        s.full.insert([2; 32]);
+        let b = s.encode();
+        assert_eq!(b[0], 2);
+        let back = SyncState::decode(&b);
+        assert_eq!(back.synced, s.synced);
+        assert_eq!(back.full, s.full);
+    }
+
+    #[test]
+    fn runs_are_bounded_and_always_move_on() {
+        // Few: all of it.
+        let mut few: Vec<(u64, usize, usize)> = (0..10).map(|i| (i, 0, 10)).collect();
+        assert_eq!(run_cutoff(&mut few), None);
+        // One entry in each of many conversations: RUN_MESSAGES of them.
+        let mut many: Vec<(u64, usize, usize)> =
+            (0..100).map(|i| (100 - i, i as usize, 10)).collect();
+        assert_eq!(run_cutoff(&mut many), Some(RUN_MESSAGES as u64));
+        // One conversation: RUN_MESSAGES chunks of CHUNK entries.
+        let n = (RUN_MESSAGES + 3) * CHUNK;
+        let mut one: Vec<(u64, usize, usize)> = (0..n as u64).map(|i| (i, 0, 1)).collect();
+        assert_eq!(
+            run_cutoff(&mut one),
+            Some((RUN_MESSAGES * CHUNK) as u64 - 1)
+        );
+        // Big entries: about RUN_BYTES.
+        let mut big: Vec<(u64, usize, usize)> = (0..64).map(|i| (i, 0, 1 << 20)).collect();
+        assert_eq!(run_cutoff(&mut big), Some((RUN_BYTES >> 20) as u64 - 1));
+        // Entries of one time are never split, and the first time always
+        // goes, however much it is.
+        let mut tied: Vec<(u64, usize, usize)> = (0..100).map(|i| (5, i, 10)).collect();
+        tied.push((6, 0, 10));
+        assert_eq!(run_cutoff(&mut tied), Some(5));
     }
 
     fn entry(at_ms: u64, outgoing: bool, id: u64) -> Entry {

@@ -1700,6 +1700,7 @@ impl GroupNode {
                         local_id: reference,
                         group: Some(group),
                         relay_for: Some(*from.as_bytes()),
+                        sync: false,
                     }
                 };
                 self.apply_tagged(node, out, false, t, Some(from))
@@ -2919,6 +2920,7 @@ fn tag(local_id: u64, group: &GroupId) -> Tag {
         local_id,
         group: Some(*group),
         relay_for: None,
+        sync: false,
     }
 }
 
@@ -3352,6 +3354,7 @@ mod tests {
             local_id: 9,
             group: Some([1; 16]),
             relay_for: Some([2; 32]),
+            sync: false,
         };
         let o = Identity::generate().public();
         let q = vec![

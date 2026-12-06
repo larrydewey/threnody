@@ -1781,6 +1781,16 @@ impl Node {
         self.queue(peer, msg, Tag::NONE, true)
     }
 
+    /// [`Node::send_tracked`], with `tag` for its acknowledgement.
+    pub(crate) fn send_tagged_tracked(
+        &self,
+        peer: &PublicIdentity,
+        msg: AppMessage,
+        tag: Tag,
+    ) -> Result<()> {
+        self.queue(peer, msg, tag, true)
+    }
+
     fn queue(&self, peer: &PublicIdentity, msg: AppMessage, tag: Tag, always: bool) -> Result<()> {
         let sessions = lock(&self.shared.sessions);
         let h = sessions.get(peer).ok_or(NetError::Closed)?;
@@ -2633,6 +2643,7 @@ where
                             }
                         }
                         node.send_profile(&peer);
+                        node.start_history_sync(&peer);
                         node.device_sync_hello(&peer);
                         node.transfers_hello(&peer);
                         node.offer_to_late_device(&peer);

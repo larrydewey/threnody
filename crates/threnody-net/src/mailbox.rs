@@ -1443,6 +1443,7 @@ mod tests {
             local_id: 9,
             group: Some([1; 16]),
             relay_for: None,
+            sync: false,
         };
         let msg = AppMessage::Text {
             sent_ms: 5,

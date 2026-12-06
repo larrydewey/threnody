@@ -342,7 +342,6 @@ impl Node {
             out.extend(self.contact_sync_message());
             out.extend(self.folders_hello());
             out.extend(self.lists_hello());
-            out.extend(self.transcripts_for(peer));
             if let Some(b) = self.shared_bundle() {
                 out.extend(
                     AccountMsg::SiblingBundle(b)
@@ -393,9 +392,7 @@ impl Node {
         // ours) gets our history now.
         for p in own {
             if !self.has_synced(&p) {
-                for m in self.transcripts_for(&p) {
-                    let _ = self.send(&p, m);
-                }
+                self.start_history_sync(&p);
                 // Its Hello came before it was ours: ticks and file
                 // fetches start now rather than next session.
                 self.device_sync_hello(&p);

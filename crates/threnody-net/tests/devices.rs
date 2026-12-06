@@ -2266,3 +2266,30 @@ async fn a_sibling_brings_back_no_cleared_deleted_or_left_group() {
     assert_eq!(group_texts(&phone.node, cleared), ["new"]);
     assert!(group_texts(&phone.node, left).is_empty());
 }
+
+/// A history bigger than one run of transcripts reaches a new device
+/// whole, run after run as each is acknowledged.
+#[tokio::test]
+async fn a_history_bigger_than_a_run_reaches_a_new_device_whole() {
+    use threnody_core::history::ConversationId;
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = spawn(&dir, "laptop").await;
+    let mut phone = spawn(&dir, "phone").await;
+    // More groups than a run has messages, and one long chat.
+    let groups = threnody_net::sync::RUN_MESSAGES as u8 + 8;
+    for g in 0..groups {
+        laptop.node.record(
+            ConversationId::Group([g; 16]),
+            [9; 32],
+            false,
+            &format!("group {g}"),
+            false,
+            None,
+        );
+    }
+    let code = laptop.node.create_link_code(laptop.addr.clone());
+    phone.node.link_with(&code).await.unwrap();
+    next(&mut phone.rx, |e| matches!(e, Event::HistorySynced { .. })).await;
+    wait_long(|| (0..groups).all(|g| group_texts(&phone.node, [g; 16]) == [format!("group {g}")]))
+        .await;
+}

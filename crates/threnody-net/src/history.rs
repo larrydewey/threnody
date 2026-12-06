@@ -1392,6 +1392,10 @@ impl Node {
     /// tells the app if that changed anything. For a message forwarded on
     /// another member's behalf, only tells the app (to send a receipt).
     pub fn mark_delivered(&self, peer: &PublicIdentity, tag: Tag) {
+        if tag.sync {
+            self.on_sync_ack(peer, tag.local_id);
+            return;
+        }
         if let Some(origin) = tag.relay_for {
             if let Ok(origin) = PublicIdentity::from_bytes(&origin) {
                 self.emit(Event::Delivered {
