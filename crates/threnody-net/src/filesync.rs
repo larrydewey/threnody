@@ -10,7 +10,8 @@
 //!   once it has every byte it checks the BLAKE3 hash, keeps the file
 //!   through the app's [`FileStore`] and records where in history;
 //! - a source answers only from its own history and serves exactly what
-//!   was sent (`media::as_sent`: the metadata-stripped form first);
+//!   was sent ([`served`]: for a file we sent, the metadata-stripped form
+//!   first; one we received, as it came);
 //! - a fetch that stalls, or whose source goes away, starts again from
 //!   where it got to with another source, or the same one later.
 //!
@@ -36,6 +37,20 @@ use threnody_core::{PublicIdentity, now_ms};
 
 use crate::error::{NetError, Result};
 use crate::node::{Event, Node, SessionInfo, lock};
+
+/// What a source serves of a file in its history, now `raw` on disk and
+/// recorded as `size` bytes: for one we sent, what [`as_sent`] gives; for
+/// one we received, the bytes as they came, if they still have that
+/// size. A received file is never parsed here: it came from someone
+/// else, and a sibling fetches new photos and videos by itself, so a
+/// crafted one would otherwise be parsed again on every fetch.
+fn served(raw: Vec<u8>, size: u64, outgoing: bool) -> Option<Vec<u8>> {
+    if outgoing {
+        as_sent(raw, size)
+    } else {
+        (raw.len() as u64 == size).then_some(raw)
+    }
+}
 
 /// Where the app keeps files. Called off the async runtime.
 pub trait FileStore: Send + Sync {
@@ -753,10 +768,10 @@ impl Node {
             .find_file(self.identity_ref(), conv, &want.file, now_ms())
             .ok()
             .flatten();
-        let Some((location, size)) = found
-            .and_then(|e| e.file)
-            .and_then(|f| f.location.map(|l| (l, f.size)))
-        else {
+        let Some((location, size, outgoing)) = found.and_then(|e| {
+            let f = e.file?;
+            Some((f.location?, f.size, e.outgoing))
+        }) else {
             return missing(self);
         };
         lock(&self.shared.file_sync).reading.insert(from, None);
@@ -764,7 +779,7 @@ impl Node {
         let read = move || {
             let data = store
                 .read(&location, MAX_READ)
-                .and_then(|raw| as_sent(raw, size))
+                .and_then(|raw| served(raw, size, outgoing))
                 .map(|d| (*blake3::hash(&d).as_bytes(), Arc::new(d)));
             let next = {
                 let mut fs = lock(&node.shared.file_sync);
@@ -936,6 +951,36 @@ mod tests {
             size,
             at_ms: 1,
         }
+    }
+
+    /// A received file is served as it came, without being parsed; one
+    /// we sent, as it was sent.
+    #[test]
+    fn received_files_are_served_as_they_came() {
+        let bx = |ty: &[u8], body: &[u8]| {
+            let mut b = (8 + body.len() as u32).to_be_bytes().to_vec();
+            b.extend(ty);
+            b.extend(body);
+            b
+        };
+        let mut moov = bx(
+            b"mvhd",
+            &[[0u8; 4], [0xC1; 4], [0xC2; 4], [0x55; 4]].concat(),
+        );
+        moov.extend(bx(b"udta", b"+51.5074-000.1278/"));
+        let mut video = bx(b"ftyp", b"isom\0\0\0\0isom");
+        video.extend(bx(b"moov", &moov));
+        let size = video.len() as u64;
+        assert_eq!(served(video.clone(), size, false), Some(video.clone()));
+        let sent = served(video.clone(), size, true).unwrap();
+        assert_eq!(sent.len(), video.len());
+        assert_ne!(sent, video);
+        // Changed since: nothing.
+        assert_eq!(served(video.clone(), size + 1, false), None);
+        // Damaged, as received: still served as it came.
+        let damaged = [&b"\0\0\0\x10ftypisom"[..], &[0xFF; 64]].concat();
+        let n = damaged.len() as u64;
+        assert_eq!(served(damaged.clone(), n, false), Some(damaged));
     }
 
     fn fetching(size: u64, from: PublicIdentity) -> Fetch {
