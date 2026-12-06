@@ -70,7 +70,7 @@ was_running=false
 if stop_running; then
     was_running=true
 fi
-install -Dm755 "$root/target/release/threnody-desktop" "$exe"
+install -Dm755 "${CARGO_TARGET_DIR:-$root/target}/release/threnody-desktop" "$exe"
 install -Dm644 "$here/data/$id.desktop" "$data/applications/$id.desktop"
 install -Dm644 "$here/data/icons/hicolor/scalable/apps/$id.svg" "$data/icons/hicolor/scalable/apps/$id.svg"
 install -Dm644 "$here/data/icons/hicolor/symbolic/apps/threnody-qr-symbolic.svg" \
