@@ -1274,9 +1274,12 @@ impl App {
         self.refresh();
     }
 
-    fn update_watching(&self) {
+    /// Which chat is on screen, for notifications and reading: none
+    /// while the lock page covers the window.
+    pub(crate) fn update_watching(&self) {
         let open = self.chat.borrow().as_ref().map(|c| c.chat());
         let shown = self.window.is_active()
+            && !self.lock.is_locked()
             && self.window.is_visible()
             && (!self.split.is_collapsed() || self.split.shows_content());
         *self
@@ -1284,6 +1287,19 @@ impl App {
             .watching
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = open.filter(|_| shown);
+    }
+
+    /// The open chat is in front of the user: its notification goes and
+    /// what it shows is read. Nothing while the lock page covers it.
+    pub(crate) fn chat_shown(&self) {
+        if self.lock.is_locked() || !self.window.is_active() {
+            return;
+        }
+        if let Some(c) = self.chat.borrow().as_ref() {
+            self.app
+                .withdraw_notification(&self.notification_id(&c.chat()));
+            c.shown();
+        }
     }
 
     // ----- Events -----
@@ -2135,10 +2151,8 @@ impl App {
                 // metered or power saver is on (`Core::update_foreground`).
                 let on = w.is_active();
                 this.update_watching();
-                if on && let Some(c) = this.chat.borrow().as_ref() {
-                    this.app
-                        .withdraw_notification(&this.notification_id(&c.chat()));
-                    c.shown();
+                if on {
+                    this.chat_shown();
                 }
                 if on {
                     this.check_clipboard();

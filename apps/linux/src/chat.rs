@@ -805,7 +805,7 @@ impl ChatView {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        if !app.window.is_active() || self.persona().is_some() {
+        if !app.window.is_active() || app.lock.is_locked() || self.persona().is_some() {
             return;
         }
         let key = match &self.conv.borrow().chat.target {
@@ -1089,7 +1089,10 @@ impl ChatView {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        if !app.core.settings().flag(settings::SEND_READ) || !app.window.is_active() {
+        if !app.core.settings().flag(settings::SEND_READ)
+            || !app.window.is_active()
+            || app.lock.is_locked()
+        {
             return;
         }
         let ids: Vec<u64> = {

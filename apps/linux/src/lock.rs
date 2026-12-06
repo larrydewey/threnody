@@ -244,6 +244,8 @@ impl Lock {
     pub fn show_lock(&self) {
         let Some(app) = self.app() else { return };
         self.stack.set_visible_child_name("lock");
+        // Nothing is on screen now: no chat is read, and its messages notify.
+        app.update_watching();
         // Decrypted copies of sealed media given to players and other apps.
         crate::core::wipe_plain_copies();
         for _ in 0..16 {
@@ -289,6 +291,9 @@ impl Lock {
         }
         self.status.set_text("");
         app.app.withdraw_notification("message");
+        // The open chat is read only now that it can be seen.
+        app.update_watching();
+        app.chat_shown();
         if let Some(v) = self.queued.take() {
             app.open_variant(&v);
         }
