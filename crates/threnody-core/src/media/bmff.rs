@@ -299,6 +299,36 @@ fn children(d: &[u8], from: usize, to: usize) -> impl Iterator<Item = Result<Box
     })
 }
 
+/// The largest width and height any image property (`ispe`) of a
+/// HEIF or AVIF photo `d` declares, in its `meta` box: what a decoder
+/// would allocate for its largest image, grid tiles and thumbnails
+/// included. None if there is none, or the boxes on the way don't fit.
+pub(super) fn image_extent(d: &[u8]) -> Option<(u32, u32)> {
+    let meta = children(d, 0, d.len()).find_map(|b| b.ok().filter(|b| &b.ty == b"meta"))?;
+    // `meta` is a full box: a version and flags come first.
+    let iprp =
+        children(d, meta.body + 4, meta.end).find_map(|b| b.ok().filter(|b| &b.ty == b"iprp"))?;
+    let ipco =
+        children(d, iprp.body, iprp.end).find_map(|b| b.ok().filter(|b| &b.ty == b"ipco"))?;
+    let mut extent: Option<(u32, u32)> = None;
+    for b in children(d, ipco.body, ipco.end) {
+        let b = b.ok()?;
+        if &b.ty != b"ispe" {
+            continue;
+        }
+        let word = |o: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(
+                d.get(b.body + o..b.body + o + 4)?.try_into().ok()?,
+            ))
+        };
+        // Version and flags, then the width and height.
+        let (w, h) = (word(4)?, word(8)?);
+        let (mw, mh) = extent.unwrap_or((0, 0));
+        extent = Some((mw.max(w), mh.max(h)));
+    }
+    extent
+}
+
 /// The first box of type `ty` directly in `b`. Like reading all of them,
 /// a box that doesn't fit before it is an error.
 fn child(d: &[u8], b: &BoxAt, ty: &[u8; 4]) -> Result<Option<BoxAt>> {

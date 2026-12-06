@@ -74,6 +74,8 @@ pub const HASHES_PER_PART: usize = 8192;
 pub const MAX_NAME: usize = 255;
 /// Largest thumbnail an offer carries (a JPEG, as for link previews).
 pub const MAX_THUMBNAIL: usize = 24 * 1024;
+/// The longest side a thumbnail may declare, in pixels (apps send 320).
+pub const MAX_THUMBNAIL_SIDE: u32 = 2048;
 /// Largest encoded offer: offers are small enough for any mailbox.
 pub const MAX_OFFER_BYTES: usize = 96 * 1024;
 
@@ -267,6 +269,16 @@ pub struct Offer {
     pub thumbnail: Vec<u8>,
 }
 
+/// Whether `t` is a thumbnail an offer may carry: a JPEG of at most
+/// [`MAX_THUMBNAIL`] bytes whose header declares at most
+/// [`MAX_THUMBNAIL_SIDE`] pixels a side (a small file can declare a huge
+/// picture, which would cost its receiver gigabytes to decode).
+fn thumbnail_ok(t: &[u8]) -> bool {
+    t.len() <= MAX_THUMBNAIL
+        && crate::media::kind(t) == Some(crate::media::Kind::Jpeg)
+        && crate::media::fits(t, MAX_THUMBNAIL_SIDE, u64::from(MAX_THUMBNAIL_SIDE).pow(2))
+}
+
 /// `s` cut to at most `max` bytes, at a char boundary.
 fn truncate(mut s: String, max: usize) -> String {
     if s.len() > max {
@@ -347,7 +359,8 @@ impl Offer {
 
     /// Decodes an offer. One over [`MAX_OFFER_BYTES`], naming a file over
     /// [`MAX_OFFERED`] or another piece size, or with both clip bits, is
-    /// malformed. A thumbnail over [`MAX_THUMBNAIL`] is dropped.
+    /// malformed. A thumbnail that isn't a JPEG within [`MAX_THUMBNAIL`]
+    /// bytes and [`MAX_THUMBNAIL_SIDE`] pixels a side is dropped.
     pub fn decode(b: &[u8]) -> Result<Self> {
         if b.len() > MAX_OFFER_BYTES {
             return Err(Error::Malformed("offer too large"));
@@ -372,7 +385,7 @@ impl Offer {
                 10 => album = d.u64()?,
                 11 => {
                     let t = d.bytes()?;
-                    if t.len() <= MAX_THUMBNAIL {
+                    if thumbnail_ok(t) {
                         thumbnail = t.to_vec();
                     }
                 }
@@ -615,7 +628,7 @@ mod tests {
             }),
             caption: "the boat".into(),
             album: 77,
-            thumbnail: vec![0xFF, 0xD8, 0xFF, 1, 2, 3],
+            thumbnail: crate::media::jpeg_declaring(320, 180),
         }
     }
 
@@ -657,6 +670,21 @@ mod tests {
                 .thumbnail
                 .is_empty()
         );
+        // So is one that isn't a JPEG, or declares a huge picture (a
+        // few hundred bytes that would take gigabytes to decode).
+        for bad in [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            crate::media::jpeg_declaring(30000, 30000),
+            crate::media::jpeg_declaring(2049, 10),
+            vec![0xFF, 0xD8, 0xFF, 1, 2, 3],
+        ] {
+            let thumb = Offer {
+                thumbnail: bad,
+                ..offer()
+            };
+            let back = Offer::decode(&thumb.encode().unwrap()).unwrap();
+            assert!(back.thumbnail.is_empty());
+        }
         let long = Offer {
             name: "é".repeat(200),
             ..offer()

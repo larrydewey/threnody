@@ -44,6 +44,9 @@ pub const MAX_PREVIEW_SITE: usize = 100;
 pub const MAX_PREVIEW_URL: usize = 8 * 1024;
 /// Largest preview image (a JPEG thumbnail the sender's app makes).
 pub const MAX_PREVIEW_IMAGE: usize = 24 * 1024;
+/// The longest side a preview image may declare, in pixels (apps send
+/// 400): a small JPEG can declare a huge picture, so receivers check.
+pub const MAX_PREVIEW_IMAGE_SIDE: u32 = 2048;
 /// Largest image [`fetch_link_preview`] downloads for the app to shrink.
 const MAX_FETCHED_IMAGE: usize = 2 * 1024 * 1024;
 
@@ -95,7 +98,11 @@ impl LinkPreview {
         };
         let image = if self.image.len() <= MAX_PREVIEW_IMAGE
             && crate::media::kind(&self.image) == Some(crate::media::Kind::Jpeg)
-        {
+            && crate::media::fits(
+                &self.image,
+                MAX_PREVIEW_IMAGE_SIDE,
+                u64::from(MAX_PREVIEW_IMAGE_SIDE).pow(2),
+            ) {
             self.image
         } else {
             Vec::new()
@@ -675,6 +682,34 @@ mod tests {
             ..card("https://a.example/")
         };
         assert!(big.for_text("https://a.example/").unwrap().image.is_empty());
+        // A JPEG kept, unless it declares a huge picture (a few hundred
+        // bytes that take gigabytes to decode) or its header is unreadable.
+        let fine = LinkPreview {
+            image: crate::media::jpeg_declaring(400, 300),
+            ..card("https://a.example/")
+        };
+        assert!(
+            !fine
+                .for_text("https://a.example/")
+                .unwrap()
+                .image
+                .is_empty()
+        );
+        for bad in [
+            crate::media::jpeg_declaring(30000, 30000),
+            vec![0xFF, 0xD8, 0xFF, 0xE0],
+        ] {
+            let bomb = LinkPreview {
+                image: bad,
+                ..card("https://a.example/")
+            };
+            assert!(
+                bomb.for_text("https://a.example/")
+                    .unwrap()
+                    .image
+                    .is_empty()
+            );
+        }
         // Nothing to show: no card.
         let empty = LinkPreview {
             url: "https://a.example/".into(),

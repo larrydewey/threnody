@@ -81,6 +81,237 @@ pub fn needs_converting(data: &[u8]) -> bool {
     heif || data.starts_with(b"II*\0") || data.starts_with(b"MM\0*")
 }
 
+/// The width and height an image's header declares, read without
+/// decoding anything: what a decoder would allocate for it. JPEG (its
+/// first frame header), PNG (its header chunk), WebP (the canvas and every
+/// frame), GIF (the screen and every frame), and, for photos apps convert
+/// ([`needs_converting`]), HEIF and AVIF (their largest image) and TIFF
+/// (its first image, which is what decoders show). Of several, the widest
+/// and the tallest. None for anything else, for a header that is damaged
+/// or cut short, and for a side of 0 (a JPEG whose height comes later, in
+/// a DNL marker, among them).
+///
+/// A tiny file can declare a huge picture (a decompression bomb): check
+/// this against a limit ([`fits`]) before any decoder sees the bytes.
+pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        jpeg_dimensions(data)?
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // IHDR must come first.
+        if data.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        (be32(data, 16)?, be32(data, 20)?)
+    } else if kind(data) == Some(Kind::Webp) {
+        webp_dimensions(data)?
+    } else if kind(data) == Some(Kind::Gif) {
+        gif_dimensions(data)?
+    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        tiff_dimensions(data)?
+    } else if needs_converting(data) {
+        bmff::image_extent(data)?
+    } else {
+        return None;
+    };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Whether `data` is an image ([`dimensions`]) at most `max_side` pixels
+/// on each side and `max_pixels` in all. Receivers check pictures from
+/// others with this before decoding them, and drop what fails.
+pub fn fits(data: &[u8], max_side: u32, max_pixels: u64) -> bool {
+    dimensions(data).is_some_and(|(w, h)| {
+        w <= max_side && h <= max_side && u64::from(w) * u64::from(h) <= max_pixels
+    })
+}
+
+fn be32(d: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le16(d: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(d.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn le24(d: &[u8], at: usize) -> Option<u32> {
+    let b = d.get(at..at + 3)?;
+    Some(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16)
+}
+
+/// The size in a JPEG's first frame header (SOFn), the segments before it
+/// skipped by their lengths.
+fn jpeg_dimensions(d: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    loop {
+        // Markers may be padded with extra 0xFF bytes.
+        while d.get(i) == Some(&0xFF) && d.get(i + 1) == Some(&0xFF) {
+            i += 1;
+        }
+        if d.get(i) != Some(&0xFF) {
+            return None;
+        }
+        let marker = *d.get(i + 1)?;
+        match marker {
+            0x01 | 0xD0..=0xD7 => {
+                i += 2;
+                continue;
+            }
+            // The end of the image, or a scan, before any frame header.
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes([*d.get(i + 2)?, *d.get(i + 3)?]));
+        if len < 2 {
+            return None;
+        }
+        if is_frame(marker) {
+            // Length, precision, then the height and width.
+            let h = u16::from_be_bytes([*d.get(i + 5)?, *d.get(i + 6)?]);
+            let w = u16::from_be_bytes([*d.get(i + 7)?, *d.get(i + 8)?]);
+            return Some((u32::from(w), u32::from(h)));
+        }
+        i += 2 + len;
+    }
+}
+
+/// The largest of a WebP's canvas (VP8X) and its frames (VP8, VP8L, and
+/// each ANMF frame's placement).
+fn webp_dimensions(d: &[u8]) -> Option<(u32, u32)> {
+    let mut extent: Option<(u32, u32)> = None;
+    let mut grow = |w: u32, h: u32| {
+        let (mw, mh) = extent.unwrap_or((0, 0));
+        extent = Some((mw.max(w), mh.max(h)));
+    };
+    let mut i = 12;
+    while i + 8 <= d.len() {
+        let ty = &d[i..i + 4];
+        let len = usize::try_from(u32::from_le_bytes(d[i + 4..i + 8].try_into().ok()?)).ok()?;
+        let body = i + 8;
+        match ty {
+            b"VP8X" => grow(le24(d, body + 4)? + 1, le24(d, body + 7)? + 1),
+            b"ANMF" => {
+                // Offsets are stored halved; then the frame's size less one.
+                let (x, y) = (le24(d, body)? * 2, le24(d, body + 3)? * 2);
+                let (w, h) = (le24(d, body + 6)? + 1, le24(d, body + 9)? + 1);
+                grow(x + w, y + h);
+                // The frame's own bitstream comes after its 16-byte header.
+                if let Some(frame) = d.get(body + 16..(body + len).min(d.len()))
+                    && let Some((w, h)) = webp_bitstream(frame)
+                {
+                    grow(w, h);
+                }
+            }
+            b"VP8 " | b"VP8L" => {
+                let (w, h) = webp_bitstream(d.get(i..)?)?;
+                grow(w, h);
+            }
+            _ => {}
+        }
+        i = body.checked_add(len)?.checked_add(len & 1)?;
+    }
+    extent
+}
+
+/// The size a VP8 or VP8L chunk at the start of `d` declares.
+fn webp_bitstream(d: &[u8]) -> Option<(u32, u32)> {
+    match d.get(..4)? {
+        // A key frame: its 3-byte tag, the start code, then the
+        // 14-bit width and height (with 2 bits of scaling each).
+        b"VP8 " => {
+            if d.get(11..14)? != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            Some((
+                u32::from(le16(d, 14)? & 0x3FFF),
+                u32::from(le16(d, 16)? & 0x3FFF),
+            ))
+        }
+        // The signature, then the width and height less one, 14 bits each.
+        b"VP8L" => {
+            if *d.get(8)? != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes(d.get(9..13)?.try_into().ok()?);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        _ => None,
+    }
+}
+
+/// The largest of a GIF's logical screen and its frames' placements. A
+/// file cut short counts what came before the cut.
+fn gif_dimensions(d: &[u8]) -> Option<(u32, u32)> {
+    let mut w = u32::from(le16(d, 6)?);
+    let mut h = u32::from(le16(d, 8)?);
+    let mut i = 13 + colour_table(*d.get(10)?);
+    while let Some(&block) = d.get(i) {
+        match block {
+            0x3B => break,
+            0x2C => {
+                let (Some(x), Some(y), Some(fw), Some(fh), Some(&flags)) = (
+                    le16(d, i + 1),
+                    le16(d, i + 3),
+                    le16(d, i + 5),
+                    le16(d, i + 7),
+                    d.get(i + 9),
+                ) else {
+                    break;
+                };
+                w = w.max(u32::from(x) + u32::from(fw));
+                h = h.max(u32::from(y) + u32::from(fh));
+                match sub_blocks(d, i + 11 + colour_table(flags)) {
+                    Ok(end) => i = end,
+                    Err(_) => break,
+                }
+            }
+            0x21 => match sub_blocks(d, i + 2) {
+                Ok(end) => i = end,
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    Some((w, h))
+}
+
+/// The width and height tags (0x100, 0x101) of a TIFF's first image.
+fn tiff_dimensions(t: &[u8]) -> Option<(u32, u32)> {
+    let be = t.starts_with(b"MM");
+    let u16_at = |o: usize| -> Option<u32> {
+        let b: [u8; 2] = t.get(o..o + 2)?.try_into().ok()?;
+        Some(u32::from(if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }))
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = t.get(o..o + 4)?.try_into().ok()?;
+        Some(if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
+    let n = usize::try_from(u16_at(ifd)?).ok()?;
+    let (mut w, mut h) = (None, None);
+    for k in 0..n.min(512) {
+        let e = ifd + 2 + 12 * k;
+        let value = match u16_at(e + 2)? {
+            3 => u16_at(e + 8)?,
+            4 => u32_at(e + 8)?,
+            _ => continue,
+        };
+        match u16_at(e)? {
+            0x100 => w = Some(value),
+            0x101 => h = Some(value),
+            _ => {}
+        }
+    }
+    Some((w?, h?))
+}
+
 /// Removes metadata from `data` if it is an image or video we
 /// understand. A damaged file of a supported kind is an error rather
 /// than being sent with its metadata.
@@ -485,6 +716,28 @@ fn sub_blocks(d: &[u8], mut i: usize) -> Result<usize> {
             return Ok(i);
         }
     }
+}
+
+/// The start of a JPEG (JFIF, quantisation table, frame header, scan
+/// header) declaring `w`×`h`: enough for [`dimensions`], for tests here
+/// and elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn jpeg_declaring(w: u16, h: u16) -> Vec<u8> {
+    let seg = |marker: u8, body: &[u8]| {
+        let mut s = vec![0xFF, marker];
+        s.extend_from_slice(&u16::try_from(body.len() + 2).unwrap().to_be_bytes());
+        s.extend_from_slice(body);
+        s
+    };
+    let mut j = vec![0xFF, 0xD8];
+    j.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
+    j.extend(seg(0xDB, &[0; 65]));
+    let [h1, h0] = h.to_be_bytes();
+    let [w1, w0] = w.to_be_bytes();
+    j.extend(seg(0xC0, &[8, h1, h0, w1, w0, 1, 1, 0x11, 0]));
+    j.extend(seg(0xDA, &[1, 1, 0, 0, 0x3F, 0]));
+    j.extend([0x12, 0x34, 0xFF, 0xD9]);
+    j
 }
 
 #[cfg(test)]
@@ -995,6 +1248,147 @@ mod tests {
         huge.extend(b"mdat");
         huge.extend(u64::MAX.to_be_bytes());
         assert!(strip(huge).is_err());
+    }
+
+    /// Each kind's header read without decoding, so a tiny file that
+    /// declares a huge picture is caught before a decoder sees it.
+    #[test]
+    fn dimensions_come_from_headers() {
+        assert_eq!(dimensions(&jpeg(&exif(6, true))), Some((1, 1)));
+        assert_eq!(
+            dimensions(&jpeg_declaring(30000, 20000)),
+            Some((30000, 20000))
+        );
+        // Progressive frames count; a height left to a DNL marker doesn't.
+        let mut progressive = jpeg_declaring(640, 480);
+        let sof = progressive
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .unwrap();
+        progressive[sof + 1] = 0xC2;
+        assert_eq!(dimensions(&progressive), Some((640, 480)));
+        assert_eq!(dimensions(&jpeg_declaring(640, 0)), None);
+        // A scan before any frame, or a header cut short.
+        assert_eq!(dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
+        let cut = jpeg_declaring(640, 480);
+        assert_eq!(dimensions(&cut[..cut.len() - 20]), None);
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(40000u32.to_be_bytes());
+        png.extend(3u32.to_be_bytes());
+        assert_eq!(dimensions(&png), Some((40000, 3)));
+        let mut late = b"\x89PNG\r\n\x1a\n\0\0\0\x0dtEXt".to_vec();
+        late.extend([0; 8]);
+        assert_eq!(dimensions(&late), None);
+
+        let riff = |chunks: &[u8]| {
+            let mut w = b"RIFF".to_vec();
+            w.extend(u32::try_from(chunks.len() + 4).unwrap().to_le_bytes());
+            w.extend(b"WEBP");
+            w.extend(chunks);
+            w
+        };
+        let chunk = |ty: &[u8], body: &[u8]| {
+            let mut c = ty.to_vec();
+            c.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+            c.extend(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        // Lossy: tag, start code, 14-bit sides.
+        let mut vp8 = vec![0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A];
+        vp8.extend(1000u16.to_le_bytes());
+        vp8.extend(750u16.to_le_bytes());
+        assert_eq!(dimensions(&riff(&chunk(b"VP8 ", &vp8))), Some((1000, 750)));
+        // Lossless: signature, then the sides less one.
+        let bits: u32 = (16383 - 1) | ((99 - 1) << 14);
+        let mut vp8l = vec![0x2F];
+        vp8l.extend(bits.to_le_bytes());
+        assert_eq!(dimensions(&riff(&chunk(b"VP8L", &vp8l))), Some((16383, 99)));
+        // Extended: the canvas, and frames placed beyond it.
+        let mut vp8x = vec![0x10, 0, 0, 0];
+        vp8x.extend(&(99u32).to_le_bytes()[..3]);
+        vp8x.extend(&(49u32).to_le_bytes()[..3]);
+        let mut anmf = Vec::new();
+        anmf.extend(&(5000u32).to_le_bytes()[..3]); // x / 2
+        anmf.extend(&(0u32).to_le_bytes()[..3]);
+        anmf.extend(&(9u32).to_le_bytes()[..3]);
+        anmf.extend(&(9u32).to_le_bytes()[..3]);
+        anmf.extend([0; 4]);
+        let animated = riff(&[chunk(b"VP8X", &vp8x), chunk(b"ANMF", &anmf)].concat());
+        assert_eq!(dimensions(&animated), Some((10010, 50)));
+        assert_eq!(dimensions(&riff(&chunk(b"ICCP", b"colour"))), None);
+
+        // GIF: the screen, and every frame's placement.
+        assert_eq!(dimensions(&gif()), Some((1, 1)));
+        let mut big = b"GIF89a".to_vec();
+        big.extend(10u16.to_le_bytes());
+        big.extend(10u16.to_le_bytes());
+        big.extend([0, 0, 0]);
+        big.extend([0x2C, 0, 0, 0, 0]);
+        big.extend(60000u16.to_le_bytes());
+        big.extend(60000u16.to_le_bytes());
+        big.extend([0, 2, 0]);
+        assert_eq!(dimensions(&big), Some((60000, 60000)));
+
+        // TIFF's first image; HEIF's largest.
+        let mut tiff = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        tiff.extend([0x00, 0x01, 4, 0, 1, 0, 0, 0]);
+        tiff.extend(5000u32.to_le_bytes());
+        tiff.extend([0x01, 0x01, 3, 0, 1, 0, 0, 0]);
+        tiff.extend(4000u16.to_le_bytes());
+        tiff.extend([0, 0]);
+        assert_eq!(dimensions(&tiff), Some((5000, 4000)));
+        let ispe = |w: u32, h: u32| {
+            let mut b = vec![0; 4];
+            b.extend(w.to_be_bytes());
+            b.extend(h.to_be_bytes());
+            bx(b"ispe", &b)
+        };
+        let ipco = bx(b"ipco", &[ispe(4032, 3024), ispe(512, 512)].concat());
+        let meta = bx(
+            b"meta",
+            &[
+                &[0, 0, 0, 0][..],
+                &bx(b"hdlr", &[0; 24]),
+                &bx(b"iprp", &ipco),
+            ]
+            .concat(),
+        );
+        let heic = [bx(b"ftyp", b"heic\0\0\0\0mif1heic"), meta].concat();
+        assert_eq!(dimensions(&heic), Some((4032, 3024)));
+
+        assert_eq!(dimensions(b"not a picture"), None);
+        assert!(fits(&jpeg_declaring(4096, 4096), 4096, 1 << 24));
+        assert!(!fits(&jpeg_declaring(4097, 1), 4096, 1 << 24));
+        assert!(!fits(&jpeg_declaring(4096, 4096), 4096, (1 << 24) - 1));
+        assert!(!fits(b"not a picture", u32::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn dimensions_never_panic_on_damaged_headers() {
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for seed in [jpeg(&exif(6, false)), jpeg_declaring(100, 100), gif()] {
+            for _ in 0..2000 {
+                let mut d = seed.clone();
+                let n = usize::try_from(next() % 4).unwrap() + 1;
+                for _ in 0..n {
+                    let at = usize::try_from(next()).unwrap() % d.len();
+                    d[at] = next() as u8;
+                }
+                let cut = usize::try_from(next()).unwrap() % (d.len() + 1);
+                let _ = dimensions(&d);
+                let _ = dimensions(&d[..cut]);
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,16 @@ use crate::error::{Error, Result};
 pub const MAX_BACKGROUND_PHOTO: usize = 384 * 1024;
 /// The largest group picture, in bytes.
 pub const MAX_PICTURE_PHOTO: usize = 128 * 1024;
+/// The longest side a photo background may declare, in pixels, and the
+/// most pixels in all: above what any app sends (Android and Linux shrink
+/// backgrounds to 1600 pixels, iOS to 1600 points, up to 4800 pixels), far
+/// below what makes decoding one costly. A tiny file can declare a huge
+/// picture, so receivers check the header ([`crate::media::fits`]).
+pub const MAX_BACKGROUND_SIDE: u32 = 8192;
+pub const MAX_BACKGROUND_PIXELS: u64 = 25_000_000;
+/// The longest side a group picture may declare, in pixels (apps send
+/// 512, iOS up to 1536).
+pub const MAX_PICTURE_SIDE: u32 = 2048;
 /// The longest emoji a picture may be (a flag, a family), in bytes.
 const MAX_EMOJI: usize = 32;
 
@@ -467,27 +477,43 @@ impl Theme {
         self.background == Background::Plain && self.accent.is_none() && self.picture.is_none()
     }
 
-    /// Checks what a theme may hold: photos within their limits, and of
-    /// kinds whose metadata is stripped; an emoji that is short and
+    /// Checks what a theme may hold: photos within their limits (in bytes,
+    /// and in the pixels their headers declare), and of kinds whose
+    /// metadata is stripped; an emoji that is short and
     /// printable. Senders strip photos before sending (see
     /// [`crate::media::strip`]); receivers drop a theme that fails.
     pub fn check(&self) -> Result<()> {
-        let image = |b: &[u8], max: usize| -> Result<()> {
+        let image = |b: &[u8], max: usize, side: u32, pixels: u64| -> Result<()> {
             if b.len() > max {
                 return Err(Error::Malformed("theme photo too large"));
             }
             match crate::media::kind(b) {
                 Some(
                     crate::media::Kind::Jpeg | crate::media::Kind::Png | crate::media::Kind::Webp,
-                ) => Ok(()),
-                _ => Err(Error::Malformed("theme photo kind")),
+                ) => {}
+                _ => return Err(Error::Malformed("theme photo kind")),
             }
+            // What its header declares, before anything decodes it.
+            if !crate::media::fits(b, side, pixels) {
+                return Err(Error::Malformed("theme photo dimensions"));
+            }
+            Ok(())
         };
         if let Background::Photo(b) = &self.background {
-            image(b, MAX_BACKGROUND_PHOTO)?;
+            image(
+                b,
+                MAX_BACKGROUND_PHOTO,
+                MAX_BACKGROUND_SIDE,
+                MAX_BACKGROUND_PIXELS,
+            )?;
         }
         match &self.picture {
-            Some(Picture::Photo(b)) => image(b, MAX_PICTURE_PHOTO)?,
+            Some(Picture::Photo(b)) => image(
+                b,
+                MAX_PICTURE_PHOTO,
+                MAX_PICTURE_SIDE,
+                u64::from(MAX_PICTURE_SIDE).pow(2),
+            )?,
             Some(Picture::Emoji { emoji, .. })
                 if emoji.is_empty()
                     || emoji.len() > MAX_EMOJI
@@ -642,20 +668,20 @@ fn decode_picture(d: &mut const_cbor::Decoder<'_>) -> Result<Option<Picture>> {
 mod tests {
     use super::*;
 
-    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
-
     #[test]
     fn themes_round_trip_and_check_what_they_carry() {
+        let jpeg = crate::media::jpeg_declaring(512, 512);
+        let photo = crate::media::jpeg_declaring(4800, 3600);
         for t in packs().into_iter().map(|p| p.theme).chain([
             Theme::plain(9),
             Theme {
                 background: Background::Gradient(1, 2),
                 accent: None,
-                picture: Some(Picture::Photo(JPEG.to_vec())),
+                picture: Some(Picture::Photo(jpeg.clone())),
                 set_ms: 5,
             },
             Theme {
-                background: Background::Photo(JPEG.to_vec()),
+                background: Background::Photo(photo.clone()),
                 accent: Some(0xFF00_0000),
                 picture: None,
                 set_ms: 7,
@@ -664,7 +690,7 @@ mod tests {
             assert_eq!(Theme::decode(&t.encode().unwrap()).unwrap(), t);
         }
         let big = Theme {
-            background: Background::Photo([JPEG, &vec![0; MAX_BACKGROUND_PHOTO]].concat()),
+            background: Background::Photo([&jpeg[..], &vec![0; MAX_BACKGROUND_PHOTO]].concat()),
             ..Theme::plain(1)
         };
         assert!(Theme::decode(&big.encode().unwrap()).is_err(), "too large");
@@ -676,6 +702,31 @@ mod tests {
             Theme::decode(&odd.encode().unwrap()).is_err(),
             "not a still photo"
         );
+        // A small file declaring a huge picture (a decompression bomb),
+        // and one whose header can't be read.
+        for bomb in [
+            crate::media::jpeg_declaring(30000, 30000),
+            crate::media::jpeg_declaring(8193, 100),
+            crate::media::jpeg_declaring(6000, 6000),
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10],
+        ] {
+            let bg = Theme {
+                background: Background::Photo(bomb.clone()),
+                ..Theme::plain(1)
+            };
+            assert!(Theme::decode(&bg.encode().unwrap()).is_err(), "background");
+            let pic = Theme {
+                picture: Some(Picture::Photo(bomb)),
+                ..Theme::plain(1)
+            };
+            assert!(Theme::decode(&pic.encode().unwrap()).is_err(), "picture");
+        }
+        // Within the background's limits, not a picture's.
+        let wide = Theme {
+            picture: Some(Picture::Photo(photo.clone())),
+            ..Theme::plain(1)
+        };
+        assert!(wide.check().is_err());
         let control = Theme {
             picture: Some(Picture::Emoji {
                 emoji: "\u{7}".into(),
