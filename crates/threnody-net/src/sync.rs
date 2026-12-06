@@ -78,6 +78,19 @@ pub(crate) const MAX_ORPHAN_TICKS: usize = 4096;
 /// Entries per transcript message.
 pub const CHUNK: usize = 256;
 
+/// Where a device keeps the groups it left or declined (written by
+/// `threnody_groups::node::GroupNode`): `1 || * group id (16)`. Leaving is
+/// per device, so a sibling's transcripts of those groups are refused.
+pub const LEFT_GROUPS_STATE: &str = "group-left";
+
+/// Reads [`LEFT_GROUPS_STATE`].
+pub fn decode_left_groups(b: &[u8]) -> Vec<[u8; 16]> {
+    match b.split_first() {
+        Some((1, rest)) => rest.as_chunks::<16>().0.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 /// Per own device: the time up to which it has our outgoing entries (or,
 /// as `Shared::ticks_sync`, our ticks).
 #[derive(Default)]
@@ -350,7 +363,15 @@ impl Node {
         else {
             return;
         };
-        // Nothing from before the user cleared this chat.
+        // Leaving a group is per device: one we left stays out of our
+        // history, whatever our other devices still get.
+        if let ConversationId::Group(g) = conv
+            && self.left_groups().contains(&g)
+        {
+            return;
+        }
+        // Nothing from before the user cleared this chat (a group's is
+        // kept with its history, which the merge checks).
         let cleared = self.cleared_at(conv);
         // A location is a path or URI on the device that recorded it,
         // never ours to open or serve, whatever a sibling sends.
@@ -399,6 +420,17 @@ impl Node {
             }
             self.emit(Event::HistorySynced { from, added });
         }
+    }
+
+    /// The groups this device left or declined.
+    fn left_groups(&self) -> Vec<[u8; 16]> {
+        self.shared
+            .home
+            .load_state(self.identity_ref(), LEFT_GROUPS_STATE)
+            .ok()
+            .flatten()
+            .map(|b| decode_left_groups(&b))
+            .unwrap_or_default()
     }
 
     /// Our connected other devices that take ticks and file fetches.

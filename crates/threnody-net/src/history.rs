@@ -187,10 +187,12 @@ impl Node {
     /// Deletes entries by time and device (for entries without an id, such
     /// as older ones or group messages): only here and on our devices'
     /// own copies, never for others.
+    /// Remembered as deleted, so a sibling's transcript doesn't bring it
+    /// back.
     pub fn delete_entry(&self, conv: ConversationId, at_ms: u64, device: [u8; 32]) -> usize {
         self.shared
             .home
-            .delete_entries(self.identity_ref(), conv, now_ms(), |e| {
+            .forget_entries(self.identity_ref(), conv, now_ms(), |e| {
                 e.at_ms == at_ms && e.device == device
             })
             .unwrap_or(0)
@@ -982,7 +984,9 @@ impl Node {
         self.push_contact_sync();
     }
 
-    /// Clears a group's messages on this device (members keep theirs).
+    /// Clears a group's messages on this device (members keep theirs, and
+    /// so do our other devices). Nothing from before now comes back, from
+    /// our other devices' transcripts either.
     pub fn clear_group_conversation(&self, group: [u8; 16]) {
         self.clear_before(ConversationId::Group(group), now_ms());
     }
@@ -991,7 +995,7 @@ impl Node {
         let _ = self
             .shared
             .home
-            .delete_entries(self.identity_ref(), conv, now_ms(), |e| e.at_ms <= t);
+            .clear_entries(self.identity_ref(), conv, now_ms(), t);
     }
 
     /// When the user last cleared the conversation `conv` (0 if never).

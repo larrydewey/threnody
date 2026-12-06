@@ -2174,3 +2174,95 @@ async fn an_absent_contact_learns_of_a_removed_device_through_a_mailbox() {
     );
     let _ = (&mut phone.rx, &mut m.rx, &mut laptop.rx, &mut bob.rx);
 }
+
+/// A group's texts on `n`, as stored.
+fn group_texts(n: &Node, g: [u8; 16]) -> Vec<String> {
+    n.history(threnody_core::history::ConversationId::Group(g))
+        .map(|h| h.entries().iter().map(|e| e.text.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Clearing a group, deleting one of its messages "for me" and leaving a
+/// group are per device: a sibling catching us up brings none of it back.
+#[tokio::test]
+async fn a_sibling_brings_back_no_cleared_deleted_or_left_group() {
+    use threnody_core::history::ConversationId;
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = spawn(&dir, "laptop").await;
+    let phone = spawn(&dir, "phone").await;
+    let code = laptop.node.create_link_code(laptop.addr.clone());
+    phone.node.link_with(&code).await.unwrap();
+    let lid = laptop.node.identity();
+    wait_for(|| phone.node.sessions().iter().any(|s| s.peer == lid)).await;
+    let (cleared, left) = ([1u8; 16], [2u8; 16]);
+    let bob = [9u8; 32];
+    // Both devices get the group's messages themselves, while connected.
+    for text in ["old news", "oops"] {
+        for n in [&laptop.node, &phone.node] {
+            n.record(
+                ConversationId::Group(cleared),
+                bob,
+                false,
+                text,
+                false,
+                None,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // On the phone: one deleted for me, then the group cleared; and
+    // another group left.
+    let oops = phone
+        .node
+        .history(ConversationId::Group(cleared))
+        .unwrap()
+        .entries()
+        .iter()
+        .find(|e| e.text == "oops")
+        .map(|e| e.at_ms)
+        .unwrap();
+    assert_eq!(
+        phone
+            .node
+            .delete_entry(ConversationId::Group(cleared), oops, bob),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone.node.clear_group_conversation(cleared);
+    {
+        let home = Home::new(dir.path().join("phone"));
+        let identity = home.load_identity(None).unwrap();
+        let mut state = vec![1];
+        state.extend_from_slice(&left);
+        home.save_state(&identity, threnody_net::sync::LEFT_GROUPS_STATE, &state)
+            .unwrap();
+    }
+    // Meanwhile the laptop goes on getting both groups' messages.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    laptop.node.record(
+        ConversationId::Group(cleared),
+        bob,
+        false,
+        "new",
+        false,
+        None,
+    );
+    laptop.node.record(
+        ConversationId::Group(left),
+        bob,
+        false,
+        "still there",
+        false,
+        None,
+    );
+
+    // The phone meets the laptop again: it catches up on what's new, and
+    // nothing else.
+    phone.node.disconnect(&lid);
+    wait_for(|| phone.node.sessions().iter().all(|s| s.peer != lid)).await;
+    phone.node.connect(&laptop.addr, None).await.unwrap();
+    wait_for(|| group_texts(&phone.node, cleared) == ["new"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(group_texts(&phone.node, cleared), ["new"]);
+    assert!(group_texts(&phone.node, left).is_empty());
+}

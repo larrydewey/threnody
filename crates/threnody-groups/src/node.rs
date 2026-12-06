@@ -40,7 +40,7 @@ const EXPECTED: &str = "group-expected";
 const OFFERED: &str = "group-offered";
 const OFFERS: &str = "group-offers";
 const REFUSED: &str = "group-refused";
-const LEFT: &str = "group-left";
+const LEFT: &str = threnody_net::sync::LEFT_GROUPS_STATE;
 const OWNER_SEEN: &str = "group-owner-seen";
 const VERSION: u8 = 1;
 const HELD_VERSION: u8 = 4;
@@ -3043,10 +3043,7 @@ fn decode_owner_seen(b: &[u8]) -> Vec<(GroupId, u64)> {
 }
 
 fn decode_left(b: &[u8]) -> Vec<GroupId> {
-    match b.split_first() {
-        Some((&VERSION, rest)) => rest.as_chunks::<16>().0.to_vec(),
-        _ => Vec::new(),
-    }
+    threnody_net::sync::decode_left_groups(b)
 }
 
 fn decode_offered(b: &[u8]) -> Vec<(PublicIdentity, GroupId)> {

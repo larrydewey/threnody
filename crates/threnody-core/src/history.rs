@@ -397,6 +397,69 @@ pub struct History {
     /// The user keeps their own plain look here, whatever the theme
     /// (on this device and synced to their others; never sent).
     pub own_look: bool,
+    /// When the user last cleared this conversation on this device:
+    /// nothing from before it comes back, from a sibling's transcript or
+    /// anywhere else. Per device; transcripts never carry it.
+    pub cleared_ms: u64,
+    /// Entries the user deleted here only ("for me"), oldest first, at
+    /// most [`MAX_FORGOTTEN`]: a sibling's transcript doesn't bring them
+    /// back. Per device; transcripts never carry them.
+    forgotten: Vec<Forgotten>,
+}
+
+/// Entries remembered as deleted on this device (see `History::forgotten`).
+pub const MAX_FORGOTTEN: usize = 256;
+
+/// An entry deleted on this device only, as [`same`] would match it again:
+/// its direction, device, the sender's id for it (0: none), when it was
+/// recorded, and a hash of its text and file name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Forgotten {
+    outgoing: bool,
+    device: [u8; 32],
+    id: u64,
+    at_ms: u64,
+    content: [u8; 8],
+}
+
+impl Forgotten {
+    fn of(e: &Entry) -> Self {
+        Self {
+            outgoing: e.outgoing,
+            device: e.device,
+            id: if e.local_id != 0 {
+                e.local_id
+            } else {
+                e.remote_id
+            },
+            at_ms: e.at_ms,
+            content: content_hash(e),
+        }
+    }
+
+    /// Whether `e` is the entry this was, by the rules of [`same`].
+    fn matches(&self, e: &Entry) -> bool {
+        let f = Self::of(e);
+        if f.outgoing != self.outgoing || f.device != self.device {
+            return false;
+        }
+        if f.id != 0 && self.id != 0 {
+            return f.id == self.id;
+        }
+        f.content == self.content && f.at_ms.abs_diff(self.at_ms) <= 10 * 60 * 1000
+    }
+}
+
+fn content_hash(e: &Entry) -> [u8; 8] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(e.text.len() as u64).to_be_bytes());
+    h.update(e.text.as_bytes());
+    if let Some(f) = &e.file {
+        h.update(f.name.as_bytes());
+    }
+    let mut out = [0; 8];
+    out.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    out
 }
 
 /// When a conversation's new messages notify.
@@ -660,10 +723,15 @@ impl History {
     }
 
     /// Adds `incoming` entries that aren't already here, keeping time
-    /// order. Returns how many were added.
+    /// order. Returns how many were added. Nothing from before the user
+    /// last cleared the conversation here comes back, nor anything they
+    /// deleted here.
     pub fn merge(&mut self, incoming: Vec<Entry>, now_ms: u64) -> usize {
         let mut added = 0;
         for e in incoming {
+            if e.at_ms <= self.cleared_ms || self.forgotten.iter().any(|f| f.matches(&e)) {
+                continue;
+            }
             if !self.entries.iter().any(|x| same(x, &e)) {
                 self.entries.push(e);
                 added += 1;
@@ -696,6 +764,10 @@ impl History {
         self.seen_ms = self.seen_ms.max(newer.seen_ms);
         self.take_theme(newer.theme);
         self.own_look |= newer.own_look;
+        self.cleared_ms = self.cleared_ms.max(newer.cleared_ms);
+        for f in newer.forgotten {
+            self.note_forgotten(f);
+        }
         for p in newer.pinned {
             if !self.pinned.contains(&p) && self.entries.iter().any(|e| e.message_id() == p) {
                 self.pinned.push(p);
@@ -717,7 +789,17 @@ impl History {
             seen_ms: 0,
             theme: None,
             own_look: false,
+            cleared_ms: 0,
+            forgotten: Vec::new(),
         }
+    }
+
+    fn note_forgotten(&mut self, f: Forgotten) {
+        if !self.forgotten.contains(&f) {
+            self.forgotten.push(f);
+        }
+        let extra = self.forgotten.len().saturating_sub(MAX_FORGOTTEN);
+        self.forgotten.drain(..extra);
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -858,6 +940,8 @@ impl History {
                     + usize::from(self.seen_ms != 0)
                     + usize::from(self.theme.is_some())
                     + usize::from(self.own_look)
+                    + usize::from(self.cleared_ms != 0)
+                    + usize::from(!self.forgotten.is_empty())
                     + usize::from(conversation.is_some()),
             )?;
             enc.u8(0)?.u64(VERSION)?;
@@ -882,6 +966,20 @@ impl History {
             }
             if self.own_look {
                 enc.u8(9)?.bool(true)?;
+            }
+            if self.cleared_ms != 0 {
+                enc.u8(10)?.u64(self.cleared_ms)?;
+            }
+            if !self.forgotten.is_empty() {
+                enc.u8(11)?.array_len(self.forgotten.len())?;
+                for f in &self.forgotten {
+                    enc.array_len(5)?
+                        .bool(f.outgoing)?
+                        .bytes(&f.device)?
+                        .u64(f.id)?
+                        .u64(f.at_ms)?
+                        .bytes(&f.content)?;
+                }
             }
             if !self.pinned.is_empty() {
                 enc.u8(3)?.array_len(self.pinned.len())?;
@@ -1043,6 +1141,7 @@ impl History {
         let mut draft = String::new();
         let mut seen_ms = 0;
         let (mut theme, mut own_look) = (None, false);
+        let (mut cleared_ms, mut forgotten) = (0, Vec::new());
         read_map(&mut dec, |k, d| {
             match k {
                 0 => ver = Some(d.u64()?),
@@ -1166,6 +1265,24 @@ impl History {
                 // Kept as stored; one that no longer decodes is dropped.
                 8 => theme = crate::theme::Theme::decode(d.bytes()?).ok(),
                 9 => own_look = d.bool()?,
+                10 => cleared_ms = d.u64()?,
+                11 => {
+                    for _ in 0..d.array_len()? {
+                        if d.array_len()? != 5 {
+                            return Err(Error::Malformed("forgotten entry"));
+                        }
+                        let f = Forgotten {
+                            outgoing: d.bool()?,
+                            device: fixed_bytes::<32>(d)?,
+                            id: d.u64()?,
+                            at_ms: d.u64()?,
+                            content: fixed_bytes::<8>(d)?,
+                        };
+                        if forgotten.len() < MAX_FORGOTTEN {
+                            forgotten.push(f);
+                        }
+                    }
+                }
                 7 => {
                     conversation = Some(
                         ConversationId::from_bytes(d.bytes()?)
@@ -1198,6 +1315,8 @@ impl History {
                 seen_ms,
                 theme,
                 own_look,
+                cleared_ms,
+                forgotten,
             },
             conversation,
         ))
@@ -1626,6 +1745,54 @@ impl Home {
         self.save_history(identity, into, &dst)?;
         self.remove_state(&from.state_name(identity))?;
         Ok(true)
+    }
+
+    /// Clears a conversation on this device: every entry from `t` or
+    /// before goes, and nothing from before then comes back later (a
+    /// sibling's transcript, say). Returns how many went.
+    pub fn clear_entries(
+        &self,
+        identity: &Identity,
+        c: ConversationId,
+        now_ms: u64,
+        t: u64,
+    ) -> Result<usize> {
+        let _lock = history_lock();
+        let mut h = self.load_history(identity, c, now_ms)?;
+        let gone: Vec<Entry> = h.entries.iter().filter(|e| e.at_ms <= t).cloned().collect();
+        h.entries.retain(|e| e.at_ms > t);
+        h.forget_quotes(&gone);
+        if gone.is_empty() && h.cleared_ms >= t {
+            return Ok(0);
+        }
+        h.cleared_ms = h.cleared_ms.max(t);
+        self.save_history(identity, c, &h)?;
+        Ok(gone.len())
+    }
+
+    /// Deletes the entries `pick` chooses on this device only, and
+    /// remembers them (at most [`MAX_FORGOTTEN`]), so a sibling's
+    /// transcript doesn't bring them back. Returns how many went.
+    pub fn forget_entries(
+        &self,
+        identity: &Identity,
+        c: ConversationId,
+        now_ms: u64,
+        pick: impl Fn(&Entry) -> bool,
+    ) -> Result<usize> {
+        let _lock = history_lock();
+        let mut h = self.load_history(identity, c, now_ms)?;
+        let gone: Vec<Entry> = h.entries.iter().filter(|e| pick(e)).cloned().collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        h.entries.retain(|e| !pick(e));
+        h.forget_quotes(&gone);
+        for e in &gone {
+            h.note_forgotten(Forgotten::of(e));
+        }
+        self.save_history(identity, c, &h)?;
+        Ok(gone.len())
     }
 
     /// Deletes the entries `pick` chooses from a conversation; returns how
@@ -2365,6 +2532,48 @@ mod tests {
             assert_eq!(ConversationId::from_bytes(&c.to_bytes()), Some(c));
         }
         assert_eq!(ConversationId::from_bytes(&[2, 0]), None);
+    }
+
+    #[test]
+    fn cleared_and_forgotten_entries_stay_gone() {
+        let mut h = History::default();
+        for (i, t) in ["a", "b", "c"].iter().enumerate() {
+            h.push(entry(i as u64 * 1000, t, None), 0);
+        }
+        // Cleared up to 1000: "a" and "b" never come back by merging.
+        h.entries.retain(|e| e.at_ms > 1000);
+        h.cleared_ms = 1000;
+        let mut forgot = entry(5000, "d", None);
+        forgot.remote_id = 77;
+        h.note_forgotten(Forgotten::of(&forgot));
+        let mut again = forgot.clone();
+        again.at_ms = 9000; // a sibling's own receipt time
+        let added = h.merge(
+            vec![
+                entry(0, "a", None),
+                entry(1000, "b", None),
+                again,
+                entry(3000, "e", None),
+            ],
+            0,
+        );
+        assert_eq!(added, 1);
+        let texts: Vec<&str> = h.entries().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["c", "e"]);
+        // Kept across a save; transcripts carry neither.
+        let back = History::decode(&h.encode().unwrap()).unwrap();
+        assert_eq!((back.cleared_ms, back.forgotten.len()), (1000, 1));
+        let t = History::transcript(h.entries().to_vec());
+        let t = History::decode(&t.encode().unwrap()).unwrap();
+        assert_eq!((t.cleared_ms, t.forgotten.len()), (0, 0));
+        // At most MAX_FORGOTTEN, oldest dropped first.
+        for i in 0..MAX_FORGOTTEN as u64 + 3 {
+            let mut e = entry(i, "x", None);
+            e.remote_id = 1000 + i;
+            h.note_forgotten(Forgotten::of(&e));
+        }
+        assert_eq!(h.forgotten.len(), MAX_FORGOTTEN);
+        assert!(!h.forgotten.contains(&Forgotten::of(&forgot)));
     }
 
     #[test]
