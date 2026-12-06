@@ -394,10 +394,25 @@ impl MediaKey {
             return Err(e);
         }
         if same_file(src, dst) {
-            crate::store::secure_delete(src)?;
+            // The sealed copy is synced: from here on it is the file, and
+            // what is left of the plaintext is only to be destroyed. An
+            // overwrite that fails part way still ends with the sealed copy
+            // in place (the rename replaces what is left), never with a
+            // half-overwritten file and the good copy beside it.
+            let _ = crate::store::secure_delete(src);
         }
         fs::rename(&tmp, dst)?;
+        sync_dir(dst);
         Ok(())
+    }
+
+    /// Whether the file at `path` is sealed media under this key that
+    /// opens to its final chunk: whole and untouched.
+    fn opens_whole(&self, path: &Path) -> bool {
+        fs::File::open(path).is_ok_and(|f| {
+            self.open_stream(std::io::BufReader::new(f), &mut std::io::sink())
+                .is_ok()
+        })
     }
 
     /// Opens the file `src` into `dst` (created or replaced, owner-only):
@@ -442,14 +457,27 @@ impl MediaKey {
             }
         }
         for path in &files {
-            if let Some(target) = sealing_target(path) {
-                // An interrupted in-place seal: done but for the rename
-                // (the plaintext is gone), or not done (it is still there).
-                if target.exists() {
-                    let _ = fs::remove_file(path);
-                } else if is_sealed_file(path).unwrap_or(false) {
-                    let _ = fs::rename(path, &target);
+            let Some(target) = sealing_target(path) else {
+                continue;
+            };
+            // An interrupted seal or replacement. The `.sealing` copy is
+            // written and synced before anything touches the file it is
+            // for, so one that opens to its final chunk is complete and is
+            // the file: whatever is under the name may be plaintext half
+            // overwritten. Finish the job. One that doesn't open was cut
+            // off while being written, and the file it was for is intact.
+            if self.opens_whole(path) {
+                if target.exists() && !is_sealed_file(&target).unwrap_or(true) {
+                    let _ = crate::store::secure_delete(&target);
                 }
+                if fs::rename(path, &target).is_ok() {
+                    sync_dir(&target);
+                }
+            } else if target.exists() {
+                let _ = fs::remove_file(path);
+            } else if is_sealed_file(path).unwrap_or(false) {
+                // Nothing else is left of the file: keep what there is.
+                let _ = fs::rename(path, &target);
             }
         }
         for path in files.iter().filter(|p| sealing_target(p).is_none()) {
@@ -520,6 +548,24 @@ fn write_new(
     Ok(())
 }
 
+/// Makes a rename into `path`'s directory durable (best effort: not every
+/// platform lets a directory be opened and synced).
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Atomically replaces `dst` with what `fill` writes.
 fn replace_with(
     dst: &Path,
@@ -531,6 +577,7 @@ fn replace_with(
         return Err(e);
     }
     fs::rename(&tmp, dst)?;
+    sync_dir(dst);
     Ok(())
 }
 
@@ -760,6 +807,46 @@ mod tests {
             .collect();
         assert!(left.is_empty());
         assert_eq!(k.seal_dir(&dir.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_seal_cut_off_while_overwriting_keeps_the_sealed_copy() {
+        // Killed while the plaintext was being overwritten: the sealed
+        // copy is whole, the file under the name is partly random.
+        let dir = tempfile::tempdir().unwrap();
+        let k = key();
+        let pt = data(CHUNK * 4 + 11);
+        let photo = dir.path().join("photo.jpg");
+        fs::write(sealing_path(&photo), k.seal(&pt)).unwrap();
+        let mut garbage = pt.clone();
+        garbage[..CHUNK * 2].fill(0x5a);
+        fs::write(&photo, &garbage).unwrap();
+        assert_eq!(k.seal_dir(dir.path()).unwrap(), 0);
+        assert!(is_sealed_file(&photo).unwrap());
+        assert_eq!(k.read_file(&photo).unwrap(), pt);
+        assert!(!sealing_path(&photo).exists());
+
+        // A replacement whose write was cut off: the file keeps what it
+        // had, however much of the new copy got written.
+        let video = dir.path().join("video.mp4");
+        k.seal_to_file(&pt, &video).unwrap();
+        let other = k.seal(&data(CHUNK * 3));
+        fs::write(sealing_path(&video), &other[..other.len() - 1]).unwrap();
+        // Under another key it doesn't open either.
+        let doc = dir.path().join("doc.pdf");
+        k.seal_to_file(b"doc", &doc).unwrap();
+        let foreign = MediaKey::from_bytes([10; 32]).seal(b"elsewhere");
+        fs::write(sealing_path(&doc), foreign).unwrap();
+        k.seal_dir(dir.path()).unwrap();
+        assert_eq!(k.read_file(&video).unwrap(), pt);
+        assert_eq!(k.read_file(&doc).unwrap(), b"doc");
+        assert!(!sealing_path(&video).exists());
+        assert!(!sealing_path(&doc).exists());
+
+        // A finished replacement, cut off before its rename, takes over.
+        fs::write(sealing_path(&doc), k.seal(b"doc v2")).unwrap();
+        k.seal_dir(dir.path()).unwrap();
+        assert_eq!(k.read_file(&doc).unwrap(), b"doc v2");
     }
 
     #[test]
