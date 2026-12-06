@@ -132,6 +132,17 @@ struct JoinAccountView: View {
     @State private var busy = false
     @State private var joined: String?
     @State private var failure: String?
+    /// The device that made the code, while asking whether to join it.
+    @State private var confirming: String?
+
+    /// Whether this identity already has contacts or chats, which joining
+    /// hands to the account's devices.
+    private var hasHistory: Bool {
+        store.chats.contains { row in
+            if case .notes = row.ref.target { return false }
+            return row.ref.persona == nil
+        }
+    }
 
     var body: some View {
         Form {
@@ -156,7 +167,8 @@ struct JoinAccountView: View {
                     }
                     Button("Scan QR code", systemImage: "qrcode.viewfinder") { scanning = true }
                     Button {
-                        join()
+                        let issuer = classifyLink(text: code)?.fingerprint ?? ""
+                        if hasHistory { confirming = issuer } else { join() }
                     } label: {
                         if busy { ProgressView() } else { Text("Join").bold() }
                     }
@@ -188,6 +200,12 @@ struct JoinAccountView: View {
                 }
             }
             .ignoresSafeArea()
+        }
+        .confirmationDialog("Join this device's account?", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }), titleVisibility: .visible) {
+            Button("Join and Share Everything", role: .destructive) { join() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The device that made this code, \(confirming ?? ""), and every device of its account will get all of this iPhone's contacts and chat history. Only join if it is your own device.")
         }
         .alert("Couldn't join", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK", role: .cancel) {}

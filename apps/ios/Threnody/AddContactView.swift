@@ -95,15 +95,12 @@ struct AddContactView: View {
                 QRScannerView { code in
                     scanning = false
                     let info = classifyLink(text: code)
-                    if info?.kind == .deviceLink, let info {
-                        // A link code: this device joins that account.
-                        store.joinCode = info.link
-                        dismiss()
-                        // Once this sheet is gone: one sheet at a time.
-                        Task {
-                            try? await Task.sleep(for: .milliseconds(700))
-                            store.pendingJoin = true
-                        }
+                    if info?.kind == .deviceLink {
+                        // Never a way into joining someone's account: whoever
+                        // made the code would get this device's contacts and
+                        // history. That is only ever started on purpose, from
+                        // Settings or onboarding.
+                        fail("Not an invite", "That's a code for linking your own devices, not an invite. To make this iPhone part of your other device's account, use Settings → Join another device's account.")
                     } else if info?.kind != .invite {
                         fail("Not an invite", "That QR code isn't a Threnody invite or link code.")
                     } else if isOwn(info) {
