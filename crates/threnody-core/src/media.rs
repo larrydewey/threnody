@@ -22,7 +22,7 @@ use std::io::{Read, Seek};
 
 use crate::{Error, Result};
 
-pub use bmff::{Edits, MAX_HELD};
+pub use bmff::{Edits, MAX_CHANGES, MAX_HELD};
 
 /// What [`strip`] did.
 #[derive(Debug, PartialEq, Eq)]

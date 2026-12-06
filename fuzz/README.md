@@ -10,7 +10,7 @@ cargo +nightly fuzz run app_message
 cargo +nightly fuzz run credential     # credential messages, presentations, relay tokens
 cargo +nightly fuzz run directory      # directory messages, documents, descriptors, EXTEND cells
 cargo +nightly fuzz run nfc_card       # NFC tap APDUs, card and reader sides (Appendix T)
-cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV), and video edits applied range by range
+cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV), video edits applied range by range, and edits for the input as the start of a far larger video
 cargo +nightly fuzz run transfer       # offers, transfer messages and pieces of large files (Appendix U)
 cargo +nightly fuzz run link_preview   # links found in message text, and link-preview cards checked against them (Appendix C)
 ```
