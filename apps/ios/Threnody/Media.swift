@@ -26,7 +26,9 @@ struct AppError: LocalizedError {
 /// copy of the app's files is useless without the identity's key, as the
 /// identity itself is. Pictures decode from bytes decrypted in memory;
 /// QuickLook and Share get a decrypted copy in the temporary directory
-/// (`plainCopy`), deleted when QuickLook closes, on lock and at start.
+/// (`plainCopy`), made only when the user opens or shares the file and
+/// deleted when QuickLook or the share sheet closes, and on lock and at
+/// start.
 /// Files kept before sealing are read as they are until `sealAll` seals
 /// them at start.
 enum Media {
@@ -295,18 +297,38 @@ enum Media {
         return c
     }()
 
+    /// Kept files whose thumbnail failed (not a picture, too large, can't
+    /// be read), by location and size: not read and decrypted again each
+    /// time their bubble appears.
+    private static let failed = NSCache<NSString, NSNumber>()
+
+    /// The largest kept file a thumbnail is made from. Making one decrypts
+    /// the whole file in memory (several copies of it, briefly), so a
+    /// multi-gigabyte download named like a photo would get the app killed
+    /// whenever its chat opened.
+    static let maxThumbnailSource: UInt64 = 64 * 1024 * 1024
+
     /// The image at `url` turned upright and at most `maxSide` pixels on
-    /// its longer side, or nil if it isn't one, can't be read, or is too
-    /// large to decode. A sealed one is decrypted in memory, never to a
-    /// file; thumbnails are only cached in memory. Call it off the main
-    /// thread.
+    /// its longer side, or nil if it isn't one, can't be read, is larger
+    /// than `maxThumbnailSource` or is too large to decode. A sealed one is
+    /// decrypted in memory, never to a file; thumbnails, and which files
+    /// have none, are only cached in memory. Call it off the main thread.
     static func thumbnail(_ url: URL, maxSide: Int) -> CGImage? {
         let key = "\(url.path)@\(maxSide)" as NSString
         if let hit = thumbs.object(forKey: key) { return hit }
-        guard let data = read(url),
+        // Not before the node is up to decrypt it: that isn't a failure.
+        if isSealedMedia(path: url.path) && sealer == nil { return nil }
+        let size = try? mediaSize(path: url.path)
+        let failure = "\(url.path)|\(size ?? 0)" as NSString
+        if failed.object(forKey: failure) != nil { return nil }
+        guard let size, size <= maxThumbnailSource,
+              let data = read(url),
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let cg = downsample(source, maxSide: maxSide)
-        else { return nil }
+        else {
+            failed.setObject(1, forKey: failure)
+            return nil
+        }
         thumbs.setObject(cg, forKey: key, cost: cg.bytesPerRow * cg.height)
         return cg
     }

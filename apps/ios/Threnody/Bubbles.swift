@@ -254,8 +254,9 @@ struct FileContent: View {
     @State private var unshowable = false
     /// A file that turned out to be an image too large for QuickLook.
     @State private var refused = false
-    /// A decrypted copy to share, for a file QuickLook won't show.
-    @State private var shareURL: URL?
+    /// A decrypted copy being shared, for a file QuickLook won't show:
+    /// made only when Share is tapped, deleted when the share sheet goes.
+    @State private var sharing: PlainShare?
     @Environment(\.offers) private var offers
 
     var body: some View {
@@ -309,9 +310,7 @@ struct FileContent: View {
                 } else if photo && unshowable {
                     // Never handed to QuickLook, which would decode it whole.
                     Label("\(label) · Too large to preview", systemImage: "photo")
-                    if let shareURL {
-                        ShareLink(item: shareURL) { Label("Share", systemImage: "square.and.arrow.up") }
-                    }
+                    if let url { shareButton(url) }
                 } else if photo {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(Color.secondary.opacity(0.2))
@@ -319,9 +318,7 @@ struct FileContent: View {
                         .overlay(ProgressView())
                 } else if refused {
                     Label("\(label) · Too large to preview", systemImage: "paperclip")
-                    if let shareURL {
-                        ShareLink(item: shareURL) { Label("Share", systemImage: "square.and.arrow.up") }
-                    }
+                    if let url { shareButton(url) }
                 } else if let url {
                     Button { open(url, clip: file.clip != nil) } label: {
                         Label(label, systemImage: file.clip == nil ? "paperclip" : (file.clip?.video == true ? "video" : "waveform"))
@@ -337,9 +334,25 @@ struct FileContent: View {
                     image = UIImage(cgImage: cg)
                 } else {
                     unshowable = true
-                    shareURL = try? await offMain { try Media.plainCopy(url) }
                 }
             }
+            .sheet(item: $sharing) { s in
+                ShareSheet(url: s.url).onDisappear { Media.dropPlain(s.url) }
+            }
+        }
+    }
+
+    /// Share, for a file QuickLook won't show: a decrypted copy is made
+    /// only now (never just because the bubble appeared), and deleted once
+    /// the share sheet closes.
+    private func shareButton(_ url: URL) -> some View {
+        Button {
+            Task {
+                guard let plain = try? await offMain({ try Media.plainCopy(url) }) else { return }
+                sharing = PlainShare(url: plain)
+            }
+        } label: {
+            Label("Share", systemImage: "square.and.arrow.up")
         }
     }
 
@@ -364,11 +377,29 @@ struct FileContent: View {
             if safe {
                 onOpen(plain)
             } else {
-                shareURL = plain
+                // Shared from a fresh copy if Share is tapped.
+                Media.dropPlain(plain)
                 refused = true
             }
         }
     }
+}
+
+/// A decrypted copy of a kept file, being shared.
+struct PlainShare: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+/// The system share sheet for one file.
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 /// A message's link card: picture, title, description and site. Tapping
