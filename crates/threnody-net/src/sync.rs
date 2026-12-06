@@ -124,9 +124,21 @@ impl SyncState {
 
 /// An entry as another device should store it: a file's location is a
 /// path on this device, meaningless there.
-fn portable(mut e: Entry) -> Entry {
+/// An entry as it goes to (or comes from) a sibling. A secret or a
+/// view-once card goes only as what it was (Appendix V): what it held
+/// stays on the device that has it, whatever "keep secrets I send" says
+/// there, and a view-once card someone sent us is opened once per device
+/// that got it from them. Only a note to self (`notes`) keeps its card,
+/// which is never view once.
+fn portable(mut e: Entry, notes: bool) -> Entry {
     if let Some(f) = &mut e.file {
         f.location = None;
+    }
+    if let Some(c) = &mut e.card
+        && c.needs_cards()
+        && !(notes && !c.view_once())
+    {
+        *c = c.emptied();
     }
     e.ticked_ms = 0;
     e
@@ -170,7 +182,7 @@ pub(crate) fn received_files_since(entries: &[Entry], since: Option<u64>) -> Vec
             })
         })
         .cloned()
-        .map(portable)
+        .map(|e| portable(e, false))
         .collect()
 }
 
@@ -251,6 +263,7 @@ impl Node {
             self.shared.save_state(FILES_STATE, Ok(f.encode()));
         }
         let mut out = Vec::new();
+        let notes = self.notes();
         for conv in self.shared.home.conversations(self.identity_ref()) {
             let group = matches!(conv, ConversationId::Group(_));
             let Ok(h) = self.history(conv) else { continue };
@@ -263,7 +276,7 @@ impl Node {
                     Some(t) => e.at_ms > t && (group || (e.outgoing && e.device == me)),
                 })
                 .cloned()
-                .map(portable)
+                .map(|e| portable(e, conv == notes))
                 .collect();
             for chunk in entries.chunks(CHUNK) {
                 // Tracked, so a transcript lost with a dying session is resent.
@@ -292,7 +305,8 @@ impl Node {
         if own.is_empty() {
             return;
         }
-        let Some(m) = self.transcript_message(conv, vec![portable(entry.clone())]) else {
+        let notes = conv == self.notes();
+        let Some(m) = self.transcript_message(conv, vec![portable(entry.clone(), notes)]) else {
             return;
         };
         let mut s = lock(&self.shared.sync);
@@ -334,7 +348,7 @@ impl Node {
         if peers.is_empty() {
             return;
         }
-        let Some(m) = self.transcript_message(conv, vec![portable(entry.clone())]) else {
+        let Some(m) = self.transcript_message(conv, vec![portable(entry.clone(), false)]) else {
             return;
         };
         // Past it for those, so a session start doesn't send it again (and
@@ -380,7 +394,7 @@ impl Node {
             .iter()
             .filter(|e| e.at_ms > cleared)
             .cloned()
-            .map(portable)
+            .map(|e| portable(e, conv == self.notes()))
             .collect();
         let files: Vec<Entry> = entries
             .iter()
@@ -774,9 +788,55 @@ mod tests {
             clip: None,
             forwarded: false,
         });
-        let p = portable(e);
+        let p = portable(e, false);
         assert_eq!(p.ticked_ms, 0);
         assert_eq!(p.file.unwrap().location, None);
+    }
+
+    #[test]
+    fn transcripts_carry_no_secret_or_view_once_card() {
+        use threnody_core::card::{Card, CardItem, ContactCard, SecretCard, SecretField};
+        let secret = Card::new(CardItem::Secret(SecretCard {
+            title: "bank".into(),
+            fields: vec![SecretField {
+                name: "pin".into(),
+                value: "1234".into(),
+                hidden: true,
+            }],
+            ..SecretCard::default()
+        }));
+        let mut once = Card::new(CardItem::Contact(ContactCard {
+            name: "Carol".into(),
+            ..ContactCard::default()
+        }));
+        once.flags |= threnody_core::card::CARD_VIEW_ONCE;
+        assert!(secret.is_secret() && once.view_once());
+        for (card, notes, kept) in [
+            (&secret, false, false),
+            (&secret, true, true),
+            (&once, false, false),
+            (&once, true, false),
+        ] {
+            let e = Entry {
+                card: Some(card.clone()),
+                ..entry(1, true, 1)
+            };
+            let p = portable(e, notes).card.unwrap();
+            assert_eq!(&p == card, kept, "{card:?} in notes {notes}");
+            if !kept {
+                assert_eq!(p, card.emptied());
+            }
+        }
+        // Anything else goes as it is.
+        let plain = Card::new(CardItem::Contact(ContactCard {
+            name: "Dan".into(),
+            ..ContactCard::default()
+        }));
+        let e = Entry {
+            card: Some(plain.clone()),
+            ..entry(1, true, 1)
+        };
+        assert_eq!(portable(e, false).card, Some(plain));
     }
 
     #[test]
