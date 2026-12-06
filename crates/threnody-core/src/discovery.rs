@@ -114,16 +114,22 @@ pub fn beacon_port(data: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes([p[0], p[1]]))
 }
 
+/// Whether `data` has a beacon's shape: a header and a whole number of
+/// tags, no more than a beacon carries. Cheap; check it before gathering
+/// keys to [`recognise`] with.
+pub fn looks_like_beacon(data: &[u8]) -> bool {
+    data.len() >= HEADER_LEN + TAG_LEN
+        && (data.len() - HEADER_LEN).is_multiple_of(TAG_LEN)
+        && (data.len() - HEADER_LEN) / TAG_LEN <= MAX_TAGS.div_ceil(TAG_BLOCK) * TAG_BLOCK
+}
+
 /// Returns every candidate `(peer, port)` whose tag appears in `data`.
 pub fn recognise<'a>(
     data: &[u8],
     candidates: impl IntoIterator<Item = (&'a PublicIdentity, &'a [u8; 32])>,
     now_secs: u64,
 ) -> Vec<(PublicIdentity, u16)> {
-    if data.len() < HEADER_LEN + TAG_LEN
-        || !(data.len() - HEADER_LEN).is_multiple_of(TAG_LEN)
-        || (data.len() - HEADER_LEN) / TAG_LEN > MAX_TAGS.div_ceil(TAG_BLOCK) * TAG_BLOCK
-    {
+    if !looks_like_beacon(data) {
         return Vec::new();
     }
     let (nonce, rest) = data.split_at(NONCE_LEN);
@@ -171,6 +177,11 @@ mod tests {
         assert!(recognise(&b, [(&bob, &k_ab)], now).is_empty());
         // Alice does not recognise her own beacon as coming from bob/carol.
         assert!(recognise(&b, [(&bob, &k_ab), (&carol, &k_ac)], now).is_empty());
+        // Its shape is told apart from junk before any key is tried.
+        assert!(looks_like_beacon(&b));
+        assert!(!looks_like_beacon(&b[..b.len() - 1]));
+        assert!(!looks_like_beacon(&b[..HEADER_LEN]));
+        assert!(!looks_like_beacon(&[0; 4096]));
     }
 
     #[test]

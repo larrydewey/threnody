@@ -2004,6 +2004,26 @@ impl Node {
             .collect()
     }
 
+    /// Every key a mutually approved contact's probes and beacons may be
+    /// made with, and whether it times its probes: copied out of the
+    /// contact book under its lock, without the rest of the book, since
+    /// anyone may send what is checked against them.
+    pub(crate) fn mutual_probe_keys(&self) -> Vec<(PublicIdentity, [u8; 32], bool)> {
+        lock(&self.shared.contacts)
+            .iter()
+            .filter(|c| c.mutually_approved())
+            .flat_map(|c| c.recognition_keys().map(|k| (c.key, *k, c.timed_probes)))
+            .collect()
+    }
+
+    /// [`Node::mutual_probe_keys`] without the timing.
+    pub(crate) fn mutual_recognition_keys(&self) -> Vec<(PublicIdentity, [u8; 32])> {
+        self.mutual_probe_keys()
+            .into_iter()
+            .map(|(p, k, _)| (p, k))
+            .collect()
+    }
+
     /// Where the far end of our direct session with `peer` is (for
     /// per-network limits on what a stranger's session may do).
     pub(crate) fn session_addr(&self, peer: &PublicIdentity) -> Option<SocketAddr> {

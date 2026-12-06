@@ -24,7 +24,6 @@ use threnody_core::crypto::random_bytes;
 use threnody_core::rendezvous::{
     self, Candidate, CandidateKind, Candidates, FLAG_SYMMETRIC, epoch, record_keys,
 };
-use threnody_core::store::{Contact, Contacts};
 use threnody_core::{PublicIdentity, now_ms};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -85,6 +84,11 @@ const MAX_PUNCHES: usize = 4;
 const MAX_STRANGER_PUNCHES: usize = 2;
 /// Candidates probed per contact (so at most 32 probes in flight).
 const MAX_TARGETS: usize = 8;
+/// Probe-shaped datagrams looked at per source (an IPv4 address or an
+/// IPv6 /64) per second.
+const MAX_PROBES_PER_SOURCE: u32 = 16;
+/// Sources counted at once; past it, new ones wait for the next second.
+const MAX_PROBE_SOURCES: usize = 4096;
 /// Waits before punching a contact again after failures.
 const BACKOFF: [Duration; 3] = [
     Duration::from_secs(120),
@@ -240,6 +244,8 @@ pub(crate) struct Inner {
     meet_at: HashMap<PublicIdentity, Vec<threnody_core::rendezvous::MeetingPoint>>,
     meeting_now: HashSet<PublicIdentity>,
     punches: HashMap<PublicIdentity, Arc<Punch>>,
+    /// Per source: start of the current second and probes looked at in it.
+    probe_rate: HashMap<crate::gate::Source, (Instant, u32)>,
     /// Failures so far and when punching may start again.
     backoff: HashMap<PublicIdentity, (usize, Instant)>,
     /// When we last started punching each contact (ms).
@@ -1412,15 +1418,14 @@ impl Node {
             }
             // A contact's discovery key, or for someone found through a
             // handle (Appendix S), the handle's probe key.
-            let Some((d, timed)) = self
-                .contacts()
+            // (Looked up in place: this runs every second of a punch.)
+            let contact = lock(&self.shared.contacts)
                 .get(&peer)
-                .and_then(|c| c.discovery_key.map(|d| (d, c.timed_probes)))
-                .or_else(|| {
-                    let keys = lock(&self.rdv().handles.probe_keys);
-                    keys.get(&peer).map(|(d, _)| (*d, false))
-                })
-            else {
+                .and_then(|c| c.discovery_key.map(|d| (d, c.timed_probes)));
+            let Some((d, timed)) = contact.or_else(|| {
+                let keys = lock(&self.rdv().handles.probe_keys);
+                keys.get(&peer).map(|(d, _)| (*d, false))
+            }) else {
                 break false;
             };
             let brisk = start.elapsed() < punch.brisk || lively.elapsed() < LIVELY_FOR;
@@ -1510,14 +1515,20 @@ impl Node {
             }
             return;
         }
-        if !self.reach_enabled() {
+        if !self.reach_enabled() || !rendezvous::looks_like_probe(data) || !self.probe_allowed(src)
+        {
             return;
         }
-        let handle_keys: Vec<(PublicIdentity, [u8; 32])> = lock(&self.rdv().handles.probe_keys)
+        let mut handle_keys: Vec<(PublicIdentity, [u8; 32])> = lock(&self.rdv().handles.probe_keys)
             .iter()
             .map(|(p, (k, _))| (*p, *k))
             .collect();
-        let Some(peer) = recognise(data, now_ms() / 1000, &self.contacts(), &handle_keys) else {
+        handle_keys.retain(|(p, _)| !self.shared.mutual(p));
+        let keys = ProbeKeys {
+            contacts: self.mutual_probe_keys(),
+            handles: handle_keys,
+        };
+        let Some(peer) = recognise(data, now_ms() / 1000, &keys) else {
             return;
         };
         let punch = lock(&self.rdv().inner).punches.get(&peer).cloned();
@@ -1579,6 +1590,29 @@ impl Node {
         }
     }
 
+    /// Whether a probe-shaped datagram from `src` is looked at: each costs
+    /// a few hashes per contact key, and anyone may send them, so one
+    /// source gets [`MAX_PROBES_PER_SOURCE`] a second. A peer punching
+    /// toward us sends one or two a second to each address.
+    fn probe_allowed(&self, src: SocketAddr) -> bool {
+        let source = crate::gate::Source::ip(src.ip());
+        let now = Instant::now();
+        let mut inner = lock(&self.rdv().inner);
+        let rate = &mut inner.probe_rate;
+        if rate.len() >= MAX_PROBE_SOURCES {
+            rate.retain(|_, (s, _)| now.duration_since(*s) < Duration::from_secs(1));
+            if rate.len() >= MAX_PROBE_SOURCES {
+                return false;
+            }
+        }
+        let (start, n) = rate.entry(source).or_insert((now, 0));
+        if now.duration_since(*start) >= Duration::from_secs(1) {
+            (*start, *n) = (now, 0);
+        }
+        *n += 1;
+        *n <= MAX_PROBES_PER_SOURCE
+    }
+
     /// A session peer told us the address it sees us at.
     pub(crate) fn on_observed(&self, peer: PublicIdentity, addr: SocketAddr) {
         let addr = canonical(addr);
@@ -1606,34 +1640,40 @@ pub(crate) fn probes_for(
     probes
 }
 
+/// The keys probes are recognised by.
+pub(crate) struct ProbeKeys {
+    /// Mutually approved contacts' keys, and whether each times its
+    /// probes (see [`Node::mutual_probe_keys`]).
+    pub(crate) contacts: Vec<(PublicIdentity, [u8; 32], bool)>,
+    /// Probe keys of handles and invites, per peer met through one.
+    pub(crate) handles: Vec<(PublicIdentity, [u8; 32])>,
+}
+
 /// Who sent probe `data`, if anyone we know: a mutually approved contact
-/// or someone found through a handle (`handle_keys`, Appendix S).
+/// or someone found through a handle (`keys.handles`, Appendix S).
 ///
 /// A timed probe is recognised from every mutually approved contact,
 /// whatever we last heard about its build, so two sides that disagree
 /// about it still recognise each other. An untimed one, which anyone who
 /// once saw it could replay, is never recognised from a contact that
 /// times its probes.
-pub(crate) fn recognise(
-    data: &[u8],
-    now_secs: u64,
-    contacts: &Contacts,
-    handle_keys: &[(PublicIdentity, [u8; 32])],
-) -> Option<PublicIdentity> {
-    fn keys(c: &Contact) -> impl Iterator<Item = (&PublicIdentity, &[u8; 32])> {
-        c.recognition_keys().map(move |k| (&c.key, k))
-    }
-    let mutual = || contacts.iter().filter(|c| c.mutually_approved());
-    let timed = mutual().flat_map(keys);
+pub(crate) fn recognise(data: &[u8], now_secs: u64, keys: &ProbeKeys) -> Option<PublicIdentity> {
+    let timed = keys.contacts.iter().map(|(p, k, _)| (p, k));
     // A handle's probe key is public to everyone holding the handle: it
     // never stands for a mutually approved contact, whose probes use the
     // key only the two share (a knock can name anyone).
-    let untimed = mutual().filter(|c| !c.timed_probes).flat_map(keys).chain(
-        handle_keys
-            .iter()
-            .filter(|(p, _)| !contacts.get(p).is_some_and(Contact::mutually_approved))
-            .map(|(p, k)| (p, k)),
-    );
+    let mutual = |p: &PublicIdentity| keys.contacts.iter().any(|(c, _, _)| c == p);
+    let untimed = keys
+        .contacts
+        .iter()
+        .filter(|(_, _, timed)| !timed)
+        .map(|(p, k, _)| (p, k))
+        .chain(
+            keys.handles
+                .iter()
+                .filter(|(p, _)| !mutual(p))
+                .map(|(p, k)| (p, k)),
+        );
     rendezvous::recognise_timed_probe(data, now_secs, timed)
         .or_else(|| rendezvous::recognise_probe(data, untimed))
 }
@@ -1777,6 +1817,7 @@ pub(crate) async fn get_latest(dht: &AsyncDht, key: &[u8; 32], salt: &[u8]) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use threnody_core::store::Contacts;
 
     #[test]
     fn probes_are_recognised_when_the_sides_disagree_about_timing() {
@@ -1788,28 +1829,58 @@ mod tests {
         (c.local_approved, c.remote_approved) = (true, true);
         c.set_discovery_key(d);
         let now = now_ms() / 1000;
+        let recognise = |p: &[u8], book: &Contacts| {
+            let contacts = book
+                .iter()
+                .filter(|c| c.mutually_approved())
+                .flat_map(|c| c.recognition_keys().map(|k| (c.key, *k, c.timed_probes)))
+                .collect();
+            let keys = ProbeKeys {
+                contacts,
+                handles: Vec::new(),
+            };
+            recognise(p, now, &keys)
+        };
 
         // Bob hasn't seen Alice's new Hello yet, but she already times
         // her probes: he still knows them.
         book.get_mut(&alice).unwrap().timed_probes = false;
         let timed = rendezvous::timed_probe(&d, &alice, now);
-        assert_eq!(recognise(&timed, now, &book, &[]), Some(alice));
+        assert_eq!(recognise(&timed, &book), Some(alice));
 
         // The other way round: Alice still thinks Bob is old, Bob knows
         // she times. What she sends includes a probe he accepts.
         book.get_mut(&alice).unwrap().timed_probes = true;
         let sent = probes_for(&d, &alice, false);
         assert_eq!(sent.len(), 2);
-        assert!(
-            sent.iter()
-                .any(|p| recognise(p, now, &book, &[]) == Some(alice))
-        );
+        assert!(sent.iter().any(|p| recognise(p, &book) == Some(alice)));
         // But an untimed probe alone is still refused for her.
-        assert_eq!(
-            recognise(&rendezvous::probe(&d, &alice), now, &book, &[]),
-            None
-        );
+        assert_eq!(recognise(&rendezvous::probe(&d, &alice), &book), None);
         assert_eq!(probes_for(&d, &alice, true).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_source_gets_only_so_many_probes_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = threnody_core::store::Home::new(dir.path().join("n"));
+        let identity = home.create_identity(None).unwrap();
+        let (node, _rx) = Node::new(crate::NodeConfig {
+            home,
+            identity,
+            policy: crate::AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        let src: SocketAddr = "203.0.113.7:7450".parse().unwrap();
+        for _ in 0..MAX_PROBES_PER_SOURCE {
+            assert!(node.probe_allowed(src));
+        }
+        assert!(!node.probe_allowed(src));
+        // Another port of the same address is the same source; another
+        // address is not.
+        assert!(!node.probe_allowed("203.0.113.7:9".parse().unwrap()));
+        assert!(node.probe_allowed("203.0.113.8:7450".parse().unwrap()));
     }
 
     #[test]

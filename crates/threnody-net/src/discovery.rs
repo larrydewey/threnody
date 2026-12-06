@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use threnody_core::discovery::{BLE_TAGS, beacon, beacon_with, recognise};
+use threnody_core::discovery::{BLE_TAGS, beacon, beacon_with, looks_like_beacon, recognise};
 use threnody_core::{PublicIdentity, now_ms};
 use tokio::net::UdpSocket;
 
@@ -151,13 +151,11 @@ impl Node {
 
     #[doc(hidden)]
     pub fn ble_heard_at(&self, data: &[u8], now: Instant) -> Option<(PublicIdentity, u16)> {
-        let contacts = self.contacts();
-        let candidates: Vec<_> = contacts
-            .iter()
-            .filter(|c| c.mutually_approved())
-            .flat_map(|c| c.recognition_keys().map(move |k| (&c.key, k)))
-            .collect();
-        let found = recognise(data, candidates, now_ms() / 1000);
+        if !looks_like_beacon(data) {
+            return None;
+        }
+        let keys = self.mutual_recognition_keys();
+        let found = recognise(data, keys.iter().map(|(p, k)| (p, k)), now_ms() / 1000);
         let sessions = self.sessions();
         let mut st = crate::node::lock(&self.shared.ble);
         st.heard_since
@@ -213,15 +211,16 @@ impl Node {
                     r = sock.recv_from(&mut buf) => r,
                     () = &mut closed => break,
                 };
+                // Anyone on the LAN can send here: junk costs no more
+                // than a look at its length.
                 let Ok((n, src)) = received else {
                     continue;
                 };
-                let contacts = node.contacts();
-                let candidates: Vec<_> = contacts
-                    .iter()
-                    .filter(|c| c.mutually_approved())
-                    .flat_map(|c| c.recognition_keys().map(move |k| (&c.key, k)))
-                    .collect();
+                if !looks_like_beacon(&buf[..n]) {
+                    continue;
+                }
+                let keys = node.mutual_recognition_keys();
+                let candidates = keys.iter().map(|(p, k)| (p, k));
                 for (peer, port) in recognise(&buf[..n], candidates, now_ms() / 1000) {
                     let addr = SocketAddr::new(src.ip(), port);
                     let connected = node.sessions().iter().any(|s| s.peer == peer);

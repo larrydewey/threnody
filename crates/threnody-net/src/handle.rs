@@ -1118,21 +1118,23 @@ mod tests {
         // A handle's public probe key kept under its name doesn't make
         // probes from anyone holding the handle count as the contact's.
         node.add_probe_key(friend, [9; 32]);
+        let k = knocker(&node);
+        let keys = crate::reach::ProbeKeys {
+            contacts: node.mutual_probe_keys(),
+            handles: lock(&node.handles().probe_keys)
+                .iter()
+                .map(|(p, (k, _))| (*p, *k))
+                .collect(),
+        };
         let forged = threnody_core::rendezvous::probe(&[9; 32], &friend);
-        let keys: Vec<_> = lock(&node.handles().probe_keys)
-            .iter()
-            .map(|(p, (k, _))| (*p, *k))
-            .collect();
         assert_eq!(
-            crate::reach::recognise(&forged, now_ms() / 1000, &node.contacts(), &keys),
+            crate::reach::recognise(&forged, now_ms() / 1000, &keys),
             None
         );
         // A stranger's still is.
-        let k = knocker(&node);
-        let keys = [(k, [9; 32])];
         let probe = threnody_core::rendezvous::probe(&[9; 32], &k);
         assert_eq!(
-            crate::reach::recognise(&probe, now_ms() / 1000, &node.contacts(), &keys),
+            crate::reach::recognise(&probe, now_ms() / 1000, &keys),
             Some(k)
         );
     }
