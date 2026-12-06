@@ -238,9 +238,24 @@ fn webp_bitstream(d: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// How many frames a GIF holds (as far as it can be read), for a player
+/// to weigh what playing it costs; 0 for anything else.
+pub fn gif_frames(data: &[u8]) -> usize {
+    if kind(data) != Some(Kind::Gif) {
+        return 0;
+    }
+    gif_walk(data).map_or(0, |(_, _, frames)| frames)
+}
+
 /// The largest of a GIF's logical screen and its frames' placements. A
 /// file cut short counts what came before the cut.
 fn gif_dimensions(d: &[u8]) -> Option<(u32, u32)> {
+    gif_walk(d).map(|(w, h, _)| (w, h))
+}
+
+/// A GIF's extent ([`gif_dimensions`]) and its number of frames.
+fn gif_walk(d: &[u8]) -> Option<(u32, u32, usize)> {
+    let mut frames = 0;
     let mut w = u32::from(le16(d, 6)?);
     let mut h = u32::from(le16(d, 8)?);
     let mut i = 13 + colour_table(*d.get(10)?);
@@ -259,6 +274,7 @@ fn gif_dimensions(d: &[u8]) -> Option<(u32, u32)> {
                 };
                 w = w.max(u32::from(x) + u32::from(fw));
                 h = h.max(u32::from(y) + u32::from(fh));
+                frames += 1;
                 match sub_blocks(d, i + 11 + colour_table(flags)) {
                     Ok(end) => i = end,
                     Err(_) => break,
@@ -271,7 +287,7 @@ fn gif_dimensions(d: &[u8]) -> Option<(u32, u32)> {
             _ => break,
         }
     }
-    Some((w, h))
+    Some((w, h, frames))
 }
 
 /// The width and height tags (0x100, 0x101) of a TIFF's first image.
@@ -1332,6 +1348,14 @@ mod tests {
         big.extend(60000u16.to_le_bytes());
         big.extend([0, 2, 0]);
         assert_eq!(dimensions(&big), Some((60000, 60000)));
+        assert_eq!(gif_frames(&gif()), 1);
+        assert_eq!(gif_frames(&big), 1);
+        let mut many = big[..13].to_vec();
+        for _ in 0..5 {
+            many.extend(b"\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        }
+        assert_eq!(gif_frames(&many), 5);
+        assert_eq!(gif_frames(&jpeg_declaring(1, 1)), 0);
 
         // TIFF's first image; HEIF's largest.
         let mut tiff = b"II*\0\x08\0\0\0\x02\0".to_vec();

@@ -3,10 +3,14 @@
 //! as on every other device; in the dark style, light backgrounds deepen.
 
 use adw::prelude::*;
-use gtk::gdk;
-use gtk::gdk::gdk_pixbuf::{Pixbuf, PixbufLoader};
+use gtk::{gdk, glib};
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::rc::Rc;
+
+use crate::ui;
+use crate::viewer::{self, Lru};
 use threnody_ffi::{BackgroundInfo, PatternInfo, PictureInfo, ShapeInfo, ThemeInfo};
 
 /// Accent colours on offer (the same on every app).
@@ -122,16 +126,107 @@ fn tile(pattern: PatternInfo, ink: u32, paper: u32, side: i32) -> Option<gtk::ca
     Some(surface)
 }
 
-fn pixbuf(data: &[u8]) -> Option<Pixbuf> {
-    let loader = PixbufLoader::new();
-    loader.write(data).ok()?;
-    loader.close().ok()?;
-    loader.pixbuf()
+/// Longest side a background photo is decoded at.
+const BACKGROUND_SIDE: i32 = 2048;
+/// Longest side a group's photo is decoded at (avatars are at most 128
+/// across, twice that on a high-density screen).
+const PICTURE_SIDE: i32 = 256;
+/// Bytes of pixels the decoded backgrounds and pictures may hold.
+const BACKGROUND_BUDGET: usize = 64 << 20;
+const PICTURE_BUDGET: usize = 32 << 20;
+
+/// A background photo decoded for cairo: premultiplied ARGB32 rows.
+struct Plane {
+    data: Vec<u8>,
+    stride: usize,
+    width: i32,
+    height: i32,
 }
 
-/// Draws `bg` over `w`×`h`, the pattern tile `tile_px` across; nothing for
-/// a plain background.
-pub fn draw(cr: &gtk::cairo::Context, w: i32, h: i32, bg: &BackgroundInfo, tile_px: i32) {
+thread_local! {
+    /// Keys photos by their bytes, with a key no one else knows, so a
+    /// photo can't be made to collide with another's.
+    static HASHER: std::collections::hash_map::RandomState = Default::default();
+    /// Decoded backgrounds and pictures by their key (None: not a picture
+    /// we will show), so a redraw or a rebuilt list never decodes again.
+    static BACKGROUNDS: RefCell<Lru<u64, Option<gtk::cairo::ImageSurface>>> =
+        RefCell::new(Lru::new(BACKGROUND_BUDGET));
+    static PICTURES: RefCell<Lru<u64, Option<gdk::Texture>>> =
+        RefCell::new(Lru::new(PICTURE_BUDGET));
+    /// Photos being decoded.
+    static PENDING: RefCell<HashSet<u64>> = RefCell::default();
+    /// Avatars waiting for a group's photo, by the avatar.
+    static WAITING: RefCell<Vec<(glib::WeakRef<adw::Avatar>, u64)>> = RefCell::default();
+}
+
+fn key(tag: &[u8], data: &[u8]) -> u64 {
+    HASHER.with(|h| h.hash_one((tag, data)))
+}
+
+/// A background photo, decoded once: off the main thread, measured from
+/// its header first and refused if too large (`viewer::pixbuf_from`;
+/// the contact chose the bytes). None until it is ready, when `area` is
+/// redrawn.
+fn background(data: &[u8], area: &gtk::DrawingArea) -> Option<gtk::cairo::ImageSurface> {
+    let k = key(b"background", data);
+    if let Some(hit) = BACKGROUNDS.with(|c| c.borrow_mut().get(&k)) {
+        return hit;
+    }
+    if !PENDING.with(|p| p.borrow_mut().insert(k)) {
+        return None;
+    }
+    let (data, weak) = (data.to_vec(), area.downgrade());
+    ui::bg(
+        move || {
+            let d = viewer::load_bounded_from(data, BACKGROUND_SIDE).ok()?;
+            let (w, h) = (
+                usize::try_from(d.width).ok()?,
+                usize::try_from(d.height).ok()?,
+            );
+            let (data, stride) = viewer::to_cairo_argb(&d.bytes, w, h, d.stride, d.has_alpha);
+            Some(Plane {
+                data,
+                stride,
+                width: d.width,
+                height: d.height,
+            })
+        },
+        move |plane| {
+            let surface = plane.and_then(|p| {
+                gtk::cairo::ImageSurface::create_for_data(
+                    p.data,
+                    gtk::cairo::Format::ARgb32,
+                    p.width,
+                    p.height,
+                    i32::try_from(p.stride).ok()?,
+                )
+                .ok()
+            });
+            let cost = surface.as_ref().map_or(1, |s| {
+                (s.stride().max(0) as usize) * (s.height().max(1) as usize)
+            });
+            BACKGROUNDS.with(|c| c.borrow_mut().insert(k, surface, cost));
+            PENDING.with(|p| p.borrow_mut().remove(&k));
+            if let Some(area) = weak.upgrade() {
+                area.queue_draw();
+            }
+        },
+    );
+    None
+}
+
+/// Draws `bg` over `w`×`h` of `area`, the pattern tile `tile_px` across;
+/// nothing for a plain background. A photo is decoded once, off the main
+/// thread: until it is ready (or if it can't be shown) nothing is drawn,
+/// and `area` is redrawn when it is.
+pub fn draw(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    w: i32,
+    h: i32,
+    bg: &BackgroundInfo,
+    tile_px: i32,
+) {
     let (w, h) = (f64::from(w), f64::from(h));
     match bg {
         BackgroundInfo::Plain => {}
@@ -162,15 +257,15 @@ pub fn draw(cr: &gtk::cairo::Context, w: i32, h: i32, bg: &BackgroundInfo, tile_
             }
         }
         BackgroundInfo::Photo { data } => {
-            let Some(pb) = pixbuf(data) else { return };
-            let scale = (w / f64::from(pb.width())).max(h / f64::from(pb.height()));
+            let Some(photo) = background(data, area) else {
+                return;
+            };
+            let (pw, ph) = (f64::from(photo.width()), f64::from(photo.height()));
+            let scale = (w / pw).max(h / ph);
             let _ = cr.save();
-            cr.translate(
-                (w - f64::from(pb.width()) * scale) / 2.0,
-                (h - f64::from(pb.height()) * scale) / 2.0,
-            );
+            cr.translate((w - pw * scale) / 2.0, (h - ph * scale) / 2.0);
             cr.scale(scale, scale);
-            cr.set_source_pixbuf(&pb, 0.0, 0.0);
+            let _ = cr.set_source_surface(&photo, 0.0, 0.0);
             let _ = cr.paint();
             let _ = cr.restore();
             // Dimmed, so the messages read.
@@ -184,55 +279,103 @@ pub fn draw(cr: &gtk::cairo::Context, w: i32, h: i32, bg: &BackgroundInfo, tile_
     }
 }
 
-/// A group's picture as an image for an avatar: an emoji on its colour,
-/// or the photo.
-pub fn picture_texture(picture: &PictureInfo, side: i32) -> Option<gdk::Texture> {
-    match picture {
-        PictureInfo::Photo { data } => Some(gdk::Texture::for_pixbuf(&pixbuf(data)?)),
-        PictureInfo::Emoji { emoji, color } => {
-            let surface =
-                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, side, side).ok()?;
-            {
-                let cr = gtk::cairo::Context::new(&surface).ok()?;
-                let (r, g, b, a) = rgba(*color);
-                cr.set_source_rgba(r, g, b, a);
-                cr.paint().ok()?;
-                let layout = pangocairo::functions::create_layout(&cr);
-                let mut font = gtk::pango::FontDescription::new();
-                font.set_absolute_size(f64::from(side) * 0.55 * f64::from(gtk::pango::SCALE));
-                layout.set_font_description(Some(&font));
-                layout.set_text(emoji);
-                let (_, ext) = layout.pixel_extents();
-                cr.move_to(
-                    (f64::from(side) - f64::from(ext.width())) / 2.0 - f64::from(ext.x()),
-                    (f64::from(side) - f64::from(ext.height())) / 2.0 - f64::from(ext.y()),
-                );
-                pangocairo::functions::show_layout(&cr, &layout);
-            }
-            surface.flush();
-            let stride = surface.stride() as usize;
-            let data = surface.take_data().ok()?.to_vec();
-            let bytes = gtk::glib::Bytes::from_owned(data);
-            Some(
-                gdk::MemoryTexture::new(
-                    side,
-                    side,
-                    gdk::MemoryFormat::B8g8r8a8Premultiplied,
-                    &bytes,
-                    stride,
-                )
-                .upcast(),
-            )
-        }
+/// An emoji on its colour, `side` pixels across, for an avatar.
+fn emoji_texture(emoji: &str, color: u32, side: i32) -> Option<gdk::Texture> {
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, side, side).ok()?;
+    {
+        let cr = gtk::cairo::Context::new(&surface).ok()?;
+        let (r, g, b, a) = rgba(color);
+        cr.set_source_rgba(r, g, b, a);
+        cr.paint().ok()?;
+        let layout = pangocairo::functions::create_layout(&cr);
+        let mut font = gtk::pango::FontDescription::new();
+        font.set_absolute_size(f64::from(side) * 0.55 * f64::from(gtk::pango::SCALE));
+        layout.set_font_description(Some(&font));
+        layout.set_text(emoji);
+        let (_, ext) = layout.pixel_extents();
+        cr.move_to(
+            (f64::from(side) - f64::from(ext.width())) / 2.0 - f64::from(ext.x()),
+            (f64::from(side) - f64::from(ext.height())) / 2.0 - f64::from(ext.y()),
+        );
+        pangocairo::functions::show_layout(&cr, &layout);
     }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.take_data().ok()?.to_vec();
+    let bytes = gtk::glib::Bytes::from_owned(data);
+    Some(
+        gdk::MemoryTexture::new(
+            side,
+            side,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &bytes,
+            stride,
+        )
+        .upcast(),
+    )
 }
 
-/// Shows a group's picture on `a`; false (and the initial) if none.
-pub fn show_picture(a: &adw::Avatar, picture: Option<&PictureInfo>) -> bool {
-    let tex = picture.and_then(|p| picture_texture(p, 128));
-    let has = tex.is_some();
-    a.set_custom_image(tex.as_ref());
-    has
+/// Shows a group's picture on `a` (its initials or icon if none). A
+/// photo is decoded once, off the main thread, measured from its header
+/// first (an owner or admin of the group chose the bytes); the avatar
+/// gets it when it is ready, unless it has been given another since.
+pub fn show_picture(a: &adw::Avatar, picture: Option<&PictureInfo>) {
+    WAITING.with(|w| {
+        w.borrow_mut()
+            .retain(|(x, _)| x.upgrade().is_some_and(|x| x != *a))
+    });
+    let (k, data) = match picture {
+        None => {
+            a.set_custom_image(gdk::Paintable::NONE);
+            return;
+        }
+        Some(PictureInfo::Emoji { emoji, color }) => {
+            let k = key(&color.to_be_bytes(), emoji.as_bytes());
+            let tex = PICTURES
+                .with(|c| c.borrow_mut().get(&k))
+                .unwrap_or_else(|| {
+                    let t = emoji_texture(emoji, *color, 128);
+                    PICTURES.with(|c| c.borrow_mut().insert(k, t.clone(), 128 * 128 * 4));
+                    t
+                });
+            a.set_custom_image(tex.as_ref());
+            return;
+        }
+        Some(PictureInfo::Photo { data }) => (key(b"picture", data), data),
+    };
+    if let Some(hit) = PICTURES.with(|c| c.borrow_mut().get(&k)) {
+        a.set_custom_image(hit.as_ref());
+        return;
+    }
+    a.set_custom_image(gdk::Paintable::NONE);
+    WAITING.with(|w| w.borrow_mut().push((a.downgrade(), k)));
+    if !PENDING.with(|p| p.borrow_mut().insert(k)) {
+        return;
+    }
+    let data = data.clone();
+    ui::bg(
+        move || viewer::load_bounded_from(data, PICTURE_SIDE).ok(),
+        move |d| {
+            let tex = d.map(|d| d.texture());
+            let cost = tex.as_ref().map_or(1, |t| {
+                (t.width().max(1) as usize) * (t.height().max(1) as usize) * 4
+            });
+            PICTURES.with(|c| c.borrow_mut().insert(k, tex.clone(), cost));
+            PENDING.with(|p| p.borrow_mut().remove(&k));
+            WAITING.with(|w| {
+                w.borrow_mut().retain(|(avatar, want)| {
+                    let Some(avatar) = avatar.upgrade() else {
+                        return false;
+                    };
+                    if *want != k {
+                        return true;
+                    }
+                    avatar.set_custom_image(tex.as_ref());
+                    false
+                })
+            });
+        },
+    );
 }
 
 /// The CSS for a chat's accent, on widgets under `.{class}`.
@@ -284,7 +427,7 @@ pub fn pick(
     let area = gtk::DrawingArea::new();
     area.set_content_height(if group { 170 } else { 120 });
     let c = chosen.clone();
-    area.set_draw_func(move |_, cr, w, h| draw(cr, w, h, &c.borrow().background, 84));
+    area.set_draw_func(move |a, cr, w, h| draw(a, cr, w, h, &c.borrow().background, 84));
     preview.set_child(Some(&area));
     let bubbles = gtk::Box::new(gtk::Orientation::Vertical, 6);
     bubbles.set_margin_start(14);
@@ -344,7 +487,7 @@ pub fn pick(
         let a = gtk::DrawingArea::new();
         a.set_content_width(44);
         a.set_content_height(44);
-        a.set_draw_func(move |_, cr, w, h| {
+        a.set_draw_func(move |a, cr, w, h| {
             let r = f64::from(w.min(h)) / 2.0;
             cr.arc(
                 f64::from(w) / 2.0,
@@ -356,7 +499,7 @@ pub fn pick(
             cr.clip();
             cr.set_source_rgba(0.9, 0.9, 0.92, 1.0);
             let _ = cr.paint();
-            draw(cr, w, h, &bg, 40);
+            draw(a, cr, w, h, &bg, 40);
         });
         let b = gtk::Button::builder().child(&a).tooltip_text(tip).build();
         b.add_css_class("flat");
@@ -379,7 +522,7 @@ pub fn pick(
             a.set_content_width(72);
             a.set_content_height(72);
             let bg = p.theme.background.clone();
-            a.set_draw_func(move |_, cr, w, h| draw(cr, w, h, &bg, 44));
+            a.set_draw_func(move |a, cr, w, h| draw(a, cr, w, h, &bg, 44));
             tile.set_child(Some(&a));
             let e = gtk::Label::new(Some(&p.emoji));
             e.add_css_class("title-1");
@@ -612,17 +755,22 @@ fn choose_photo(parent: &adw::Dialog, picture: bool, done: impl Fn(Vec<u8>) + 's
         } else {
             (1600, threnody_ffi::max_background_photo() as usize)
         };
-        if let Some(bytes) = shrink(&path, side, max) {
-            done(bytes);
-        }
+        ui::bg(
+            move || shrink(&path, side, max),
+            move |bytes| {
+                if let Some(bytes) = bytes {
+                    done(bytes);
+                }
+            },
+        );
     });
 }
 
-/// `path`'s photo at most `side` pixels across, as a JPEG under `max`
-/// bytes (stepping its quality down).
+/// `path`'s photo at most `side` pixels across, upright, as a JPEG under
+/// `max` bytes (stepping its quality down). Decoded bounded, as every
+/// picture is (`viewer::pixbuf_at`). Blocking.
 fn shrink(path: &std::path::Path, side: i32, max: usize) -> Option<Vec<u8>> {
-    let pb = Pixbuf::from_file_at_scale(path, side, side, true).ok()?;
-    let pb = pb.apply_embedded_orientation().unwrap_or(pb);
+    let pb = viewer::pixbuf_at(path, side).ok()?;
     let mut q = 85;
     while q > 20 {
         let bytes = pb

@@ -31,48 +31,105 @@ pub struct Decoded {
 }
 
 const UNREADABLE: &str = "not a picture this computer can read";
+pub const TOO_LARGE: &str = "too large a picture";
+
+/// Most frames times pixels an animated GIF may have: every frame may be
+/// held decoded while it plays.
+const MAX_GIF_PIXELS: u64 = 256_000_000;
 
 fn check_pixels(w: i32, h: i32) -> Result<(i32, i32), String> {
     if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
-        return Err("too large a picture".into());
+        return Err(TOO_LARGE.into());
     }
     Ok((w, h))
 }
 
 /// Width and height of the picture in `path`, refusing what can't be
-/// read and anything over [`MAX_PIXELS`]: only its header is read (of a
-/// sealed photo, once decrypted in memory).
+/// read and anything over [`MAX_PIXELS`] (a sealed photo decrypted in
+/// memory). Blocking.
 pub fn checked_size(path: &Path) -> Result<(i32, i32), String> {
-    if crate::core::is_sealed(path) {
-        let data = crate::core::read_media(path).map_err(|e| e.to_string())?;
-        return checked_size_of(&data);
-    }
-    let (_, w, h) = Pixbuf::file_info(path).ok_or(UNREADABLE)?;
-    check_pixels(w, h)
+    let data = crate::core::read_media(path).map_err(|e| e.to_string())?;
+    checked_size_of(&data)
 }
 
-/// As [`checked_size`], for a picture in memory: fed to a loader only
-/// until its size is known.
+/// As [`checked_size`], for a picture in memory: the size its header
+/// declares, read in Rust (`threnody_core::media::dimensions`), never by
+/// a loader. gdk-pixbuf built on glycin (2.43 and later) decodes the
+/// whole image to report its size, and aborts the process on one of a
+/// few hundred bytes that declares 30000×30000; `Pixbuf::file_info` does
+/// the same.
 pub fn checked_size_of(data: &[u8]) -> Result<(i32, i32), String> {
-    let loader = gdk::gdk_pixbuf::PixbufLoader::new();
-    let size = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let s = size.clone();
-    loader.connect_size_prepared(move |l, w, h| {
-        if let Ok(mut s) = s.lock() {
-            *s = Some((w, h));
-        }
-        // Nothing is decoded at full size, whatever it claims.
-        l.set_size(1, 1);
-    });
-    let known = || size.lock().ok().and_then(|s| *s);
-    for piece in data.chunks(4096) {
-        if known().is_some() || loader.write(piece).is_err() {
-            break;
-        }
+    let (w, h) = threnody_core::media::dimensions(data).ok_or(UNREADABLE)?;
+    let side = |v: u32| i32::try_from(v).map_err(|_| TOO_LARGE.to_owned());
+    check_pixels(side(w)?, side(h)?)
+}
+
+/// The MIME type of the loader for what `data` is (by its first bytes,
+/// whatever its name says), if a picture.
+fn mime_of(data: &[u8]) -> Option<&'static str> {
+    use threnody_core::media::{Kind, kind, needs_converting};
+    Some(match kind(data) {
+        Some(Kind::Jpeg) => "image/jpeg",
+        Some(Kind::Png) => "image/png",
+        Some(Kind::Webp) => "image/webp",
+        Some(Kind::Gif) => "image/gif",
+        Some(Kind::Bmff) => return None,
+        None if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") => "image/tiff",
+        None if needs_converting(data) => match data.get(8..12) {
+            Some(b"avif" | b"avis") => "image/avif",
+            _ => "image/heif",
+        },
+        None => return None,
+    })
+}
+
+/// `w`×`h` scaled to at most `side` on its longer side, aspect kept.
+fn fit(w: i32, h: i32, side: i32) -> (i32, i32) {
+    let side = side.max(1);
+    if w.max(h) <= side {
+        return (w, h);
     }
-    let _ = loader.close();
-    let (w, h) = known().ok_or(UNREADABLE)?;
-    check_pixels(w, h)
+    let scale = f64::from(side) / f64::from(w.max(h));
+    #[allow(clippy::cast_possible_truncation)]
+    let s = |v: i32| ((f64::from(v) * scale).round() as i32).clamp(1, side);
+    (s(w), s(h))
+}
+
+/// Decodes the picture in `data` no larger than `max_side` on its long
+/// side, upright (embedded orientation applied). Its size is checked
+/// first ([`checked_size_of`]), and only the loader for the type its
+/// bytes are reads it, so a file can't reach every image loader
+/// installed by what it claims to be. Blocking: run it on a worker thread.
+pub fn pixbuf_from(data: &[u8], max_side: i32) -> Result<Pixbuf, String> {
+    let (w, h) = checked_size_of(data)?;
+    let mime = mime_of(data).ok_or(UNREADABLE)?;
+    let loader = gdk::gdk_pixbuf::PixbufLoader::with_mime_type(mime).map_err(|_| UNREADABLE)?;
+    let (tw, th) = fit(w, h, max_side);
+    if (tw, th) != (w, h) {
+        // Decodes at that size where the loader can (libjpeg scales as it
+        // decodes); glycin decodes whole and is scaled below.
+        loader.connect_size_prepared(move |l, _, _| l.set_size(tw, th));
+    }
+    let wrote = loader.write(data);
+    let closed = loader.close();
+    wrote.and(closed).map_err(|_| UNREADABLE)?;
+    let pixbuf = loader.pixbuf().ok_or(UNREADABLE)?;
+    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    let (pw, ph) = (pixbuf.width(), pixbuf.height());
+    let (fw, fh) = fit(pw, ph, max_side);
+    if (fw, fh) == (pw, ph) {
+        return Ok(pixbuf);
+    }
+    pixbuf
+        .scale_simple(fw, fh, gdk::gdk_pixbuf::InterpType::Bilinear)
+        .ok_or_else(|| UNREADABLE.to_owned())
+}
+
+/// As [`pixbuf_from`], for the picture in `path` (decrypted in memory if
+/// sealed, never to a file).
+pub fn pixbuf_at(path: &Path, max_side: i32) -> Result<Pixbuf, String> {
+    let data = crate::core::read_media(path).map_err(|e| e.to_string())?;
+    pixbuf_from(&data, max_side)
 }
 
 /// Decodes `path` no larger than `max_side` on its long side, upright
@@ -80,44 +137,42 @@ pub fn checked_size_of(data: &[u8]) -> Result<(i32, i32), String> {
 /// sealed photo is decrypted in memory, never to a file.
 /// Blocking: run it on a worker thread (`ui::bg`).
 pub fn load_bounded(path: &Path, max_side: i32) -> Result<Decoded, String> {
-    if crate::core::is_sealed(path) {
-        let data = crate::core::read_media(path).map_err(|e| e.to_string())?;
-        return load_bounded_from(data, max_side);
-    }
-    let (w, h) = checked_size(path)?;
-    let max_side = max_side.max(1);
-    let pixbuf = Pixbuf::from_file_at_scale(path, max_side.min(w), max_side.min(h), true)
-        .map_err(|e| e.message().to_owned())?;
-    Ok(decoded(pixbuf))
+    Ok(decoded(pixbuf_at(path, max_side)?))
 }
 
 /// As [`load_bounded`], for a picture in memory.
 pub fn load_bounded_from(data: Vec<u8>, max_side: i32) -> Result<Decoded, String> {
-    let (w, h) = checked_size_of(&data)?;
-    let max_side = max_side.max(1);
-    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
-    let pixbuf = Pixbuf::from_stream_at_scale(
-        &stream,
-        max_side.min(w),
-        max_side.min(h),
-        true,
-        gio::Cancellable::NONE,
-    )
-    .map_err(|e| e.message().to_owned())?;
-    Ok(decoded(pixbuf))
+    Ok(decoded(pixbuf_from(&data, max_side)?))
 }
 
-/// What a GIF at `path` holds (decrypted if sealed), if it is a picture
-/// of a reasonable size. Blocking.
-pub fn gif_bytes(path: &Path) -> Result<glib::Bytes, String> {
+/// Whether `data` is a GIF this app will play: within [`MAX_SIDE`] on
+/// each side, and within [`MAX_GIF_PIXELS`] over all its frames (a
+/// player may hold every frame decoded).
+fn check_gif(data: &[u8]) -> Result<(), String> {
+    let (w, h) = checked_size_of(data)?;
+    let frames = threnody_core::media::gif_frames(data).max(1) as u64;
+    let pixels = u64::try_from(w).unwrap_or(0) * u64::try_from(h).unwrap_or(0);
+    if w > MAX_SIDE || h > MAX_SIDE || pixels.saturating_mul(frames) > MAX_GIF_PIXELS {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(())
+}
+
+/// What a GIF at `path` holds (decrypted if sealed), if it is a GIF of a
+/// reasonable size, with its first frame decoded. Blocking.
+pub fn gif_bytes(path: &Path) -> Result<(glib::Bytes, Decoded), String> {
     let data = crate::core::read_media(path).map_err(|e| e.to_string())?;
-    checked_size_of(&data)?;
-    Ok(glib::Bytes::from_owned(data))
+    if threnody_core::media::kind(&data) != Some(threnody_core::media::Kind::Gif) {
+        return Err(UNREADABLE.into());
+    }
+    check_gif(&data)?;
+    let first = load_bounded_from(data.clone(), MAX_SIDE)?;
+    Ok((glib::Bytes::from_owned(data), first))
 }
 
-/// Shows the GIF at `path` in `pic`, animated, read off the main thread
-/// (GTK decodes it at full size: only once its size is known to be
-/// reasonable). `failed` runs if it can't be shown.
+/// Shows the GIF at `path` in `pic`, animated, read and its first frame
+/// decoded off the main thread, and played only once its size and frames
+/// are known to be reasonable. `failed` runs if it can't be shown.
 pub fn show_gif(pic: &gtk::Picture, path: &Path, failed: impl FnOnce() + 'static) {
     let p = path.to_owned();
     let weak = pic.downgrade();
@@ -125,13 +180,9 @@ pub fn show_gif(pic: &gtk::Picture, path: &Path, failed: impl FnOnce() + 'static
         move || gif_bytes(&p),
         move |r| {
             let Some(pic) = weak.upgrade() else { return };
-            let shown = r.and_then(|b| {
-                let t = gdk::Texture::from_bytes(&b).map_err(|e| e.to_string())?;
-                Ok((b, t))
-            });
-            match shown {
-                Ok((b, t)) => {
-                    pic.set_paintable(Some(&t));
+            match r {
+                Ok((b, first)) => {
+                    pic.set_paintable(Some(&first.texture()));
                     ui::animate(&pic, &b);
                 }
                 Err(_) => failed(),
@@ -141,7 +192,6 @@ pub fn show_gif(pic: &gtk::Picture, path: &Path, failed: impl FnOnce() + 'static
 }
 
 fn decoded(pixbuf: Pixbuf) -> Decoded {
-    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
     Decoded {
         width: pixbuf.width(),
         height: pixbuf.height(),
@@ -953,6 +1003,87 @@ pub(crate) mod tests {
         assert!(load_bounded(&path, 200).is_err());
         assert!(checked_size(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real JPEG, its frame header patched to declare `w`×`h`: libjpeg
+    /// accepts the scan data cut short and fills the rest, so a decoder
+    /// would allocate all of it (gdk-pixbuf on glycin aborts at
+    /// 30000×30000).
+    fn jpeg_bomb(w: u16, h: u16) -> Vec<u8> {
+        let p = Pixbuf::new(gdk::gdk_pixbuf::Colorspace::Rgb, false, 8, 16, 16).unwrap();
+        p.fill(0x8040_20ff);
+        let mut j = p.save_to_bufferv("jpeg", &[("quality", "80")]).unwrap();
+        let sof = j.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+        j[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+        j[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+        j
+    }
+
+    /// Pictures that declare a huge size are refused from their headers,
+    /// at once, before any loader sees them: a JPEG, a PNG and a GIF, in
+    /// memory and in a file.
+    #[test]
+    fn declared_bombs_are_refused_without_decoding() {
+        let mut png = Vec::new();
+        {
+            let p = Pixbuf::new(gdk::gdk_pixbuf::Colorspace::Rgb, false, 8, 16, 16).unwrap();
+            png.extend(p.save_to_bufferv("png", &[]).unwrap());
+            png[16..20].copy_from_slice(&30000u32.to_be_bytes());
+            png[20..24].copy_from_slice(&30000u32.to_be_bytes());
+        }
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend(30000u16.to_le_bytes());
+        gif.extend(30000u16.to_le_bytes());
+        gif.extend(b"\0\0\0\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3B");
+        let dir = temp_dir("declared");
+        for (name, bomb) in [
+            ("a.jpg", jpeg_bomb(30000, 30000)),
+            ("b.jpg", jpeg_bomb(65000, 65000)),
+            ("c.png", png),
+            ("d.gif", gif),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(checked_size_of(&bomb), Err(TOO_LARGE.to_owned()), "{name}");
+            assert!(pixbuf_from(&bomb, 200).is_err(), "{name}");
+            assert!(load_bounded_from(bomb.clone(), 200).is_err(), "{name}");
+            let path = dir.join(name);
+            std::fs::write(&path, &bomb).unwrap();
+            assert!(checked_size(&path).is_err(), "{name}");
+            assert!(load_bounded(&path, 200).is_err(), "{name}");
+            if name.ends_with(".gif") {
+                assert!(gif_bytes(&path).is_err());
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "{name} was decoded"
+            );
+        }
+        // One within the limits still decodes, and the header's size is
+        // what the bytes say.
+        let fine = jpeg_bomb(16, 16);
+        assert_eq!(checked_size_of(&fine), Ok((16, 16)));
+        let d = load_bounded_from(fine, 8).unwrap();
+        assert_eq!((d.width, d.height), (8, 8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the loader for what the bytes are reads them: a PNG named and
+    /// claimed to be anything still decodes as a PNG, and bytes that are
+    /// no picture we know reach no loader.
+    #[test]
+    fn loaders_are_chosen_by_content() {
+        let p = Pixbuf::new(gdk::gdk_pixbuf::Colorspace::Rgb, true, 8, 30, 20).unwrap();
+        p.fill(0x1020_30ff);
+        let png = p.save_to_bufferv("png", &[]).unwrap();
+        assert_eq!(mime_of(&png), Some("image/png"));
+        assert_eq!(mime_of(&jpeg_bomb(1, 1)), Some("image/jpeg"));
+        assert_eq!(mime_of(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), None);
+        assert!(pixbuf_from(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 100).is_err());
+        let d = load_bounded_from(png, 100).unwrap();
+        assert_eq!((d.width, d.height), (30, 20));
+        assert_eq!(fit(4000, 3000, 400), (400, 300));
+        assert_eq!(fit(30, 20, 400), (30, 20));
+        assert_eq!(fit(1, 5000, 100), (1, 100));
     }
 
     /// Sealed photos decode from memory as files do, bounded the same.

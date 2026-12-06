@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::{gdk, glib};
 
 use crate::ui::bg;
 
@@ -21,6 +20,8 @@ const LIMIT: u32 = 30;
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Previews are small; anything bigger than this isn't one.
 const MAX_PREVIEW: u64 = 2 * 1024 * 1024;
+/// Longest side a result's preview tile is decoded at.
+const TILE_SIDE: i32 = 400;
 const REFUSED: &str = "GIPHY refused the API key";
 /// Search answers are JSON of a few hundred kilobytes.
 const MAX_ANSWER: u64 = 1024 * 1024;
@@ -261,13 +262,17 @@ fn tile(g: &Gif, d: &adw::Dialog, pick: &Rc<dyn Fn(Gif)>) -> gtk::Button {
     b.add_css_class("gif-tile");
     let url = g.preview.clone();
     let p = pic.clone();
+    // Decoded there too, bounded and by its own type's loader: the
+    // service chose the bytes.
     bg(
-        move || get(&url, MAX_PREVIEW),
-        move |bytes| {
-            if let Ok(bytes) = bytes
-                && let Ok(t) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
-            {
-                p.set_paintable(Some(&t));
+        move || {
+            get(&url, MAX_PREVIEW)
+                .ok()
+                .and_then(|b| crate::viewer::load_bounded_from(b, TILE_SIDE).ok())
+        },
+        move |decoded| {
+            if let Some(d) = decoded {
+                p.set_paintable(Some(&d.texture()));
             }
         },
     );

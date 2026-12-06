@@ -9,8 +9,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::gdk::gdk_pixbuf::PixbufLoader;
-use gtk::{gdk, glib};
 use threnody_ffi::LinkPreviewInfo;
 
 use crate::core::Node;
@@ -18,6 +16,12 @@ use crate::ui;
 
 /// Longest side of a card's picture.
 const THUMB_SIDE: i32 = 400;
+/// Largest picture a card received may declare (as the node checks).
+const MAX_CARD_SIDE: u32 = threnody_core::preview::MAX_PREVIEW_IMAGE_SIDE;
+const MAX_CARD_PIXELS: u64 = (MAX_CARD_SIDE as u64) * (MAX_CARD_SIDE as u64);
+/// Largest picture from a website we decode to make a card's thumbnail.
+const MAX_FETCHED_SIDE: u32 = 8192;
+const MAX_FETCHED_PIXELS: u64 = 40_000_000;
 
 /// Where `url` really goes, in ASCII (as the confirm dialog says).
 fn host(url: &str) -> String {
@@ -34,14 +38,34 @@ pub fn card(window: &adw::ApplicationWindow, p: &LinkPreviewInfo) -> gtk::Widget
     let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
     b.add_css_class("link-card");
     b.set_overflow(gtk::Overflow::Hidden);
-    if !p.image.is_empty()
-        && let Ok(t) = gdk::Texture::from_bytes(&glib::Bytes::from(&p.image[..]))
-    {
-        let pic = gtk::Picture::for_paintable(&t);
+    if !p.image.is_empty() {
+        // The sender's bytes: decoded off the main thread, by the JPEG
+        // loader only, once its header is known to declare a small
+        // picture (a few hundred bytes can declare 30000×30000).
+        let pic = gtk::Picture::new();
         pic.set_content_fit(gtk::ContentFit::Cover);
         pic.set_can_shrink(true);
         pic.set_size_request(-1, 160);
+        pic.set_visible(false);
         b.append(&pic);
+        let image = p.image.clone();
+        let weak = pic.downgrade();
+        ui::bg(
+            move || {
+                if threnody_core::media::kind(&image) != Some(threnody_core::media::Kind::Jpeg)
+                    || !threnody_core::media::fits(&image, MAX_CARD_SIDE, MAX_CARD_PIXELS)
+                {
+                    return None;
+                }
+                crate::viewer::load_bounded_from(image, 2 * THUMB_SIDE).ok()
+            },
+            move |d| {
+                if let (Some(d), Some(pic)) = (d, weak.upgrade()) {
+                    pic.set_paintable(Some(&d.texture()));
+                    pic.set_visible(true);
+                }
+            },
+        );
     }
     let line = |t: &str, class: &str, lines: i32| {
         if t.is_empty() {
@@ -76,27 +100,21 @@ pub fn card(window: &adw::ApplicationWindow, p: &LinkPreviewInfo) -> gtk::Widget
 }
 
 /// A fetched picture as a card's thumbnail: at most [`THUMB_SIDE`] on its
-/// longer side (decoded at that size, so a huge one never decodes whole),
-/// a JPEG within what a message carries. Empty if it can't be.
+/// longer side, a JPEG within what a message carries. Empty if it can't
+/// be. The website chose the bytes: only a JPEG, PNG, WebP or GIF whose
+/// header declares at most [`MAX_FETCHED_SIDE`] a side and
+/// [`MAX_FETCHED_PIXELS`] in all is decoded, by its own type's loader.
+/// Blocking.
 fn shrink(raw: &[u8]) -> Vec<u8> {
-    if raw.is_empty() {
+    use threnody_core::media::{Kind, fits, kind};
+    if !matches!(
+        kind(raw),
+        Some(Kind::Jpeg | Kind::Png | Kind::Webp | Kind::Gif)
+    ) || !fits(raw, MAX_FETCHED_SIDE, MAX_FETCHED_PIXELS)
+    {
         return Vec::new();
     }
-    let loader = PixbufLoader::new();
-    loader.connect_size_prepared(|l, w, h| {
-        let side = w.max(h);
-        if side > THUMB_SIDE {
-            let scale = f64::from(THUMB_SIDE) / f64::from(side);
-            l.set_size(
-                ((f64::from(w) * scale) as i32).max(1),
-                ((f64::from(h) * scale) as i32).max(1),
-            );
-        }
-    });
-    if loader.write(raw).is_err() || loader.close().is_err() {
-        return Vec::new();
-    }
-    let Some(pixbuf) = loader.pixbuf() else {
+    let Ok(pixbuf) = crate::viewer::pixbuf_from(raw, THUMB_SIDE) else {
         return Vec::new();
     };
     let limit = threnody_ffi::max_preview_image() as usize;

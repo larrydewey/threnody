@@ -12,7 +12,6 @@ use adw::prelude::*;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use gtk::gdk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 use gtk::{gdk, gio, glib};
 
 use crate::{camera, ui, viewer};
@@ -23,14 +22,9 @@ const DECODE_MAX: i32 = 1280;
 pub const PREVIEW_WIDTH: i32 = 640;
 /// Most bytes of a pasted image read from the clipboard.
 pub const PASTE_MAX: usize = 32 << 20;
-/// Pasted image types `PixbufLoader` reads.
-const IMAGE_TYPES: [&str; 5] = [
-    "image/png",
-    "image/jpeg",
-    "image/bmp",
-    "image/gif",
-    "image/webp",
-];
+/// Pasted image types read (those whose size `viewer` reads from their
+/// headers).
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// What the camera's frames go through: one branch of greyscale frames
 /// for the decoder, one of mirrored RGBA frames for the preview, each
@@ -199,54 +193,20 @@ pub fn decode_file(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// The QR code in pasted image bytes of type `mime` (one of
-/// [`IMAGE_TYPES`]), if any. Only that type's loader reads them: the
-/// bytes aren't sniffed, so another app can't reach every image loader
-/// installed. The loader learns the size first: an image over
+/// [`IMAGE_TYPES`]), if any. The bytes must be that type, and only its
+/// loader reads them, so another app can't reach every image loader
+/// installed. Their size is read from the header first: an image over
 /// [`viewer::MAX_PIXELS`] is refused before it is decoded, others are
-/// scaled to at most [`DECODE_MAX`]. Blocking: run it on a worker thread.
+/// scaled to at most [`DECODE_MAX`] (`viewer::load_bounded_from`).
+/// Blocking: run it on a worker thread.
 pub fn decode_image_bytes(mime: &str, bytes: &[u8]) -> Result<Option<String>, String> {
-    // Checked here too: a gdk-pixbuf built on glycin sniffs whatever
-    // type it was told.
     if !is_image_type(mime, bytes) {
         return Err("not a picture this computer can read".into());
     }
-    let loader = PixbufLoader::with_mime_type(mime)
-        .map_err(|_| "not a picture this computer can read".to_owned())?;
-    let too_big = Rc::new(Cell::new(false));
-    let t = too_big.clone();
-    loader.connect_size_prepared(move |l, w, h| {
-        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > viewer::MAX_PIXELS {
-            t.set(true);
-            // A size of 0 makes the loader stop before it decodes.
-            l.set_size(0, 0);
-        } else if w.max(h) > DECODE_MAX {
-            let scale = f64::from(DECODE_MAX) / f64::from(w.max(h));
-            #[allow(clippy::cast_possible_truncation)]
-            l.set_size(
-                ((f64::from(w) * scale).round() as i32).max(1),
-                ((f64::from(h) * scale).round() as i32).max(1),
-            );
-        }
-    });
-    let wrote = loader.write(bytes);
-    let closed = loader.close();
-    if too_big.get() {
-        return Err("too large a picture".into());
-    }
-    wrote
-        .and(closed)
-        .map_err(|_| "not a picture this computer can read".to_owned())?;
-    let pixbuf: Pixbuf = loader
-        .pixbuf()
-        .ok_or("not a picture this computer can read")?;
-    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
-    Ok(decode_rgb(&viewer::Decoded {
-        width: pixbuf.width(),
-        height: pixbuf.height(),
-        stride: usize::try_from(pixbuf.rowstride()).unwrap_or(0),
-        has_alpha: pixbuf.has_alpha(),
-        bytes: pixbuf.read_pixel_bytes(),
-    }))
+    Ok(decode_rgb(&viewer::load_bounded_from(
+        bytes.to_vec(),
+        DECODE_MAX,
+    )?))
 }
 
 /// Whether `bytes` start as an image of type `mime` (one of
@@ -255,7 +215,6 @@ fn is_image_type(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "image/bmp" => bytes.starts_with(b"BM"),
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
         _ => false,
@@ -622,6 +581,7 @@ impl ScanDialog {
 mod tests {
     use super::*;
     use crate::viewer::tests::{fake_png, temp_dir};
+    use gtk::gdk::gdk_pixbuf::Pixbuf;
     use std::sync::Arc;
 
     /// A PNG of `text` as a QR code: 6 pixels a module, 4 modules of quiet

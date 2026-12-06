@@ -13,7 +13,7 @@ use threnody_ffi::{
 
 use crate::core::{self, ChatRef, Conversation, Core, Node, Target};
 use crate::ui::{self, bg};
-use crate::viewer::{self, MAX_PIXELS, MAX_SIDE, Thumbs};
+use crate::viewer::{self, MAX_SIDE, Thumbs};
 use crate::window::App;
 use crate::{clip, editor, gifs, schedule, settings};
 
@@ -23,6 +23,8 @@ const HISTORY: u32 = 1000;
 const MEDIA_HISTORY: u32 = 10_000;
 /// Long side of photos decoded for the chat and the send dialog.
 const THUMB_SIDE: i32 = 640;
+/// Longest side an offer's thumbnail is shown at (they are sent at 320).
+const OFFER_THUMB_SIDE: i32 = 640;
 /// The most matches a search in a chat finds.
 const SEARCH_LIMIT: u32 = 500;
 /// We're taken to have stopped typing after this long without a keystroke.
@@ -412,12 +414,12 @@ impl ChatView {
         let own_look = Rc::new(Cell::new(false));
         {
             let (look, own) = (look.clone(), own_look.clone());
-            backdrop.set_draw_func(move |_, cr, w, h| {
+            backdrop.set_draw_func(move |area, cr, w, h| {
                 if own.get() {
                     return;
                 }
                 if let Some(t) = look.borrow().as_ref() {
-                    crate::themes::draw(cr, w, h, &t.background, 132);
+                    crate::themes::draw(area, cr, w, h, &t.background, 132);
                 }
             });
         }
@@ -2504,13 +2506,19 @@ impl ChatView {
         if let (Some(node), Dest::Contact(d)) = (self.node(), self.dest()) {
             let id = e.id;
             let weak = pic.downgrade();
+            // Decoded here, off the main thread and bounded: the bytes
+            // are the sender's.
             bg(
-                move || node.offer_thumbnail(d, id),
-                move |jpeg| {
-                    let texture =
-                        jpeg.and_then(|j| gdk::Texture::from_bytes(&glib::Bytes::from(&j)).ok());
-                    if let (Some(t), Some(pic)) = (texture, weak.upgrade()) {
-                        pic.set_paintable(Some(&t));
+                move || {
+                    node.offer_thumbnail(d, id)
+                        .filter(|j| {
+                            threnody_core::media::kind(j) == Some(threnody_core::media::Kind::Jpeg)
+                        })
+                        .and_then(|j| viewer::load_bounded_from(j, OFFER_THUMB_SIDE).ok())
+                },
+                move |decoded| {
+                    if let (Some(d), Some(pic)) = (decoded, weak.upgrade()) {
+                        pic.set_paintable(Some(&d.texture()));
                         pic.set_visible(true);
                     }
                 },
@@ -6063,18 +6071,16 @@ fn prepare(
     }
     let unreadable =
         || format!("{name}: can't remove its location and camera details, so it wasn't sent");
-    let (_, w, h) = gdk::gdk_pixbuf::Pixbuf::file_info(path).ok_or_else(unreadable)?;
-    if i64::from(w) * i64::from(h) > MAX_PIXELS || w <= 0 || h <= 0 {
-        return Err(format!("{name} is too large a picture"));
-    }
-    let pixbuf = if w.max(h) > MAX_SIDE {
-        gdk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, MAX_SIDE, MAX_SIDE, true)
-    } else {
-        gdk::gdk_pixbuf::Pixbuf::from_file(path)
-    }
-    .map_err(|_| unreadable())?;
-    // Turned upright as the camera meant, since the turn itself is metadata.
-    let upright = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    // Measured from its header, then decoded by its own type's loader at
+    // most MAX_SIDE across, and turned upright as the camera meant, since
+    // the turn itself is metadata.
+    let upright = viewer::pixbuf_from(&data, MAX_SIDE).map_err(|e| {
+        if e == viewer::TOO_LARGE {
+            format!("{name} is too large a picture")
+        } else {
+            unreadable()
+        }
+    })?;
     let jpeg = upright
         .save_to_bufferv("jpeg", &[("quality", "92")])
         .map_err(|_| unreadable())?;

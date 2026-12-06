@@ -29,10 +29,7 @@ pub fn is_video(name: &str) -> bool {
 /// thread.
 pub fn offer_thumbnail(path: &Path, name: &str) -> Option<Vec<u8>> {
     let pixbuf = if crate::core::is_image(name) {
-        let (w, h) = crate::viewer::checked_size(path).ok()?;
-        Pixbuf::from_file_at_scale(path, SIDE.min(w), SIDE.min(h), true)
-            .ok()?
-            .apply_embedded_orientation()?
+        crate::viewer::pixbuf_at(path, SIDE).ok()?
     } else if is_video(name) {
         first_frame(path)?
     } else {
