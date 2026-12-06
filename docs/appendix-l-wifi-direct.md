@@ -38,7 +38,7 @@ Both messages are only sent to, and only honoured from, **mutually approved peer
   - Joining uses `WifiP2pManager.connect` with the same kind of config.
   - Both are API 29+. They need `NEARBY_WIFI_DEVICES` (`neverForLocation`) from Android 13, and `ACCESS_FINE_LOCATION` before.
   - *Faster link (Wi-Fi Direct)* in a contact's chat menu hosts a group and offers it to that contact. It is shown only while the contact is connected and approved, and never in an anonymous identity's chats.
-  - An incoming request is answered by hosting a group and offering it. An offer is joined at once, without asking; the node has already checked that it comes from a mutually approved peer over a nearby link.
+  - An incoming request is answered by hosting a group and offering it. An offer is joined at once, without asking; the node has already checked that it comes from a mutually approved peer over a nearby link. The app checks the offer again before building the `WifiP2pConfig`, which throws on a name it won't take: the name must be `DIRECT-` and two letters or digits, at most 32 bytes; the passphrase 8 to 63 printable ASCII characters; the address an IP literal and port. A bad offer is ignored and logged.
   - Hosting first removes any group left over, since a new one would otherwise fail as busy.
   - *Leave Wi-Fi Direct* under *Diagnostics* removes the group, hosted or joined.
 - **Linux joins.**

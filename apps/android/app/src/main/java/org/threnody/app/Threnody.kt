@@ -764,236 +764,246 @@ object Threnody {
         fun say(line: String) = Threnody.say(tag + line)
         while (true) {
             val e = node.nextEvent(1000u) ?: continue
-            when (e) {
-                is NodeEvent.Connected -> say("* connected ${short(e.peer)}" + (e.via?.let { " via ${short(it)}" } ?: ""))
-                is NodeEvent.Disconnected -> {
-                    say("* ${short(e.peer)} disconnected (${e.reason})")
-                    if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
-                }
-                is NodeEvent.Message -> {
-                    touch()
-                    // The log is for transports, not content.
-                    say("* message from ${short(e.peer)} (${e.text.length} chars)")
-                    val contacts = node.contacts()
-                    val k = key(contacts, e.peer)
-                    if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
-                        val name = contacts.firstOrNull { it.fingerprint == e.peer }?.name ?: short(e.peer)
-                        ThrenodyService.notifyMessage(ctx, k, e.peer, name, e.text, persona,
-                            disappearing { node.history(e.peer, 1u) })
+            // One event that fails to be handled (a node call that throws, a
+            // framework that refuses what a peer sent) is logged and skipped:
+            // an exception here would end the thread, and every later event
+            // with it.
+            try {
+                when (e) {
+                    is NodeEvent.Connected -> say("* connected ${short(e.peer)}" + (e.via?.let { " via ${short(it)}" } ?: ""))
+                    is NodeEvent.Disconnected -> {
+                        say("* ${short(e.peer)} disconnected (${e.reason})")
+                        if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
                     }
-                }
-                is NodeEvent.ApprovalChanged -> say("* ${short(e.peer)} approval: mutual=${e.mutual}")
-                is NodeEvent.File -> {
-                    say("* ${short(e.peer)} sent a file (${e.data.size} bytes)")
-                    val privately = e.clip != null || e.sensitive || disappears { node.disappearing(e.peer) }
-                    val location = keep(ctx, e.name, e.data, persona, privately)
-                    try {
-                        node.recordReceivedFile(e.peer, e.name, e.data.size.toULong(), location, e.id,
-                            FileOptions(e.sensitive, e.caption, e.album, e.clip, e.forwarded))
-                    } catch (x: Exception) {
-                        say("! recording a file: ${x.message}")
-                    }
-                    if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                    is NodeEvent.Message -> {
+                        touch()
+                        // The log is for transports, not content.
+                        say("* message from ${short(e.peer)} (${e.text.length} chars)")
                         val contacts = node.contacts()
-                        ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
-                            fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
-                            disappearing { node.history(e.peer, 1u) })
-                    }
-                }
-                is NodeEvent.FileOffered -> {
-                    // Recorded by the node; it may be downloading already.
-                    say("* ${short(e.peer)} offered a file (${e.size} bytes)")
-                    if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
-                        val contacts = node.contacts()
-                        ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
-                            fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
-                            disappearing { node.history(e.peer, 1u) })
-                    }
-                }
-                is NodeEvent.TransferChanged -> {
-                    if (e.state is TransferState.Failed || e.state is TransferState.NoSpace) {
-                        say("* download from ${short(e.peer)}: ${e.state}")
-                    }
-                    if (persona == null && e.state is TransferState.Done) {
-                        // Chats hear it is done once it is where it belongs.
-                        Threading.io {
-                            toDownloads(ctx, node, e.peer, e.id)
-                            for (l in listeners) l(e)
+                        val k = key(contacts, e.peer)
+                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                            val name = contacts.firstOrNull { it.fingerprint == e.peer }?.name ?: short(e.peer)
+                            ThrenodyService.notifyMessage(ctx, k, e.peer, name, e.text, persona,
+                                disappearing { node.history(e.peer, 1u) })
                         }
-                        continue
                     }
-                }
-                is NodeEvent.GroupMessage -> {
-                    say("* group ${e.group.take(6)}: message from ${short(e.from)} (${e.text.length} chars)")
-                    // Our own other device's messages aren't news.
-                    if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
-                        val group = node.groups().firstOrNull { it.id == e.group }
-                        ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group", "${nameOf(node, e.from)}: ${e.text}", persona,
-                            disappearing { node.groupHistory(e.group, 1u) })
+                    is NodeEvent.ApprovalChanged -> say("* ${short(e.peer)} approval: mutual=${e.mutual}")
+                    is NodeEvent.File -> {
+                        say("* ${short(e.peer)} sent a file (${e.data.size} bytes)")
+                        val privately = e.clip != null || e.sensitive || disappears { node.disappearing(e.peer) }
+                        val location = keep(ctx, e.name, e.data, persona, privately)
+                        try {
+                            node.recordReceivedFile(e.peer, e.name, e.data.size.toULong(), location, e.id,
+                                FileOptions(e.sensitive, e.caption, e.album, e.clip, e.forwarded))
+                        } catch (x: Exception) {
+                            say("! recording a file: ${x.message}")
+                        }
+                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                            val contacts = node.contacts()
+                            ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
+                                fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
+                                disappearing { node.history(e.peer, 1u) })
+                        }
                     }
-                }
-                is NodeEvent.GroupFile -> {
-                    say("* group ${e.group.take(6)}: ${short(e.from)} sent a file (${e.data.size} bytes)")
-                    val privately = e.clip != null || e.sensitive || disappears { node.groupDisappearing(e.group) }
-                    val location = keep(ctx, e.name, e.data, persona, privately)
-                    try {
-                        node.recordReceivedGroupFile(e.group, e.from, e.name, e.data.size.toULong(), location, e.id,
-                            FileOptions(e.sensitive, e.caption, e.album, e.clip, e.forwarded))
-                    } catch (x: Exception) {
-                        say("! recording a file: ${x.message}")
+                    is NodeEvent.FileOffered -> {
+                        // Recorded by the node; it may be downloading already.
+                        say("* ${short(e.peer)} offered a file (${e.size} bytes)")
+                        if (!e.quiet && (visible == 0 || e.peer !in visibleChat)) {
+                            val contacts = node.contacts()
+                            ThrenodyService.notifyMessage(ctx, key(contacts, e.peer), e.peer, nameOf(node, e.peer),
+                                fileLabel(e.name, e.sensitive, e.caption, e.clip), persona,
+                                disappearing { node.history(e.peer, 1u) })
+                        }
                     }
-                    if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
-                        val group = node.groups().firstOrNull { it.id == e.group }
-                        ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group",
-                            "${nameOf(node, e.from)}: ${fileLabel(e.name, e.sensitive, e.caption, e.clip)}", persona,
-                            disappearing { node.groupHistory(e.group, 1u) })
+                    is NodeEvent.TransferChanged -> {
+                        if (e.state is TransferState.Failed || e.state is TransferState.NoSpace) {
+                            say("* download from ${short(e.peer)}: ${e.state}")
+                        }
+                        if (persona == null && e.state is TransferState.Done) {
+                            // Chats hear it is done once it is where it belongs.
+                            Threading.io {
+                                toDownloads(ctx, node, e.peer, e.id)
+                                for (l in listeners) l(e)
+                            }
+                            continue
+                        }
                     }
-                }
-                is NodeEvent.GroupChangeFailed -> {
-                    // Whatever is on screen, as on Linux: an admin change given
-                    // up on is easily missed otherwise.
-                    say("* group ${e.group.take(6)}: a change of ours failed")
-                    val name = node.groups().firstOrNull { it.id == e.group }?.name ?: "the group"
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        android.widget.Toast.makeText(ctx, "Couldn't apply your change to $name: ${e.reason}",
-                            android.widget.Toast.LENGTH_LONG).show()
+                    is NodeEvent.GroupMessage -> {
+                        say("* group ${e.group.take(6)}: message from ${short(e.from)} (${e.text.length} chars)")
+                        // Our own other device's messages aren't news.
+                        if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
+                            val group = node.groups().firstOrNull { it.id == e.group }
+                            ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group", "${nameOf(node, e.from)}: ${e.text}", persona,
+                                disappearing { node.groupHistory(e.group, 1u) })
+                        }
                     }
-                }
-                is NodeEvent.GroupInvited -> {
-                    say("* ${short(e.from)} invites us to a group")
-                    if (e.quiet) {
-                        // One of many from strangers: it waits in the list.
-                    } else if (node.contacts().any { it.fingerprint == e.from && it.accepted }) {
-                        ThrenodyService.notifyGroup(ctx, e.group, e.name, "${nameOf(node, e.from)} invites you to join", persona)
-                    } else {
-                        // Not even the group's name: a stranger's can be a message in itself.
-                        ThrenodyService.notifyGroup(ctx, e.group, "Threnody", "New group invitation", persona)
+                    is NodeEvent.GroupFile -> {
+                        say("* group ${e.group.take(6)}: ${short(e.from)} sent a file (${e.data.size} bytes)")
+                        val privately = e.clip != null || e.sensitive || disappears { node.groupDisappearing(e.group) }
+                        val location = keep(ctx, e.name, e.data, persona, privately)
+                        try {
+                            node.recordReceivedGroupFile(e.group, e.from, e.name, e.data.size.toULong(), location, e.id,
+                                FileOptions(e.sensitive, e.caption, e.album, e.clip, e.forwarded))
+                        } catch (x: Exception) {
+                            say("! recording a file: ${x.message}")
+                        }
+                        if (!e.ours && !e.quiet && (visible == 0 || e.group !in visibleChat)) {
+                            val group = node.groups().firstOrNull { it.id == e.group }
+                            ThrenodyService.notifyGroup(ctx, e.group, group?.name ?: "Group",
+                                "${nameOf(node, e.from)}: ${fileLabel(e.name, e.sensitive, e.caption, e.clip)}", persona,
+                                disappearing { node.groupHistory(e.group, 1u) })
+                        }
                     }
-                }
-                is NodeEvent.CredentialOffered -> {
-                    say("* ${short(e.offer.peer)} offers a credential (${e.offer.schema})")
-                    if (visible == 0 || e.offer.peer !in visibleChat) {
-                        val contacts = node.contacts()
-                        ThrenodyService.notifyMessage(ctx, key(contacts, e.offer.peer), e.offer.peer,
-                            nameOf(node, e.offer.peer), "Offers you a credential", persona)
+                    is NodeEvent.GroupChangeFailed -> {
+                        // Whatever is on screen, as on Linux: an admin change given
+                        // up on is easily missed otherwise.
+                        say("* group ${e.group.take(6)}: a change of ours failed")
+                        val name = node.groups().firstOrNull { it.id == e.group }?.name ?: "the group"
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(ctx, "Couldn't apply your change to $name: ${e.reason}",
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }
                     }
-                }
-                is NodeEvent.CredentialAsked -> {
-                    say("* ${short(e.ask.peer)} asks for a proof (${e.ask.schema})")
-                    if (visible == 0 || e.ask.peer !in visibleChat) {
-                        val contacts = node.contacts()
-                        ThrenodyService.notifyMessage(ctx, key(contacts, e.ask.peer), e.ask.peer,
-                            nameOf(node, e.ask.peer), "Asks you to prove something", persona)
+                    is NodeEvent.GroupInvited -> {
+                        say("* ${short(e.from)} invites us to a group")
+                        if (e.quiet) {
+                            // One of many from strangers: it waits in the list.
+                        } else if (node.contacts().any { it.fingerprint == e.from && it.accepted }) {
+                            ThrenodyService.notifyGroup(ctx, e.group, e.name, "${nameOf(node, e.from)} invites you to join", persona)
+                        } else {
+                            // Not even the group's name: a stranger's can be a message in itself.
+                            ThrenodyService.notifyGroup(ctx, e.group, "Threnody", "New group invitation", persona)
+                        }
                     }
-                }
-                is NodeEvent.VolunteerNote -> say("* ${e.note}")
-                // An anonymous identity's node never passes these on; were
-                // one to, it still mustn't host or join (Appendix M).
-                is NodeEvent.WifiDirectOffer ->
-                    if (persona == null) WifiDirect.join(ctx, node, e.peer, e.ssid, e.passphrase, e.addr)
-                is NodeEvent.WifiDirectRequested -> if (persona == null) {
-                    say("* ${short(e.peer)} asks for a Wi-Fi Direct link")
-                    WifiDirect.host(ctx, node, e.peer)
-                }
-                is NodeEvent.MessageRequest -> {
-                    say("* message request from ${short(e.peer)}")
-                    val k = key(node.contacts(), e.peer)
-                    if (visible == 0 || e.peer !in visibleChat) {
-                        // Not even who: a stranger's name can be a message in itself.
-                        ThrenodyService.notifyMessage(ctx, k, e.peer, "Threnody", "New message request", persona)
+                    is NodeEvent.CredentialOffered -> {
+                        say("* ${short(e.offer.peer)} offers a credential (${e.offer.schema})")
+                        if (visible == 0 || e.offer.peer !in visibleChat) {
+                            val contacts = node.contacts()
+                            ThrenodyService.notifyMessage(ctx, key(contacts, e.offer.peer), e.offer.peer,
+                                nameOf(node, e.offer.peer), "Offers you a credential", persona)
+                        }
                     }
-                }
-                is NodeEvent.IdentityRevealed -> {
-                    say("* ${short(e.peer)} revealed their identity")
-                    val c = conversations(node, persona).firstOrNull { e.peer in it.devices }
-                    if (c != null) {
-                        ThrenodyService.notifyMessage(ctx, c.key, c.device, c.title,
-                            "Proved who they are. Open the chat to add them.", persona)
+                    is NodeEvent.CredentialAsked -> {
+                        say("* ${short(e.ask.peer)} asks for a proof (${e.ask.schema})")
+                        if (visible == 0 || e.ask.peer !in visibleChat) {
+                            val contacts = node.contacts()
+                            ThrenodyService.notifyMessage(ctx, key(contacts, e.ask.peer), e.ask.peer,
+                                nameOf(node, e.ask.peer), "Asks you to prove something", persona)
+                        }
                     }
-                }
-                is NodeEvent.AccountFork -> {
-                    // Appendix J: only someone holding one of that account's
-                    // device keys can fork its history. The node refused it.
-                    say("! WARNING: ${short(e.device)} presented a conflicting history of account " +
-                        "${short(e.account)}: possible compromise; refused")
-                    ThrenodyService.notifyAccount(ctx, if (e.own) {
-                        "Safety alert: a device presented a history of your account that conflicts " +
-                            "with this phone's, so one of your devices' keys may be in someone else's " +
-                            "hands. It was refused. Check Devices and remove any device you don't recognise."
-                    } else {
-                        "Safety alert: a contact's device presented a conflicting history of their " +
-                            "account, so one of their devices may be compromised. It was refused. " +
-                            "Compare safety numbers before trusting their new devices."
-                    })
-                }
-                is NodeEvent.ThisDeviceRemoved -> {
-                    say("! this device was removed from its account")
-                    ThrenodyService.notifyAccount(ctx, "This device was removed from your account. " +
-                        "Your contacts no longer accept it as you.")
-                }
-                is NodeEvent.DeviceLinked -> {
-                    say("* a new device joined your account")
-                    // A leaked link code adds a device without asking: say so.
-                    ThrenodyService.notifyAccount(ctx, "A new device joined your account. " +
-                        "If you didn't link it, remove it in Devices.")
-                }
-                is NodeEvent.AccountChanged -> {
-                    say("· ${e::class.simpleName}")
-                    if (e.added.isNotEmpty() && e.account == node.accountFingerprint()) {
-                        // Another of our devices linked one: say so here too.
+                    is NodeEvent.VolunteerNote -> say("* ${e.note}")
+                    // An anonymous identity's node never passes these on; were
+                    // one to, it still mustn't host or join (Appendix M).
+                    // WifiDirect.join checks the offer; anything that still
+                    // throws is caught below, so one bad offer is only logged.
+                    is NodeEvent.WifiDirectOffer ->
+                        if (persona == null) WifiDirect.join(ctx, node, e.peer, e.ssid, e.passphrase, e.addr)
+                    is NodeEvent.WifiDirectRequested -> if (persona == null) {
+                        say("* ${short(e.peer)} asks for a Wi-Fi Direct link")
+                        WifiDirect.host(ctx, node, e.peer)
+                    }
+                    is NodeEvent.MessageRequest -> {
+                        say("* message request from ${short(e.peer)}")
+                        val k = key(node.contacts(), e.peer)
+                        if (visible == 0 || e.peer !in visibleChat) {
+                            // Not even who: a stranger's name can be a message in itself.
+                            ThrenodyService.notifyMessage(ctx, k, e.peer, "Threnody", "New message request", persona)
+                        }
+                    }
+                    is NodeEvent.IdentityRevealed -> {
+                        say("* ${short(e.peer)} revealed their identity")
+                        val c = conversations(node, persona).firstOrNull { e.peer in it.devices }
+                        if (c != null) {
+                            ThrenodyService.notifyMessage(ctx, c.key, c.device, c.title,
+                                "Proved who they are. Open the chat to add them.", persona)
+                        }
+                    }
+                    is NodeEvent.AccountFork -> {
+                        // Appendix J: only someone holding one of that account's
+                        // device keys can fork its history. The node refused it.
+                        say("! WARNING: ${short(e.device)} presented a conflicting history of account " +
+                            "${short(e.account)}: possible compromise; refused")
+                        ThrenodyService.notifyAccount(ctx, if (e.own) {
+                            "Safety alert: a device presented a history of your account that conflicts " +
+                                "with this phone's, so one of your devices' keys may be in someone else's " +
+                                "hands. It was refused. Check Devices and remove any device you don't recognise."
+                        } else {
+                            "Safety alert: a contact's device presented a conflicting history of their " +
+                                "account, so one of their devices may be compromised. It was refused. " +
+                                "Compare safety numbers before trusting their new devices."
+                        })
+                    }
+                    is NodeEvent.ThisDeviceRemoved -> {
+                        say("! this device was removed from its account")
+                        ThrenodyService.notifyAccount(ctx, "This device was removed from your account. " +
+                            "Your contacts no longer accept it as you.")
+                    }
+                    is NodeEvent.DeviceLinked -> {
+                        say("* a new device joined your account")
+                        // A leaked link code adds a device without asking: say so.
                         ThrenodyService.notifyAccount(ctx, "A new device joined your account. " +
                             "If you didn't link it, remove it in Devices.")
                     }
-                    // A verified contact gained a device we haven't verified.
-                    if (e.added.isNotEmpty() && e.account != node.accountFingerprint()) {
-                        val c = conversations(node).firstOrNull { c -> e.added.any { it in c.devices } }
-                        if (c != null && c.anyVerified) {
-                            ThrenodyService.notifyMessage(ctx, c.key, c.device, "Safety alert: ${c.title}",
-                                "${c.title} added a device you haven't verified. Compare safety numbers.")
+                    is NodeEvent.AccountChanged -> {
+                        say("· ${e::class.simpleName}")
+                        if (e.added.isNotEmpty() && e.account == node.accountFingerprint()) {
+                            // Another of our devices linked one: say so here too.
+                            ThrenodyService.notifyAccount(ctx, "A new device joined your account. " +
+                                "If you didn't link it, remove it in Devices.")
+                        }
+                        // A verified contact gained a device we haven't verified.
+                        if (e.added.isNotEmpty() && e.account != node.accountFingerprint()) {
+                            val c = conversations(node).firstOrNull { c -> e.added.any { it in c.devices } }
+                            if (c != null && c.anyVerified) {
+                                ThrenodyService.notifyMessage(ctx, c.key, c.device, "Safety alert: ${c.title}",
+                                    "${c.title} added a device you haven't verified. Compare safety numbers.")
+                            }
                         }
                     }
-                }
-                is NodeEvent.CallIncoming, is NodeEvent.CallRinging, is NodeEvent.CallStarted,
-                is NodeEvent.CallMedia, is NodeEvent.CallVideo, is NodeEvent.CallReaction, is NodeEvent.CallEnded,
-                is NodeEvent.GroupCallRinging, is NodeEvent.GroupCallMember, is NodeEvent.GroupCallVideo,
-                is NodeEvent.GroupCallEnded -> {
-                    // The log is for transports: that a call happened, not with whom.
-                    if (e is NodeEvent.CallIncoming || e is NodeEvent.CallEnded || e is NodeEvent.GroupCallRinging ||
-                        e is NodeEvent.GroupCallEnded) say("* call: ${e::class.simpleName}")
-                    Calls.onEvent(ctx, node, persona, e)
-                    if ((e is NodeEvent.CallIncoming || e is NodeEvent.GroupCallRinging) && visible > 0) {
-                        ctx.startActivity(Intent(ctx, CallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    is NodeEvent.CallIncoming, is NodeEvent.CallRinging, is NodeEvent.CallStarted,
+                    is NodeEvent.CallMedia, is NodeEvent.CallVideo, is NodeEvent.CallReaction, is NodeEvent.CallEnded,
+                    is NodeEvent.GroupCallRinging, is NodeEvent.GroupCallMember, is NodeEvent.GroupCallVideo,
+                    is NodeEvent.GroupCallEnded -> {
+                        // The log is for transports: that a call happened, not with whom.
+                        if (e is NodeEvent.CallIncoming || e is NodeEvent.CallEnded || e is NodeEvent.GroupCallRinging ||
+                            e is NodeEvent.GroupCallEnded) say("* call: ${e::class.simpleName}")
+                        Calls.onEvent(ctx, node, persona, e)
+                        if ((e is NodeEvent.CallIncoming || e is NodeEvent.GroupCallRinging) && visible > 0) {
+                            ctx.startActivity(Intent(ctx, CallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
                     }
-                }
-                // The tunnel's preshared key stays out of the log.
-                is NodeEvent.TunnelUp -> say("* tunnel up with ${short(e.peer)} at ${e.endpoint}")
-                is NodeEvent.ScheduledChanged -> {
-                    say("* scheduled messages changed")
-                    Threading.background { Scheduled.arm(ctx) }
-                }
-                is NodeEvent.ScheduledFailed -> {
-                    // The reason only, never the text.
-                    say("! a scheduled message wasn't sent (${e.reason})")
-                    val g = e.group
-                    val title: String
-                    val k: String
-                    if (g != null) {
-                        k = g
-                        title = node.groups().firstOrNull { it.id == g }?.name ?: "Group"
-                    } else {
-                        val d = e.peer ?: ""
-                        k = key(node.contacts(), d)
-                        title = nameOf(node, d)
+                    // The tunnel's preshared key stays out of the log.
+                    is NodeEvent.TunnelUp -> say("* tunnel up with ${short(e.peer)} at ${e.endpoint}")
+                    is NodeEvent.ScheduledChanged -> {
+                        say("* scheduled messages changed")
+                        Threading.background { Scheduled.arm(ctx) }
                     }
-                    ThrenodyService.notifyScheduledFailed(ctx, k, e.peer, g, title,
-                        Scheduled.reasonText(e.reason), persona)
+                    is NodeEvent.ScheduledFailed -> {
+                        // The reason only, never the text.
+                        say("! a scheduled message wasn't sent (${e.reason})")
+                        val g = e.group
+                        val title: String
+                        val k: String
+                        if (g != null) {
+                            k = g
+                            title = node.groups().firstOrNull { it.id == g }?.name ?: "Group"
+                        } else {
+                            val d = e.peer ?: ""
+                            k = key(node.contacts(), d)
+                            title = nameOf(node, d)
+                        }
+                        ThrenodyService.notifyScheduledFailed(ctx, k, e.peer, g, title,
+                            Scheduled.reasonText(e.reason), persona)
+                    }
+                    is NodeEvent.Fallback -> {
+                        notices[persona to e.peer] = e.notice
+                        say("* ${short(e.peer)}: ${e.notice}")
+                    }
+                    // The event's kind only: its fields can hold group names and the like.
+                    else -> say("· ${e::class.simpleName}")
                 }
-                is NodeEvent.Fallback -> {
-                    notices[persona to e.peer] = e.notice
-                    say("* ${short(e.peer)}: ${e.notice}")
-                }
-                // The event's kind only: its fields can hold group names and the like.
-                else -> say("· ${e::class.simpleName}")
+            } catch (x: Exception) {
+                say("! handling ${e::class.simpleName}: ${x.message}")
             }
             for (l in listeners) l(e)
         }

@@ -88,15 +88,27 @@ object WifiDirect {
         })
     }
 
-    /** Joins a group `peer` offered and opens a session over it. */
+    /**
+     * Joins a group `peer` offered and opens a session over it. An offer
+     * that isn't a Wi-Fi Direct group's (see [wifiDirectOfferProblem]) is
+     * ignored and logged: the peer chose these strings, and
+     * WifiP2pConfig.Builder throws on ones it won't take.
+     */
     fun join(ctx: Context, node: ThrenodyNode, peer: String, ssid: String, passphrase: String, addr: String) {
+        wifiDirectOfferProblem(ssid, passphrase, addr)?.let {
+            return Threnody.say("! ignored ${Threnody.short(peer)}'s Wi-Fi Direct offer: $it")
+        }
         if (!permitted(ctx)) return Threnody.say("! Wi-Fi Direct needs the nearby-devices permission")
         val (m, c) = init(ctx) ?: return Threnody.say("! no Wi-Fi Direct on this device")
+        val config = try {
+            WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(passphrase)
+                .build()
+        } catch (e: IllegalArgumentException) {
+            return Threnody.say("! ignored ${Threnody.short(peer)}'s Wi-Fi Direct offer: ${e.message}")
+        }
         Threnody.say("* joining ${Threnody.short(peer)}'s Wi-Fi Direct group $ssid…")
-        val config = WifiP2pConfig.Builder()
-            .setNetworkName(ssid)
-            .setPassphrase(passphrase)
-            .build()
         m.connect(c, config, listener("join") {
             whenFormed(m, c) {
                 Thread {
@@ -121,4 +133,35 @@ object WifiDirect {
         val alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
         return (1..n).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("")
     }
+}
+
+/**
+ * Why a Wi-Fi Direct offer can't be joined, or null if it can: the
+ * network name must be a Wi-Fi Direct group's ("DIRECT-" and two letters
+ * or digits, at most 32 bytes, no control characters, as
+ * WifiP2pConfig.Builder.setNetworkName and threnody_radio's check_offer
+ * require), the passphrase 8 to 63 printable ASCII characters (WPA2), and
+ * the address an IP literal and port. The node refuses other offers
+ * before they get here; this keeps a bad one from reaching the framework,
+ * which throws, whatever passes it on.
+ */
+fun wifiDirectOfferProblem(ssid: String, passphrase: String, addr: String): String? = when {
+    ssid.toByteArray(Charsets.UTF_8).size > 32 || ssid.any { it.isISOControl() } -> "bad network name"
+    !Regex("DIRECT-[A-Za-z0-9]{2}.*").matches(ssid) -> "the network name doesn't start with DIRECT-"
+    passphrase.length !in 8..63 || passphrase.any { it !in ' '..'~' } -> "bad passphrase"
+    !isIpAndPort(addr) -> "bad group address"
+    else -> null
+}
+
+/** `1.2.3.4:5` or `[v6]:5`, with a port from 1 to 65535; never a host name. */
+private fun isIpAndPort(addr: String): Boolean {
+    val port = addr.substringAfterLast(':', "").toIntOrNull() ?: return false
+    if (port !in 1..65535) return false
+    val host = addr.substringBeforeLast(':')
+    if (host.startsWith('[') && host.endsWith(']')) {
+        val v6 = host.substring(1, host.length - 1)
+        return v6.contains(':') && v6.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+    }
+    val parts = host.split('.')
+    return parts.size == 4 && parts.all { p -> p.length in 1..3 && p.all(Char::isDigit) && p.toInt() <= 255 }
 }
