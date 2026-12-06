@@ -4,7 +4,9 @@
 //! created. NetworkManager connects a Wi-Fi interface to the group's
 //! network with the passphrase the peer sent over the encrypted session;
 //! hosting a group would need root access to wpa_supplicant. The profile
-//! is temporary: no autoconnect, no default route, removed on leave.
+//! is temporary (no autoconnect, removed on leave) and takes nothing but
+//! an address from the group owner: no routes, no DNS; it sends no host
+//! name and uses a random MAC address.
 //!
 //! [`Groups`] keeps track of what was joined: one group at a time (a
 //! computer has one Wi-Fi interface), left once no session runs over it.
@@ -154,6 +156,110 @@ pub async fn join(owner: &str, offer: &DirectOffer, scratch: &Path) -> Result<St
     join_with(OsStr::new("nmcli"), owner, offer, scratch).await
 }
 
+/// The `nmcli connection add` arguments for joining `offer` as profile
+/// `name`. The group owner runs the DHCP server, so the profile takes
+/// only an address from it:
+/// - no default route (`never-default`), and no other route either
+///   (`ignore-auto-routes`): DHCP's classless static routes (option 121)
+///   could otherwise send all of this computer's traffic through the
+///   group owner, `0.0.0.0/1` and `128.0.0.0/1` beating any default route
+///   (TunnelVision, CVE-2024-3661). Only the group's own subnet, on-link,
+///   is reachable through it;
+/// - no DNS servers, no IPv6;
+/// - this computer's name is not sent (`dhcp-send-hostname`), and the
+///   interface uses a random MAC address for the group, so the group
+///   owner learns neither.
+fn add_args<'a>(name: &'a str, offer: &'a DirectOffer) -> Vec<&'a str> {
+    vec![
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        name,
+        "ssid",
+        &offer.ssid,
+        "wifi-sec.key-mgmt",
+        "wpa-psk",
+        "wifi-sec.psk-flags",
+        "2", // not saved: supplied at activation
+        "connection.autoconnect",
+        "no",
+        "802-11-wireless.cloned-mac-address",
+        "random",
+        "ipv4.method",
+        "auto",
+        "ipv4.never-default",
+        "yes",
+        "ipv4.ignore-auto-routes",
+        "yes",
+        "ipv4.ignore-auto-dns",
+        "yes",
+        "ipv4.dhcp-send-hostname",
+        "no",
+        "ipv4.route-metric",
+        "4000",
+        "ipv6.method",
+        "disabled",
+    ]
+}
+
+/// Checks what NetworkManager set up for a joined group, from `nmcli -g
+/// IP4.ADDRESS,IP4.ROUTE connection show` (`addresses` and `routes`, each
+/// ` | `-separated): `group` (the group owner's address in the offer) must
+/// be on-link, in the subnet of an address we were leased, and no route
+/// may go anywhere but such a subnet. Anything else would mean traffic
+/// leaving through the group owner, which we never ask for.
+fn check_lease(addresses: &str, routes: &str, group: IpAddr) -> Result<()> {
+    let IpAddr::V4(group) = group else {
+        bail!("Wi-Fi Direct: the group's address isn't IPv4");
+    };
+    let mut nets = Vec::new();
+    for a in addresses
+        .split(" | ")
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        let (ip, len) = a
+            .split_once('/')
+            .ok_or_else(|| anyhow!("Wi-Fi Direct: unexpected address {a:?}"))?;
+        let ip: std::net::Ipv4Addr = ip.parse().context("Wi-Fi Direct: leased address")?;
+        let len: u8 = len.parse().context("Wi-Fi Direct: leased prefix")?;
+        if len > 32 {
+            bail!("Wi-Fi Direct: unexpected address {a:?}");
+        }
+        nets.push((ip, len));
+    }
+    let within = |ip: std::net::Ipv4Addr, (net, len): (std::net::Ipv4Addr, u8)| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+        u32::from(ip) & mask == u32::from(net) & mask
+    };
+    if !nets.iter().any(|n| within(group, *n) && group != n.0) {
+        bail!("Wi-Fi Direct: the group owner's address {group} isn't in the network we joined");
+    }
+    for r in routes.split(" | ").map(str::trim).filter(|r| !r.is_empty()) {
+        // "dst = 192.168.49.0/24, nh = 0.0.0.0, mt = 4000"
+        let field = |k: &str| {
+            r.split(',')
+                .filter_map(|f| f.split_once('='))
+                .find(|(n, _)| n.trim() == k)
+                .map(|(_, v)| v.trim())
+        };
+        let on_link = field("nh").is_none_or(|nh| nh == "0.0.0.0");
+        let connected = field("dst")
+            .and_then(|d| d.split_once('/'))
+            .and_then(|(ip, len)| Some((ip.parse().ok()?, len.parse::<u8>().ok()?)))
+            .is_some_and(|(ip, len): (std::net::Ipv4Addr, u8)| {
+                nets.iter()
+                    .any(|n| n.1 == len && within(ip, *n) && within(n.0, (ip, len)))
+            });
+        if !(on_link && connected) {
+            bail!("Wi-Fi Direct: the group set up a route we don't take ({r})");
+        }
+    }
+    Ok(())
+}
+
 async fn join_with(
     program: &OsStr,
     owner: &str,
@@ -161,36 +267,14 @@ async fn join_with(
     scratch: &Path,
 ) -> Result<String> {
     check_offer(offer)?;
+    let group = offer
+        .addr
+        .parse::<SocketAddr>()
+        .context("Wi-Fi Direct offer: bad group address")?
+        .ip();
     let name = profile(owner, offer);
     let _ = nmcli_with(program, &["connection", "delete", &name]).await;
-    nmcli_with(
-        program,
-        &[
-            "connection",
-            "add",
-            "type",
-            "wifi",
-            "con-name",
-            &name,
-            "ssid",
-            &offer.ssid,
-            "wifi-sec.key-mgmt",
-            "wpa-psk",
-            "wifi-sec.psk-flags",
-            "2", // not saved: supplied at activation
-            "connection.autoconnect",
-            "no",
-            "ipv4.method",
-            "auto",
-            "ipv4.never-default",
-            "yes",
-            "ipv4.ignore-auto-dns",
-            "yes",
-            "ipv6.method",
-            "disabled",
-        ],
-    )
-    .await?;
+    nmcli_with(program, &add_args(&name, offer)).await?;
     let pw = scratch.join(format!(".{name}.pw"));
     write_private(&pw, &passwd_line(offer))?;
     let up = nmcli_with(
@@ -208,11 +292,26 @@ async fn join_with(
     )
     .await;
     let _ = std::fs::remove_file(&pw);
-    if let Err(e) = up {
+    let checked = match up {
+        Ok(_) => leased(program, &name, group).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = checked {
         let _ = nmcli_with(program, &["connection", "delete", &name]).await;
         return Err(e);
     }
     Ok(name)
+}
+
+/// [`check_lease`] for the active profile `name`.
+async fn leased(program: &OsStr, name: &str, group: IpAddr) -> Result<()> {
+    let get = |field: &'static str| {
+        let name = name.to_owned();
+        async move { nmcli_with(program, &["-g", field, "connection", "show", "id", &name]).await }
+    };
+    let addresses = get("IP4.ADDRESS").await?;
+    let routes = get("IP4.ROUTE").await?;
+    check_lease(addresses.trim(), routes.trim(), group)
 }
 
 /// Leaves the group and forgets the profile; NetworkManager then returns
@@ -664,6 +763,121 @@ threnody-DIRECT-th-busy:yes\n";
         assert_eq!(stale(&groups, &[(alice, elsewhere)], later), vec![0]);
         assert_eq!(stale(&groups, &[(bob, ip)], later), vec![0]);
         assert_eq!(stale(&groups, &[], later), vec![0]);
+    }
+
+    /// The profile takes an address from the group owner and nothing
+    /// else: no routes (option 121 could take all our traffic), no DNS,
+    /// and it gives away neither our host name nor our MAC address.
+    #[test]
+    fn profiles_take_no_routes_and_give_nothing_away() {
+        let o = offer();
+        let args = add_args("threnody-0a1b2c3d-DIRECT-th-abcd", &o);
+        let set = |k: &str| {
+            args.windows(2)
+                .find(|w| w[0] == k)
+                .map(|w| w[1])
+                .unwrap_or_else(|| panic!("{k} not set"))
+        };
+        assert_eq!(set("ipv4.never-default"), "yes");
+        assert_eq!(set("ipv4.ignore-auto-routes"), "yes");
+        assert_eq!(set("ipv4.ignore-auto-dns"), "yes");
+        assert_eq!(set("ipv4.dhcp-send-hostname"), "no");
+        assert_eq!(set("802-11-wireless.cloned-mac-address"), "random");
+        assert_eq!(set("ipv6.method"), "disabled");
+        assert_eq!(set("connection.autoconnect"), "no");
+        assert_eq!(set("wifi-sec.psk-flags"), "2");
+        assert!(!args.iter().any(|a| a.contains(&o.passphrase)));
+    }
+
+    #[test]
+    fn leases_must_keep_traffic_in_the_group() {
+        let group: IpAddr = "192.168.49.1".parse().unwrap();
+        let own = "dst = 192.168.49.0/24, nh = 0.0.0.0, mt = 4000";
+        assert!(check_lease("192.168.49.23/24", own, group).is_ok());
+        assert!(check_lease("192.168.49.23/24", "", group).is_ok());
+        // Classless static routes the group owner pushed anyway.
+        for pushed in [
+            "dst = 0.0.0.0/1, nh = 192.168.49.1, mt = 4000",
+            "dst = 128.0.0.0/1, nh = 0.0.0.0, mt = 4000",
+            "dst = 0.0.0.0/0, nh = 192.168.49.1, mt = 4000",
+            "dst = 10.0.0.0/8, nh = 192.168.49.1, mt = 4000",
+            "dst = 192.168.0.0/16, nh = 0.0.0.0, mt = 4000",
+            "nonsense",
+        ] {
+            let routes = format!("{own} | {pushed}");
+            assert!(
+                check_lease("192.168.49.23/24", &routes, group).is_err(),
+                "{pushed}"
+            );
+        }
+        // The owner's address outside what we were leased, or ours.
+        assert!(check_lease("10.1.2.3/24", "", group).is_err());
+        assert!(check_lease("192.168.49.1/24", own, group).is_err());
+        assert!(check_lease("", "", group).is_err());
+        assert!(check_lease("192.168.49.23/33", "", group).is_err());
+        assert!(check_lease("192.168.49.23/24", "", "fe80::1".parse().unwrap()).is_err());
+    }
+
+    /// A stand-in for nmcli: logs its arguments, answers `-g` queries
+    /// from files, and fails `connection up` if told to.
+    fn fake_nmcli(dir: &Path, addresses: &str, routes: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir.display();
+        std::fs::write(dir.join("addresses"), addresses).unwrap();
+        std::fs::write(dir.join("routes"), routes).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{d}/log'\n\
+             case \"$2\" in\n\
+             IP4.ADDRESS) cat '{d}/addresses' ;;\n\
+             IP4.ROUTE) cat '{d}/routes' ;;\n\
+             esac\n\
+             exit 0\n"
+        );
+        let path = dir.join("nmcli");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_group_that_pushes_routes_is_left_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "dst = 192.168.49.0/24, nh = 0.0.0.0, mt = 4000";
+        let program = fake_nmcli(dir.path(), "192.168.49.23/24", own);
+        let name = join_with(program.as_os_str(), "0a1b2c3d", &offer(), dir.path())
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.contains("ipv4.ignore-auto-routes yes"), "{log}");
+        assert!(log.contains(&format!("-g IP4.ROUTE connection show id {name}")));
+        assert!(!log.lines().last().unwrap().contains("delete"), "{log}");
+        // The same group, now with routes for everything: joined, checked,
+        // and deleted again.
+        let _ = std::fs::remove_file(dir.path().join("log"));
+        let program = fake_nmcli(
+            dir.path(),
+            "192.168.49.23/24",
+            &format!("{own} | dst = 0.0.0.0/1, nh = 192.168.49.1, mt = 4000"),
+        );
+        let e = join_with(program.as_os_str(), "0a1b2c3d", &offer(), dir.path())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("route"), "{e:#}");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(
+            log.lines().last(),
+            Some(format!("connection delete {name}").as_str()),
+            "{log}"
+        );
+        // The passphrase file is gone either way.
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".pw"))
+        );
     }
 
     #[tokio::test]
