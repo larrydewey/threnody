@@ -1,3 +1,2 @@
 target/
 fuzz/target/
-fuzz/Cargo.lock
