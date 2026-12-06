@@ -73,8 +73,9 @@ pub enum CardItemInfo {
     },
     /// `kind` is "login", "card" (a payment card), "note" or "other".
     /// Field names apps know: username, password, url, otp, number,
-    /// holder, expiry, cvc, pin, text. `source` names where it came from
-    /// ("symbolon"), for offering to save it back there.
+    /// holder, expiry, cvc, pin, text. `source` is the sender's word for
+    /// where it came from ("symbolon", say), lowercased and at most 32
+    /// characters; no app does anything with it yet.
     Secret {
         kind: String,
         title: String,

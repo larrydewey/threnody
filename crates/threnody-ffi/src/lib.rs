@@ -2254,7 +2254,8 @@ PersistentKeepalive = 25\n",
     /// Seals this node's identity, contacts, history and other state into
     /// a backup under `passphrase`, at least
     /// [`backup_passphrase_min_chars`] long. Restore it with
-    /// [`restore_backup`].
+    /// [`stage_restore`], then [`apply_staged_restore`] before the next
+    /// [`ThrenodyNode::open`].
     pub fn export_backup(&self, passphrase: String) -> Result<Vec<u8>> {
         self.node.export_backup(&passphrase).map_err(fail)
     }

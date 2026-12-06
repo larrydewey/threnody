@@ -146,8 +146,8 @@ pub struct SecretCard {
     pub kind: SecretKind,
     pub title: String,
     pub fields: Vec<SecretField>,
-    /// Where it came from (`symbolon`), for the app to offer saving it
-    /// back there.
+    /// The sender's word for where it came from (`symbolon`, say). Kept
+    /// for a later "save it back there"; no app offers that yet.
     pub source: String,
 }
 
