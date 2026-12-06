@@ -86,8 +86,21 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
+KeyringMode=private
+DevicePolicy=closed
 CapabilityBoundingSet=
 UMask=0077
+# A share of a 512 MB server: a leak or a flood restarts the service
+# rather than waking the kernel's OOM killer. Raise both on a larger one.
+MemoryMax=400M
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target
@@ -98,6 +111,7 @@ WantedBy=multi-user.target
 - `--policy approved` gives sessions only to contacts you approved (see step 4 for adding the first ones).
 - `--constant-rate-ms 10000` keeps cover traffic on, but at the rate phones use on mobile data, so the relay doesn't cost them more than any other contact.
 - `--no-discover`: there is no LAN to announce on.
+- The node parses what strangers send, during the `/policy anyone` window in step 4 too, so the unit gives it as little as it needs. It runs as its own user in a user namespace of its own (`PrivateUsers`), sees only its own processes (`ProtectProc`, `ProcSubset`), can make only the system calls an ordinary service makes (`SystemCallFilter`; nothing privileged, no changing resource limits, priorities or mounts), has no devices or capabilities, and is held to 400 MB and 256 threads. It still binds port 7450, lists the network interfaces over netlink, reads its credential and makes its control socket. `PrivateUsers=` with `LoadCredentialEncrypted=` needs systemd 250 or later (Debian 12, Ubuntu 22.10 and later); on an older one, leave `PrivateUsers=yes` out. `systemd-analyze security threnody` lists what is left: this unit scores 1.1 ("OK"), the one before 3.0. Before 2.0.0 the unit had no system call filter, memory or task limit.
 
 The log (`journalctl -u threnody`) shows sessions and events, but never message text, captions, the names of files sent or offered (only who sent one, its size and its id), or the answers to `threnody ctl`. Names and other text that come from others are written with control characters escaped, so nothing anyone sends can add lines to the log.
 
