@@ -2473,13 +2473,17 @@ impl GroupNode {
                 // is the owner of a group our own device says to join;
                 // anyone else needs explicit consent, and so does a group
                 // we left.
-                // And, when we asked to be brought back in step, an owner or
-                // successor device of the group re-adding us.
+                // And, when we asked to be brought back in step, an owner
+                // device of the group re-adding us. Not a successor: any
+                // member's unauthenticated hint can make us ask, and a
+                // successor that could then re-add us unasked could move us
+                // into a branch of its own (it still needs our consent, or
+                // to be a contact we approved).
                 let repair = self.groups.out_of_step(&group)
                     && self
                         .groups
                         .roster(&group)
-                        .is_ok_and(|r| r.owners.contains(&peer) || r.successors.contains(&peer));
+                        .is_ok_and(|r| r.owners.contains(&peer));
                 let trusted = repair
                     || !self.left.contains(&group)
                         && (node

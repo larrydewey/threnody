@@ -2254,18 +2254,32 @@ impl Groups {
             }
         };
         let epoch = staged.group_context().epoch().as_u64();
+        // The roles as we had them, when we're brought back in step.
+        let mut rejoined: Option<Roster> = None;
         if let Some(cur) = self.groups.get(&group) {
             // Brought back in step: only by an owner or successor device of
             // the group as we know it, into a branch that outranks ours, or
             // by our own coordinator into a later epoch. Anyone else could
             // swap the group for a look-alike under the same id.
             let before = cur.roster_or_legacy()?;
-            let trusted = before.owners.contains(&sender) || before.successors.contains(&sender);
+            let owner = before.owners.contains(&sender);
+            let successor = before.successors.contains(&sender);
             let outranks = roster.as_ref().is_some_and(|r| r.rank() > before.rank());
             let later = sender == before.lead && epoch > cur.mls.epoch().as_u64();
-            if !trusted || !(outranks || later) {
+            if !(owner || successor) || !(outranks || later) {
                 return Err(GroupError::Unexpected("already in group"));
             }
+            // A successor brings us only into the group as its claim
+            // leaves it: it owns the group, everyone who owned or
+            // administered it is still in it as an admin. Otherwise it
+            // could move us, one by one, into a branch of its own without
+            // the owner, without the claim every member is meant to see.
+            if !owner && roster.as_ref() != Some(&before.claimed_by(sender)) {
+                return Err(GroupError::Unexpected(
+                    "a successor's branch must be its claim",
+                ));
+            }
+            rejoined = Some(before);
         }
         let name = match self.groups.remove(&group) {
             Some(mut old) => {
@@ -2287,9 +2301,15 @@ impl Groups {
         self.drop_key_packages(|(g, ..)| *g == group)?;
         self.groups
             .insert(group, Group::new(mls, name.clone(), owner));
+        let mut events = vec![GroupEvent::Joined { group, name, owner }];
+        // Brought back into a branch with other roles (a claim or a
+        // takeover we missed): say who has which now, as a commit would.
+        if let (Some(before), Some(after)) = (&rejoined, &roster) {
+            events.extend(role_changes(&group, before, after, &members));
+        }
         let mut out = Output {
             send: vec![],
-            events: vec![GroupEvent::Joined { group, name, owner }],
+            events,
         };
         self.after_merge(&group, &mut out);
         Ok(out)
@@ -4647,6 +4667,65 @@ mod tests {
         net.node(&c).handle(a2, w).unwrap();
         let r = net.node(&c).roster(&g).unwrap();
         assert_eq!((r.lead, r.term), (a2, 9));
+    }
+
+    /// The owner's chosen successor, on a private copy of its state,
+    /// claims, removes the owner and re-invites a member: the member
+    /// refuses to be moved into a branch that isn't the claim (the owner
+    /// is gone from it), but follows the claim itself, and is told of it.
+    #[test]
+    fn a_successor_moves_no_one_into_a_branch_without_the_owner() {
+        let (ids, p, mut net, g) = team(4);
+        let (a, b, c) = (p[0], p[1], p[2]);
+        let out = net.node(&a).promote(&g, b).unwrap();
+        net.deliver(a, out);
+        let out = net
+            .node(&a)
+            .change_roster(&g, &[RosterChange::Successor(vec![b])])
+            .unwrap();
+        net.deliver(a, out);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        // b's private branch, and its Welcome for c.
+        let welcome_for_c = |net: &mut Mini, edit: &dyn Fn(&mut Groups)| {
+            let mut b2 = Groups::restore(&ids[1], &net.node(&b).export().unwrap()).unwrap();
+            b2.claim(&g).unwrap();
+            edit(&mut b2);
+            b2.remove(&g, &c).unwrap();
+            let kpr = b2.invite(&g, c).unwrap();
+            let mut welcome = None;
+            for o in kpr.send.into_iter().filter(|o| o.to == c) {
+                let r = net.node(&c).handle(b, o.wire).unwrap();
+                for e in &r.events {
+                    if let GroupEvent::InviteRequested { group, peer, .. } = e {
+                        let kp = net.node(&c).accept_invite(group, *peer).unwrap();
+                        for k in kp.send {
+                            for s in b2.handle(c, k.wire).unwrap().send {
+                                if s.to == c && matches!(s.wire, GroupWire::Welcome { .. }) {
+                                    welcome = Some(s.wire);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            welcome.expect("a Welcome for c")
+        };
+        let w = welcome_for_c(&mut net, &|b2| {
+            let out = b2.remove(&g, &a).unwrap();
+            let _ = out;
+        });
+        assert!(net.node(&c).handle(b, w).is_err());
+        assert_eq!(net.node(&c).roster(&g).unwrap().lead, a);
+        assert!(net.node(&c).members(&g).unwrap().contains(&a));
+        // The claim itself, the owner kept as an admin: taken, and said.
+        let w = welcome_for_c(&mut net, &|_| {});
+        let out = net.node(&c).handle(b, w).unwrap();
+        let r = net.node(&c).roster(&g).unwrap();
+        assert_eq!((r.lead, r.role(&a)), (b, MemberRole::Admin));
+        assert!(out.events.iter().any(|e| matches!(
+            e,
+            GroupEvent::RoleChanged { member, role: MemberRole::Owner, .. } if *member == b
+        )));
     }
 
     #[test]
