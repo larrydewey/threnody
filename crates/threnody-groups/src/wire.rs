@@ -13,11 +13,12 @@
 //!         2: its own Remove proposal, in groups with a roster),
 //!       8 add device (6: the group's owner, to the device itself),
 //!       9 pass welcome (coordinator -> proposer: 2 the Welcome for 4, 3 the name),
-//!       10 resync (8: the stale device's own hint; 4: that device, when relayed),
+//!       10 resync (8: the stale device's own hint; 4: that device, when relayed;
+//!          9: that device's signature over its hint),
 //!       11 revoked (2: an account chain that removed a member's device)
 //! 7: the proposals a coordinator's commit references (kinds 4 and 5)
 //! 8: the sender's sync hint (kinds 4 and 5 in groups with a roster; 10)
-//! 9: a leaver's signed leave (7)
+//! 9: a leaver's signed leave (7), or a stale device's signed hint (10)
 //! 10: the account chain that lets a device take over from a coordinator
 //!     removed from its account (kinds 4 and 5, with that commit only)
 //! ```
@@ -136,6 +137,10 @@ pub enum GroupWire {
         group: GroupId,
         member: Option<[u8; 32]>,
         sync: SyncHint,
+        /// The stale device's signature over its hint (see
+        /// `resync_statement` in the crate root), so a relayed request is
+        /// its own word (absent from older senders).
+        signature: Option<[u8; 64]>,
     },
     /// "A device in this group was removed from its account": the account
     /// chain that removed it, which anyone can check (Appendix J).
@@ -208,7 +213,7 @@ impl GroupWire {
             _ => None,
         };
         let signature = match self {
-            Self::Leave { signature, .. } => signature.as_ref(),
+            Self::Leave { signature, .. } | Self::Resync { signature, .. } => signature.as_ref(),
             _ => None,
         };
         let chain = match self {
@@ -390,6 +395,7 @@ impl GroupWire {
                 group,
                 member: to,
                 sync: required(sync, "sync hint")?,
+                signature,
             },
             11 => {
                 let chain = required(payload, "account chain")?;
@@ -1100,11 +1106,19 @@ mod tests {
                 group: g,
                 member: None,
                 sync,
+                signature: None,
             },
             GroupWire::Resync {
                 group: g,
                 member: Some([4; 32]),
                 sync,
+                signature: None,
+            },
+            GroupWire::Resync {
+                group: g,
+                member: Some([4; 32]),
+                sync,
+                signature: Some([3; 64]),
             },
             GroupWire::Message {
                 group: g,

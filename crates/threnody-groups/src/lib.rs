@@ -580,6 +580,32 @@ fn signed_leave(mls: &MlsGroup, leaf: LeafNodeIndex, signature: &[u8; 64]) -> bo
     .is_ok()
 }
 
+/// A stale device's request to be brought back in step, as it signs it
+/// with its identity key: the group and the hint it reports. (Not its
+/// leaf: a coordinator that lost a race committed a new one on its own
+/// branch, which the winning branch never saw. A replay counts at most
+/// once a term, as any request does.)
+fn resync_statement(mls_group: &[u8], sync: &SyncHint) -> Vec<u8> {
+    let mut s = b"threnody/group-resync\0".to_vec();
+    s.extend_from_slice(&(mls_group.len() as u32).to_be_bytes());
+    s.extend_from_slice(mls_group);
+    s.extend_from_slice(&sync.epoch.to_be_bytes());
+    s.extend_from_slice(&sync.term.to_be_bytes());
+    s.extend_from_slice(&sync.auth);
+    s.extend_from_slice(&sync.lead);
+    s
+}
+
+/// Whether `signature` is `member`'s own request with hint `sync`.
+fn signed_resync(mls: &MlsGroup, member: &Pid, sync: &SyncHint, signature: &[u8; 64]) -> bool {
+    member
+        .verify(
+            &resync_statement(mls.group_id().as_slice(), sync),
+            signature,
+        )
+        .is_ok()
+}
+
 /// The authenticated data for a commit that removes the members at
 /// `leaving` because they asked to leave (none: no data).
 fn leave_aad(leaving: &[(LeafNodeIndex, [u8; 64])]) -> Vec<u8> {
@@ -2024,7 +2050,8 @@ impl Groups {
                 group,
                 member,
                 sync,
-            } => self.on_resync(from, group, member, sync),
+                signature,
+            } => self.on_resync(from, group, member, sync, signature),
             GroupWire::Revoked { group, chain } => self.on_revoked(from, group, &chain),
         }
     }
@@ -3394,7 +3421,7 @@ impl Groups {
     /// We're on the losing branch of a fork: ask `from` (on the winning
     /// one) to have its coordinator bring us back, once per epoch and term.
     fn ask_resync(&mut self, from: Pid, group: &GroupId) -> Result<Output> {
-        let g = self.group_mut(group)?;
+        let g = self.groups.get_mut(group).ok_or(GroupError::UnknownGroup)?;
         let Some(sync) = g.sync() else {
             return Ok(Output::default());
         };
@@ -3402,6 +3429,12 @@ impl Groups {
             return Ok(Output::default());
         }
         g.resync = Some((sync.epoch, sync.term));
+        // Signed, so a member passing it on can't make it up.
+        let signature = Some(
+            self.signer
+                .0
+                .sign(&resync_statement(g.mls.group_id().as_slice(), &sync)),
+        );
         Ok(Output {
             send: vec![Outgoing {
                 to: from,
@@ -3409,6 +3442,7 @@ impl Groups {
                     group: *group,
                     member: None,
                     sync,
+                    signature,
                 },
             }],
             events: vec![GroupEvent::OutOfStep { group: *group }],
@@ -3421,6 +3455,7 @@ impl Groups {
         group: GroupId,
         member: Option<[u8; 32]>,
         sync: SyncHint,
+        signature: Option<[u8; 64]>,
     ) -> Result<Output> {
         let me = self.me;
         let g = self.group(&group)?;
@@ -3451,14 +3486,26 @@ impl Groups {
                         group,
                         member: Some(*stale.as_bytes()),
                         sync,
+                        signature,
                     },
                 }],
                 events: vec![],
             });
         }
+        // Passed on by a member: only the stale device's own signed word
+        // counts (from an owner device or admin, which could remove and
+        // re-add it anyway, its word is enough). Otherwise any member could
+        // have anyone removed and re-added, dropping what it held for
+        // older epochs.
+        let g = self.group(&group)?;
+        let vouched = member.is_none()
+            || roster.role(&from).can_manage_members()
+            || signature.is_some_and(|s| signed_resync(&g.mls, &stale, &sync, &s));
         // Only a member really behind us, once per term: a forged or
         // replayed request about one in step changes nothing.
-        if stale == me
+        if !vouched
+            || stale == me
+            || self.is_revoked(&stale)
             || !members.contains(&stale)
             || sync.rank() >= roster.rank()
             || self
@@ -4213,6 +4260,57 @@ mod tests {
                     }
                 )
                 .is_err()
+        );
+    }
+
+    /// A request to be brought back that a member passes on counts only
+    /// as the stale device's own signed word: any member could otherwise
+    /// have anyone removed and re-added.
+    #[test]
+    fn a_relayed_resync_must_be_the_stale_devices_own() {
+        let (ids, p, mut net, g) = team(4);
+        let (a, c, d) = (p[0], p[2], p[3]);
+        let out = net.node(&a).promote(&g, p[1]).unwrap();
+        net.deliver(a, out);
+        let roster = net.node(&a).roster(&g).unwrap();
+        let behind = SyncHint {
+            epoch: 0,
+            term: 0,
+            auth: [0; 8],
+            lead: [0xff; 8],
+        };
+        assert!(behind.rank() < roster.rank());
+        let statement = |net: &mut Mini| {
+            let grp = &net.node(&a).groups[&g];
+            resync_statement(grp.mls.group_id().as_slice(), &behind)
+        };
+        let relay = |signature| GroupWire::Resync {
+            group: g,
+            member: Some(*d.as_bytes()),
+            sync: behind,
+            signature,
+        };
+        // Carol's word, or her signature passed off as Dave's: nothing.
+        let s = statement(&mut net);
+        let carols = ids[2].sign(&s);
+        for sig in [None, Some(carols)] {
+            assert!(net.node(&a).handle(c, relay(sig)).unwrap().send.is_empty());
+        }
+        // Dave's own: he is asked for a key package and brought back.
+        let daves = ids[3].sign(&s);
+        let before = epoch(&mut net, &d, &g);
+        let out = net.node(&a).handle(c, relay(Some(daves))).unwrap();
+        assert!(matches!(&out.send[..], [o] if o.to == d));
+        net.deliver(a, out);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        assert!(epoch(&mut net, &d, &g) > before);
+        // Replayed, it changes nothing more this term.
+        assert!(
+            net.node(&a)
+                .handle(c, relay(Some(daves)))
+                .unwrap()
+                .send
+                .is_empty()
         );
     }
 

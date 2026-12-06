@@ -1246,20 +1246,34 @@ fn forged_resync_causes_no_churn() {
         group: g,
         member: Some(*d.as_bytes()),
         sync: hint(roster.term),
+        signature: None,
     };
     assert!(net.node(&a2).handle(c, forged).unwrap().send.is_empty());
-    // A Dave really behind is brought back once per term, not twice.
+    // Nor below it: a plain member's word about another isn't enough
+    // without that member's own signature (or a forged one).
+    for signature in [None, Some([7; 64])] {
+        let relayed = GroupWire::Resync {
+            group: g,
+            member: Some(*d.as_bytes()),
+            sync: hint(roster.term - 1),
+            signature,
+        };
+        assert!(net.node(&a2).handle(c, relayed).unwrap().send.is_empty());
+    }
+    // A Dave really behind, asking himself, is brought back once per term,
+    // not twice.
     let stale = GroupWire::Resync {
         group: g,
-        member: Some(*d.as_bytes()),
+        member: None,
         sync: hint(roster.term - 1),
+        signature: None,
     };
-    let first = net.node(&a2).handle(c, stale.clone()).unwrap();
+    let first = net.node(&a2).handle(d, stale.clone()).unwrap();
     assert!(matches!(
         &first.send[..],
         [o] if o.to == d && matches!(o.wire, GroupWire::KeyPackageRequest { .. })
     ));
-    assert!(net.node(&a2).handle(c, stale).unwrap().send.is_empty());
+    assert!(net.node(&a2).handle(d, stale).unwrap().send.is_empty());
 }
 
 #[test]
