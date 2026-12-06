@@ -85,6 +85,10 @@ pub const AUTO_LIMIT: u64 = 25_000_000;
 pub const AUTO_LIMIT_MOBILE: u64 = 8_000_000;
 /// Offers kept for downloads; past it the oldest not under way go.
 pub const MAX_INCOMING: usize = 256;
+/// Offers kept from any one sender we haven't accepted (a message request).
+pub const MAX_STRANGER_OFFERS: usize = 8;
+/// Offers kept from all such senders together.
+pub const MAX_STRANGERS_OFFERS: usize = 32;
 /// Files we serve at once; past it the oldest go.
 pub const MAX_OUTGOING: usize = 1024;
 /// Downloads under way at once.
@@ -852,10 +856,35 @@ impl Node {
         let conv = self.conversation_for(peer);
         let contact = self.is_accepted(peer);
         self.rekey_transfers();
-        {
+        let senders: Vec<PublicIdentity> = {
             let t = lock(&self.shared.transfers);
             if t.find_in(conv, offer.id).is_some() {
                 return false;
+            }
+            let mut v: Vec<PublicIdentity> = t.incoming.iter().map(|i| i.from).collect();
+            v.sort_unstable_by_key(|p| *p.as_bytes());
+            v.dedup();
+            v
+        };
+        // Who of those we kept offers from are strangers now, asked outside
+        // the transfers lock.
+        let strangers: Vec<PublicIdentity> = senders
+            .into_iter()
+            .filter(|p| !self.is_accepted(p))
+            .collect();
+        // Room before anything is recorded: a stranger can't push out a
+        // contact's offer, nor fill the list.
+        {
+            let mut t = lock(&self.shared.transfers);
+            let Some(gone) = make_room(&mut t.incoming, peer, contact, &strangers) else {
+                return false;
+            };
+            for g in &gone {
+                self.drop_partial(&t, g);
+                self.forget_thumbnail(&g.offer.root);
+            }
+            if !gone.is_empty() {
+                self.save_incoming(&t);
             }
         }
         self.append_file(
@@ -881,7 +910,7 @@ impl Node {
         {
             let mut t = lock(&self.shared.transfers);
             if t.incoming.len() >= MAX_INCOMING {
-                // The oldest not under way makes room.
+                // Filled meanwhile: the oldest not under way makes room.
                 if let Some(i) = t.incoming.iter().position(|i| i.run.is_none()) {
                     let gone = t.incoming.remove(i);
                     self.drop_partial(&t, &gone);
@@ -1831,9 +1860,123 @@ fn next_want(run: &mut Run, root: [u8; 32], size: u64) -> Option<TransferMsg> {
     })
 }
 
+/// Makes room in `incoming` for an offer from `peer` (`contact` if we
+/// accepted it; `strangers` are the senders of kept offers we haven't),
+/// removing and returning what goes; None if the offer can't be kept.
+///
+/// A stranger keeps at most [`MAX_STRANGER_OFFERS`], strangers together
+/// [`MAX_STRANGERS_OFFERS`]: their oldest not under way goes first, and
+/// never a contact's for theirs. A contact's offer, with the list full,
+/// pushes out the oldest stranger's not under way, else the oldest not
+/// under way.
+fn make_room(
+    incoming: &mut Vec<Incoming>,
+    peer: &PublicIdentity,
+    contact: bool,
+    strangers: &[PublicIdentity],
+) -> Option<Vec<Incoming>> {
+    let stranger = |i: &Incoming| strangers.contains(&i.from) || (!contact && i.from == *peer);
+    let mut gone = Vec::new();
+    let mut take = |incoming: &mut Vec<Incoming>, pick: &dyn Fn(&Incoming) -> bool| {
+        let i = incoming.iter().position(|i| i.run.is_none() && pick(i))?;
+        gone.push(incoming.remove(i));
+        Some(())
+    };
+    if !contact {
+        if incoming.iter().filter(|i| i.from == *peer).count() >= MAX_STRANGER_OFFERS {
+            take(incoming, &|i| i.from == *peer)?;
+        }
+        if incoming.iter().filter(|i| stranger(i)).count() >= MAX_STRANGERS_OFFERS {
+            take(incoming, &stranger)?;
+        }
+        if incoming.len() >= MAX_INCOMING {
+            take(incoming, &stranger)?;
+        }
+    } else if incoming.len() >= MAX_INCOMING {
+        take(incoming, &stranger).or_else(|| take(incoming, &|_| true))?;
+    }
+    Some(gone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kept(from: PublicIdentity, id: u64) -> Incoming {
+        Incoming {
+            conv: ConversationId::Peer(*from.as_bytes()),
+            from,
+            offer: Offer {
+                sent_ms: 0,
+                id,
+                name: "x".into(),
+                size: 1,
+                root: [0; 32],
+                key: [0; 32],
+                sensitive: false,
+                forwarded: false,
+                clip: None,
+                caption: String::new(),
+                album: 0,
+                thumbnail: Vec::new(),
+            },
+            at_ms: 0,
+            status: Status::Idle,
+            user: false,
+            run: None,
+        }
+    }
+
+    #[test]
+    fn strangers_offers_never_push_out_a_contacts() {
+        let friend = threnody_core::Identity::generate().public();
+        let mallory: Vec<PublicIdentity> = (0..40)
+            .map(|_| threnody_core::Identity::generate().public())
+            .collect();
+        let mut incoming: Vec<Incoming> = (0..200).map(|n| kept(friend, n)).collect();
+        // One stranger: at most 8 kept, its own oldest going.
+        let m = mallory[0];
+        for n in 0..20 {
+            let mut strangers = vec![];
+            if incoming.iter().any(|i| i.from == m) {
+                strangers.push(m);
+            }
+            let gone = make_room(&mut incoming, &m, false, &strangers).unwrap();
+            assert!(gone.iter().all(|g| g.from == m));
+            incoming.push(kept(m, 1000 + n));
+        }
+        assert_eq!(
+            incoming.iter().filter(|i| i.from == m).count(),
+            MAX_STRANGER_OFFERS
+        );
+        assert_eq!(
+            incoming.iter().find(|i| i.from == m).unwrap().offer.id,
+            1012
+        );
+        // Many strangers: 32 together, the friend's 200 all kept.
+        for (k, s) in mallory.iter().enumerate() {
+            for n in 0..8 {
+                let gone = make_room(&mut incoming, s, false, &mallory).unwrap();
+                assert!(gone.iter().all(|g| g.from != friend));
+                incoming.push(kept(*s, (k * 100 + n) as u64));
+            }
+        }
+        let strangers = incoming.iter().filter(|i| i.from != friend).count();
+        assert_eq!(strangers, MAX_STRANGERS_OFFERS);
+        assert_eq!(incoming.iter().filter(|i| i.from == friend).count(), 200);
+        // Full: a contact's offer pushes out a stranger's first.
+        incoming.extend((200..224).map(|n| kept(friend, n)));
+        assert_eq!(incoming.len(), MAX_INCOMING);
+        let gone = make_room(&mut incoming, &friend, true, &mallory).unwrap();
+        assert!(matches!(&gone[..], [g] if g.from != friend));
+        // A stranger with every other offer a contact's, under way or not,
+        // gets no room; nor does anyone when nothing can go.
+        incoming.retain(|i| i.from == friend);
+        incoming.extend((0..32).map(|n| kept(friend, 500 + n)));
+        assert_eq!(incoming.len(), MAX_INCOMING);
+        assert!(make_room(&mut incoming, &mallory[1], false, &mallory).is_none());
+        assert_eq!(incoming.len(), MAX_INCOMING);
+    }
 
     #[test]
     fn state_round_trips() {
