@@ -242,12 +242,35 @@ impl Node {
         }
     }
 
-    /// Whether the anonymous link with `peer` carries a meeting point
-    /// (ours, or one we listen for), so it isn't closed for being idle.
-    pub(crate) fn meeting_busy(&self, peer: &PublicIdentity) -> bool {
+    /// Tests only: listens for `cookie` on `link`, at network `net`.
+    #[cfg(test)]
+    pub(crate) fn test_listener(&self, cookie: [u8; 16], link: PublicIdentity, net: [u8; 16]) {
+        lock(&self.meet_state().listeners).insert(cookie, link, net);
+    }
+
+    /// Tests only: our meeting point rides on the link to `relay`.
+    #[cfg(test)]
+    pub(crate) fn test_own_meeting(&self, relay: PublicIdentity) {
+        let point = MeetingPoint {
+            relay: relay.fingerprint(),
+            addr: "192.0.2.1:1".parse().unwrap(),
+            cookie: [0; 16],
+        };
+        *lock(&self.meet_state().own) = Some((point, relay));
+    }
+
+    /// Whether `peer` is the relay end of the link our own meeting point
+    /// rides on.
+    pub(crate) fn own_meeting_link(&self, peer: &PublicIdentity) -> bool {
         lock(&self.meet_state().own)
             .as_ref()
             .is_some_and(|(_, l)| l == peer)
+    }
+
+    /// Whether the anonymous link with `peer` carries a meeting point
+    /// (ours, or one we listen for), so it isn't closed for being idle.
+    pub(crate) fn meeting_busy(&self, peer: &PublicIdentity) -> bool {
+        self.own_meeting_link(peer)
             || lock(&self.meet_state().listeners)
                 .by_link
                 .contains_key(peer)

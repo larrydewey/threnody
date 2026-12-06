@@ -47,6 +47,11 @@ pub const MAX_STRANGER_HOPS_PER_NETWORK: usize = 256;
 /// long after its CREATE is torn down. Building a circuit through
 /// volunteers takes at most a minute.
 const HOP_SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Meeting EXTENDs one carrier (a contact, or a stranger's network) may
+/// send toward one cookie per minute. Each makes the device at the
+/// meeting point answer a CREATE, and its circuit slots on that link are
+/// shared by everyone who comes to meet it.
+pub const MAX_MEETS_PER_MINUTE: u32 = 30;
 /// How long an anonymous deposit may take once its circuit is up.
 const DEPOSIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Anonymous deposits we accept per neighbour per minute: the depositor is
@@ -103,7 +108,7 @@ impl OnionMsg {
         }
     }
 
-    fn encode(&self) -> threnody_core::Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> threnody_core::Result<Vec<u8>> {
         cbor::to_vec(onion::CELL_LEN + 1400, |e| {
             match self {
                 Self::Create { circ, e_pub, token } => {
@@ -350,6 +355,28 @@ pub(crate) struct OnionState {
     token_rate: HashMap<Carrier, (Instant, u32)>,
     /// Hops whose EXTEND we are dialing an address for.
     dialing: HashSet<Link>,
+    /// Per carrier and meeting cookie: start of the current minute and
+    /// meeting EXTENDs in it.
+    meet_rate: HashMap<(Carrier, [u8; 16]), (Instant, u32)>,
+}
+
+/// Counts one more event for `key` in its current minute; false past `max`.
+/// Old entries go once there are many, so the map stays bounded.
+fn per_minute<K: std::hash::Hash + Eq>(
+    rate: &mut HashMap<K, (Instant, u32)>,
+    key: K,
+    max: u32,
+) -> bool {
+    let now = Instant::now();
+    if rate.len() > 4 * MAX_STRANGER_HOPS {
+        rate.retain(|_, (s, _)| now.duration_since(*s) < Duration::from_secs(60));
+    }
+    let (start, n) = rate.entry(key).or_insert((now, 0));
+    if now.duration_since(*start) >= Duration::from_secs(60) {
+        (*start, *n) = (now, 0);
+    }
+    *n += 1;
+    *n <= max
 }
 
 /// Addresses a volunteer relay dials for EXTENDs at once, in all.
@@ -402,31 +429,25 @@ impl OnionState {
     }
 
     fn token_check_allowed(&mut self, from: Carrier) -> bool {
-        let now = Instant::now();
-        if self.token_rate.len() > 4 * MAX_STRANGER_HOPS {
-            self.token_rate
-                .retain(|_, (s, _)| now.duration_since(*s) < Duration::from_secs(60));
-        }
-        let (start, n) = self.token_rate.entry(from).or_insert((now, 0));
-        if now.duration_since(*start) >= Duration::from_secs(60) {
-            (*start, *n) = (now, 0);
-        }
-        *n += 1;
-        *n <= MAX_TOKEN_CHECKS_PER_MINUTE
+        per_minute(&mut self.token_rate, from, MAX_TOKEN_CHECKS_PER_MINUTE)
     }
 
     fn deposit_allowed(&mut self, from: Carrier) -> bool {
-        let now = Instant::now();
-        if self.deposit_rate.len() > 4 * MAX_STRANGER_HOPS {
-            self.deposit_rate
-                .retain(|_, (s, _)| now.duration_since(*s) < Duration::from_secs(60));
-        }
-        let (start, n) = self.deposit_rate.entry(from).or_insert((now, 0));
-        if now.duration_since(*start) >= Duration::from_secs(60) {
-            (*start, *n) = (now, 0);
-        }
-        *n += 1;
-        *n <= MAX_DEPOSITS_PER_MINUTE
+        per_minute(&mut self.deposit_rate, from, MAX_DEPOSITS_PER_MINUTE)
+    }
+
+    fn meet_allowed(&mut self, from: Carrier, cookie: [u8; 16]) -> bool {
+        per_minute(&mut self.meet_rate, (from, cookie), MAX_MEETS_PER_MINUTE)
+    }
+
+    /// The oldest hop from `peer` that carries nothing yet: on our own
+    /// meeting link, a new CREATE takes its place rather than be refused.
+    fn idle_hop_of(&self, peer: &PublicIdentity) -> Option<Link> {
+        self.hops
+            .iter()
+            .filter(|(l, h)| l.0 == *peer && !h.in_use() && h.deposit.is_none())
+            .min_by_key(|(_, h)| h.born)
+            .map(|(l, _)| *l)
     }
 
     /// Whether `more` bytes of the deposit arriving over hop `up` may be
@@ -531,6 +552,23 @@ impl Node {
             self.session_addr(&from)
         }
         .map(|a| crate::volunteer::network(a.ip()));
+        // Circuits through our own meeting point all come from its relay,
+        // whoever built them, and share that link's slots: when they are
+        // taken, the oldest one that carries nothing yet makes room, so
+        // whoever fills them must keep outpacing every real finder.
+        let meeting = anon && self.own_meeting_link(&from);
+        let evict = meeting
+            .then(|| {
+                let st = lock(&self.shared.onion);
+                let full = !st.link_in_use(&(from, circ))
+                    && st.hops.keys().filter(|(p, _)| *p == from).count() >= MAX_CIRCUITS_PER_PEER;
+                full.then(|| st.idle_hop_of(&from)).flatten()
+            })
+            .flatten();
+        if let Some(old) = evict {
+            self.onion_send_via(&old.0, &OnionMsg::Destroy { circ: old.1 }, true);
+            self.onion_destroy(old, true);
+        }
         let admitted = {
             let st = lock(&self.shared.onion);
             !st.link_in_use(&(from, circ))
@@ -558,23 +596,31 @@ impl Node {
                 st.anon.insert((from, circ));
             }
             let hop = RelayHop::new(keys, contact, paid, net);
-            self.watch_hop((from, circ), hop.born);
+            // A finder BEGINs as soon as it has CREATED, and gives up
+            // after MEET_FOR: a meeting hop idle longer is no one's.
+            let setup = if meeting {
+                crate::meeting::MEET_FOR
+            } else {
+                HOP_SETUP_TIMEOUT
+            };
+            self.watch_hop((from, circ), hop.born, setup);
             st.hops.insert((from, circ), hop);
         }
         let id = *self.identity().as_bytes();
         self.onion_send(&from, &OnionMsg::Created { circ, id, ct, sig });
     }
 
-    /// Tears hop `up` down if it still goes nowhere after
-    /// [`HOP_SETUP_TIMEOUT`]: a stranger could otherwise hold it, and its
-    /// share of the hops, for as long as its link stays up.
-    fn watch_hop(&self, up: Link, born: Instant) {
+    /// Tears hop `up` down if it still goes nowhere after `setup`
+    /// ([`HOP_SETUP_TIMEOUT`], or less at our own meeting point): a
+    /// stranger could otherwise hold it, and its share of the hops, for as
+    /// long as its link stays up.
+    fn watch_hop(&self, up: Link, born: Instant, setup: Duration) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let node = self.clone();
         rt.spawn(async move {
-            tokio::time::sleep(HOP_SETUP_TIMEOUT).await;
+            tokio::time::sleep(setup).await;
             let (stalled, depositing) = lock(&node.shared.onion)
                 .hops
                 .get(&up)
@@ -1416,7 +1462,14 @@ impl Node {
         let c = u64::from_le_bytes(random_bytes());
         {
             let mut st = lock(&self.shared.onion);
-            if !st.hops.contains_key(&up) || st.link_in_use(&(next, c)) {
+            // Anyone holding a record or invite has the cookie, and needs
+            // no token to come here: whoever carried the circuit to us (a
+            // contact, or a stranger's network) passes on only so many a
+            // minute toward one device.
+            let carrier = st.hops.get(&up).map(|h| Carrier::of(&up, h.net));
+            if carrier.is_none_or(|from| !st.meet_allowed(from, cookie))
+                || st.link_in_use(&(next, c))
+            {
                 drop(st);
                 return fail(self);
             }
@@ -2057,6 +2110,109 @@ mod tests {
         let (_, e_pub) = CreateState::new(m.identity().fingerprint());
         m.on_onion_from(aid, &create(5000, e_pub), false);
         assert!(!lock(&m.shared.onion).hops.contains_key(&(aid, 5000)));
+    }
+
+    #[tokio::test]
+    async fn meeting_extends_are_limited_per_carrier_and_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = test_node(&dir, "r");
+        r.set_volunteer(Some(vec!["127.0.0.1:7450".into()]))
+            .unwrap();
+        let (cookie, other) = ([1u8; 16], [2u8; 16]);
+        // The devices' links (kept open: CREATEs go down them).
+        let mut links = Vec::new();
+        for c in [cookie, other] {
+            let device = threnody_core::Identity::generate().public();
+            links.push(r.fake_anon_link(device, "192.0.2.1:1".parse().unwrap()));
+            r.test_listener(c, device, [9; 16]);
+        }
+        let meet = |c: [u8; 16]| {
+            let to = threnody_core::Identity::generate().public().fingerprint();
+            ExtendReq {
+                to,
+                e_pub: CreateState::new(to).1,
+                addr: None,
+                token: None,
+                meet: Some(c),
+            }
+            .encode()
+            .unwrap()
+        };
+        // Unpaid hops from one network, each extending once.
+        let hop_from = |n: u8, circ| {
+            let from = threnody_core::Identity::generate().public();
+            let up = fake_hop(&r, from, circ, false, false);
+            lock(&r.shared.onion).hops.get_mut(&up).unwrap().net = Some([n; 16]);
+            up
+        };
+        let extending = || lock(&r.shared.onion).extending.len();
+        for circ in 0..u64::from(MAX_MEETS_PER_MINUTE) {
+            r.onion_extend(hop_from(1, circ), &meet(cookie));
+        }
+        assert_eq!(extending(), MAX_MEETS_PER_MINUTE as usize);
+        r.onion_extend(hop_from(1, 100), &meet(cookie));
+        assert_eq!(extending(), MAX_MEETS_PER_MINUTE as usize, "past the limit");
+        // Other cookies, and other networks, have their own.
+        r.onion_extend(hop_from(1, 101), &meet(other));
+        r.onion_extend(hop_from(2, 102), &meet(cookie));
+        assert_eq!(extending(), MAX_MEETS_PER_MINUTE as usize + 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finders_at_our_meeting_point_are_not_crowded_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = test_node(&dir, "d");
+        let relay = threnody_core::Identity::generate().public();
+        let mut rx = device.fake_anon_link(relay, "192.0.2.1:1".parse().unwrap());
+        // (After the node's meeting loop has looked, and found it wants
+        // no meeting point of its own.)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        device.test_own_meeting(relay);
+        let create_at = |circ| {
+            let (_, e_pub) = CreateState::new(device.identity().fingerprint());
+            device.on_onion_from(relay, &create(circ, e_pub), true);
+        };
+        let destroyed = |rx: &mut budget::Receiver<AppMessage>| {
+            let mut out = Vec::new();
+            while let Some(m) = rx.try_recv() {
+                if let AppMessage::Onion(b) = m
+                    && let Ok(OnionMsg::Destroy { circ }) = OnionMsg::decode(&b)
+                {
+                    out.push(circ);
+                }
+            }
+            out
+        };
+        // Someone holding our cookie fills the link's circuit slots; one
+        // real finder has begun its session.
+        for circ in 0..MAX_CIRCUITS_PER_PEER as u64 {
+            create_at(circ);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        device.onion_endpoint((relay, 0));
+        assert_eq!(device.onion_hops(), MAX_CIRCUITS_PER_PEER);
+        destroyed(&mut rx);
+        // The next finder still gets in: the oldest idle hop makes room,
+        // never one that carries a session.
+        create_at(1000);
+        assert_eq!(device.onion_hops(), MAX_CIRCUITS_PER_PEER);
+        assert_eq!(destroyed(&mut rx), vec![1]);
+        assert!(lock(&device.shared.onion).hops.contains_key(&(relay, 0)));
+        assert!(lock(&device.shared.onion).hops.contains_key(&(relay, 1000)));
+        // And idle hops there go once no finder could still use them,
+        // long before other strangers' hops would (the one that began has
+        // given up on its handshake by then too).
+        tokio::time::sleep(crate::meeting::MEET_FOR + Duration::from_secs(1)).await;
+        assert_eq!(device.onion_hops(), 0);
+        // Elsewhere, a full link still refuses.
+        let other = threnody_core::Identity::generate().public();
+        let _rx = device.fake_anon_link(other, "198.51.100.1:1".parse().unwrap());
+        for circ in 0..=MAX_CIRCUITS_PER_PEER as u64 {
+            let (_, e_pub) = CreateState::new(device.identity().fingerprint());
+            device.on_onion_from(other, &create(circ, e_pub), true);
+        }
+        assert_eq!(device.onion_hops(), MAX_CIRCUITS_PER_PEER);
+        assert!(!lock(&device.shared.onion).hops.contains_key(&(other, 64)));
     }
 
     #[test]
