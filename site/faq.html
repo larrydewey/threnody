@@ -51,13 +51,13 @@
 
     <details>
       <summary>Do I need a phone number or email?</summary>
-      <p>No. Your identity is a key that your device makes. You add contacts with a QR code or a link, or with a short handle you can choose to make.</p>
+      <p>No. Your identity is a key that your device makes. You add contacts with a QR code or a link, by tapping phones, or with a short handle you can choose to make.</p>
     </details>
 
     <details>
       <summary>How do I add a contact?</summary>
-      <p>Show them your invite as a QR code, or send them the link. The link lists your device's addresses and, with internet reachability on, a key that finds your device wherever it is, mobile data included; you both need version 0.17.1 or later for that. If you made a handle, they can type that into <em>Add a contact</em> instead. Once you're connected, compare your safety number with theirs, in person or on a call, to be sure no one is in between. Approving each other lets your devices find each other automatically, relay for each other and hold messages while the other is away.</p>
-      <p>One known gap: if you're both behind a VPN, the direct connection often can't be made, and a relay only works through a contact you already share. A brand-new contact may then not connect until one of you turns the VPN off or you're on the same network.</p>
+      <p>Show them your invite as a QR code, or send them the link. The link lists your device's addresses and, with internet reachability on, a key that finds your device wherever it is, mobile data included; you both need version 0.17.1 or later for that. If you made a handle, they can type that into <em>Add a contact</em> instead. Or tap your phones together: two Android phones can, and an iPhone, or a Linux computer with an NFC card reader, can tap an Android phone. Once you're connected, compare your safety number with theirs, in person or on a call, to be sure no one is in between. Approving each other lets your devices find each other automatically, relay for each other and hold messages while the other is away.</p>
+      <p>One known gap: if you're both behind a VPN, the direct connection often can't be made. A device that looks to be behind one keeps a meeting point at a volunteer relay, where contacts can reach it (the <em>I'm behind a VPN</em> switch keeps one anyway), but only if you've subscribed to a relay directory. Without one, a relay only works through a contact you already share, so a brand-new contact may not connect until one of you turns the VPN off or you're on the same network.</p>
     </details>
 
     <details>
@@ -69,12 +69,12 @@
 
     <details>
       <summary>Signal is end-to-end encrypted. Why isn't that enough?</summary>
-      <p>End-to-end encryption hides what you say. It doesn't hide who you talk to, when, or how often, and a service that relays every message is in a position to see that. Signal works hard to keep as little as possible, and it's a good choice for many people. Threnody takes a different route: there's no service in the middle at all, and it pads and paces traffic so even someone watching the network learns little.</p>
+      <p>End-to-end encryption hides what you say. It doesn't hide who you talk to, when, or how often, and a service that relays every message is in a position to see that. Signal works hard to keep as little as possible, and it's a good choice for many people. Threnody takes a different route: there's no service in the middle at all, and it pads traffic and fills the quiet with cover traffic, so even someone watching the network learns less.</p>
     </details>
 
     <details>
       <summary>What can someone watching my network see?</summary>
-      <p>That you use Threnody, and the addresses your device connects to. With the default protections, they can't see what you send, how big each message is, or when you send it. Connections go through onion circuits whenever enough relays are available, so the address you connect to is often a relay rather than your contact. Calls and WireGuard tunnel traffic are exceptions: they can't wait for the steady rhythm, so they're visible as what they are.</p>
+      <p>That you use Threnody, and the addresses your device connects to. With the default protections, they can't see what you send, or tell short messages apart by size. They can see when you send, unless you turn on <em>Hide when I send</em>, which makes messages wait for the steady rhythm but slows them down. Long messages and files show their rough size. Connections go through onion circuits whenever enough relays are available, so the address you connect to is often a relay rather than your contact. Calls, downloads of large files and WireGuard tunnel traffic never wait for the rhythm, so they're visible as what they are.</p>
     </details>
 
     <details>
@@ -89,19 +89,19 @@
 
     <details>
       <summary>What does my contact see about me?</summary>
-      <p>Your fingerprint and whatever you send them. Your profile, such as your name, is shared only when you choose, contact by contact. Photos have their location and camera details removed before they're sent, unless you turn that off.</p>
+      <p>Your fingerprint and whatever you send them. Your profile, such as your name, is shared only when you choose, contact by contact. Photos, GIFs and videos have their location, camera and time details removed before they're sent, and get a plain file name, unless you turn that off.</p>
     </details>
 
     <details>
       <summary>Does Threnody contact any outside services?</summary>
-      <p>To find contacts across the internet, devices leave encrypted notes for each other in the public BitTorrent DHT (invite links and handles use it too), which means DHT nodes see your IP address. You can turn internet reachability off. Optional features, like GIF search through GIPHY, contact their service only after you agree to it. There are no ads and no analytics. The Android app can sleep and be woken through UnifiedPush instead of staying connected, but only if you turn that on; the push server you chose then sees when your phone is woken.</p>
+      <p>To find contacts across the internet, devices leave encrypted notes for each other in the public BitTorrent DHT (invite links and handles use it too), which means DHT nodes see your IP address. You can turn internet reachability off. Optional features, like GIF search through GIPHY, contact their service only after you agree to it. A link preview is fetched by your own device from the linked site, only when you tap <em>Add a preview</em>; whoever you send it to never contacts the site. There are no ads and no analytics. The Android app can sleep and be woken through UnifiedPush instead of staying connected, but only if you turn that on; the push server you chose then sees when your phone is woken.</p>
     </details>
 
     <h2>Using it</h2>
 
     <details>
       <summary>Does it really work without the internet?</summary>
-      <p>Yes, between nearby devices. On Android, phones connect to approved contacts over Bluetooth on their own, and can switch to Wi-Fi Direct for speed. Devices on the same Wi-Fi network find each other too, even if that network has no internet. Messages can also hop through a nearby contact who does have a connection. On Linux, the command-line tool does Bluetooth and Wi-Fi Direct; the desktop app doesn't yet.</p>
+      <p>Yes, between nearby devices. On Android, phones connect to approved contacts over Bluetooth on their own, and can switch to Wi-Fi Direct for speed. Devices on the same Wi-Fi network find each other too, even if that network has no internet. Messages can also hop through a nearby contact who does have a connection. On Linux, the desktop app and the command-line tool do Bluetooth, and can join a Wi-Fi Direct link a phone hosts; in the desktop app, switch them on under <em>Nearby</em> in Preferences. The iOS app does neither.</p>
     </details>
 
     <details>
@@ -111,7 +111,7 @@
 
     <details>
       <summary>Can I make calls?</summary>
-      <p>Yes, voice and video calls between two people, in the Android and Linux apps. Group calls aren't available yet.</p>
+      <p>Yes, voice and video calls, between two people or in a group of up to eight, in the Android and Linux apps. A call rings all of your contact's devices. The iOS app has no calls yet.</p>
     </details>
 
     <details>
@@ -121,7 +121,7 @@
 
     <details>
       <summary>What if I lose my phone?</summary>
-      <p>If you have another linked device, remove the lost one from there. You can also make a backup file, sealed with a passphrase you choose, and restore it on a new device. Backups don't include anonymous identities or the contents of received files.</p>
+      <p>If you have another linked device, remove the lost one from there. App lock, with a PIN, a passphrase or the phone's own lock, keeps whoever finds it out of Threnody, and a duress PIN erases everything when typed on the lock screen. You can also make a backup file, sealed with a passphrase you choose, and restore it on a new device. Backups don't include anonymous identities, the contents of received files, disappearing messages or scheduled messages.</p>
     </details>
 
     <details>
@@ -133,7 +133,7 @@
 
     <details>
       <summary>Which platforms are supported?</summary>
-      <p>Android 10 or newer, and Linux with GTK 4. There are also command-line builds for Linux, macOS and Windows. There's no iOS release yet; a first iOS app, with the core chat features, builds from source.</p>
+      <p>Android 10 or newer, and Linux with GTK 4. There are also command-line builds for Linux, macOS and Windows. There's no iOS release yet; an iOS beta (iOS 17 or newer, without calls) builds from source.</p>
     </details>
 
     <details>

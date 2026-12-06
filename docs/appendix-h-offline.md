@@ -20,7 +20,7 @@ sig_opk = Sign(id_B, L("one-time prekey") || L(id_B) || L(u32 opk_id) || L(opk_p
 Bundle  = { 0: id_B, 1: spk_id, 2: spk_pub, 3: expiry_ms, 4: sig_spk, 5: [ { 0: opk_id, 1: opk_pub, 2: sig_opk } * ] }
 ```
 
-- **Distribution.** There is no directory. Once a session is mutually approved, each side sends the other a fresh bundle (`AppMessage::Prekeys`, kind 8) carrying the current SPK and 5 new OPKs reserved for that peer.
+- **Distribution.** There is no directory. Once a session is mutually approved, each side sends the other a fresh bundle (`AppMessage::Prekeys`, kind 8) carrying the current SPK and 5 new OPKs reserved for that peer, along with the shared bundles of its sibling devices (Appendix J, *Offline keys across an account*) and its deposit key (*Deposit keys* below).
 - **Storage on the receiving side.** The receiver verifies every signature against the identity it authenticated in the session, then stores the bundle in its encrypted state. A new bundle replaces the old one.
 - **Clean-up.** A device keeps the OPK secrets of a bundle until the bundle's `expiry_ms`, even after newer bundles replace it at the peer: a message the peer sealed to the old bundle may still be waiting at a mailbox. To bound storage, it keeps the OPK secrets of at most the last eight bundles it sent a peer and deletes older ones early. A message sealed to a deleted OPK can't be opened, so a peer whose sessions with us flap more than seven times while a message waits can still lose it.
 
@@ -41,7 +41,7 @@ Sealed = { 0: spk_id, 1: ct_s, ? 2: opk_id, ? 3: ct_o, 4: AEAD(k, nonce 0, ad = 
 
 1. **Finds the keys.** Looks up the SPK (current or retired, unexpired) and the OPK, if one was used. If anything is missing, it rejects the message.
 2. **Derives and decrypts.** Decapsulates, derives `k` and decrypts.
-3. **Checks the sender.** Verifies `sig_A` against the claimed `id_A`, which must be a known contact.
+3. **Checks the sender.** Verifies `sig_A` against the claimed `id_A`, which must be a contact that B hasn't blocked and that isn't a device its account removed (it may still hold B's prekeys). Failures are dropped silently.
 4. **Consumes the OPK.** Deletes the OPK secret, if one was used.
 5. **Rejects replays.** Rejects the message if `h` has been seen before. Seen transcript hashes are kept for as long as their SPK can still be used.
 
@@ -73,6 +73,7 @@ A direct deposit carries a `ref`, a random 64-bit number, and the receipt for it
 - **Deposit receipts.** Every deposit is answered with a deposit receipt, so the sender knows whether each mailbox holds the message, delivered it immediately, or declined it. These report only what the mailbox did; whether the recipient got or read the message comes in end-to-end receipts (*Receipts* below).
 - **When every mailbox declines.** For a text, a file offer (Appendix U) or a group message, A keeps the sealed message's plain copy until it hears back. If every mailbox it asked declines, or a direct deposit has no receipt after 2 minutes, A sends the message over a session with B if one has come up meanwhile, and otherwise keeps it for the next one, as if it had never been sealed (Appendix C, *Acknowledgements*). A mailbox that holds or delivers it ends the wait. A deposit that timed out is taken out of A's queue to that mailbox, so it isn't sent again when the mailbox returns. The messages still waiting are kept in A's encrypted state. If A restarts before hearing back, each one waits for B the same way, and its queued deposits are withdrawn. A mailbox may still have taken a copy whose receipt was lost, so B can get a text twice, once from A and once sealed. B keeps the first copy and drops any later text from the same sender device with the same message id.
 - **Duplicates.** B ignores duplicates by `h`, so depositing with several neighbours is safe.
+- **Changes.** A `Delete`, `Edit`, `React`, `Pin`, `List` or `Theme` (Appendix W) for a device without a session is held for its next session and also sealed for its mailboxes when A holds a bundle for it. B applies one opened from a mailbox as if it had come over a session, and drops a mailbox copy of a `Delete`, `Edit`, `React` or `Pin` it has already taken (Appendix C, *Deleting and editing messages*).
 - **Offered files.** A file too large for one message is never sealed, only its offer (Appendix U): the name, size, root and key, at most 96 KiB. B records it as one that came over a session would be, and owes A a *delivered* receipt for it as for a text. The pieces come only from A, over a session, once they meet: B looks for A as soon as it wants the file.
 
 ### Anonymous deposits

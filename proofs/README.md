@@ -17,7 +17,11 @@ Every lemma verifies automatically, in a few minutes in total:
 proofs/check.sh   # fails unless every lemma in every model verifies
 ```
 
-This needs Tamarin 1.12 and Maude 3.x. On Arch Linux, use `pacman -S tamarin-prover`. Elsewhere, use the release binary from <https://github.com/tamarin-prover/tamarin-prover/releases>. Arch's Maude package does not export `MAUDE_LIB`, so `check.sh` sets it to `/usr/share/maude` when it is unset.
+`check.sh` proves every `*.spthy` file in this directory. It also fails if Tamarin prints no results for a model or prints a warning. The well-formedness check gets 120 seconds instead of Tamarin's default 5, which slower machines can hit on `sealed.spthy`; set `DERIVCHECK_TIMEOUT` to change it.
+
+This needs Tamarin 1.12 and a Maude that Tamarin supports. CI uses Maude 3.5.1; Ubuntu 24.04's Maude 3.2 does not work. On Arch Linux, use `pacman -S tamarin-prover`. Elsewhere, use the release binaries from <https://github.com/tamarin-prover/tamarin-prover/releases> and <https://github.com/maude-lang/Maude/releases>. Arch's Maude package does not export `MAUDE_LIB`, so `check.sh` sets it to `/usr/share/maude` when it is unset.
+
+`.github/workflows/proofs.yml` runs `check.sh` with Tamarin 1.12.0 and Maude 3.5.1 on pushes to `master` and pull requests that touch `proofs/` or the workflow, every Monday, and on demand.
 
 ## Handshake
 

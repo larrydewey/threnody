@@ -21,11 +21,14 @@ beacon = nonce (16, random) || port (u16 BE) || tag_1 || ... || tag_k
 tag_i  = BLAKE3-keyed(D_i, label || sender_id || epoch (u64 LE) || nonce || port)[0..16]
 epoch  = unix_seconds / 300
 k      = number of approved peers rounded up to a multiple of 8 (max 64); spare slots random, order shuffled
+label  = "threnody v1 2026-10-03 discovery beacon"
 ```
+
+With more than 64 approved peers, each beacon carries tags for a fresh random 64 of them, so every peer is included over successive beacons. A beacon is at most 1042 bytes. Receivers ignore one whose tags aren't whole 16-byte slots, or number more than 64.
 
 - **Sending.** A node sends a beacon every 10 s to UDP `239.255.84.86:7451`, but only when it has at least one approved peer with a discovery key.
 - **Receiving.** A node checks each mutually approved contact's key against the current epoch and its two neighbours.
-- **Dialing.** On a match, the node with the smaller identity key dials `(source IP, port)`, pinning the peer's fingerprint. It waits at least 30 s before redialing the same peer. With onion routing on, it first tries an onion circuit when one can be built (Appendix I, *Background reconnection*), so an observer on the network doesn't see the two talk. A LAN contact that is the only possible first hop is dialed directly, at once: it doesn't wait for a first hop the way reconnections over the internet do.
+- **Dialing.** On a match, the node with the smaller identity key dials `(source IP, port)`, pinning the peer's fingerprint, unless it already has a session with the peer. It waits at least 30 s before redialing the same peer. With onion routing on, it first tries an onion circuit when one can be built (Appendix I, *Background reconnection*), so an observer on the network doesn't see the two talk. A LAN contact that is the only possible first hop is dialed directly, at once: it doesn't wait for a first hop the way reconnections over the internet do.
 
 ## Properties
 

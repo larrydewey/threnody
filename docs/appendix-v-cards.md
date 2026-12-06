@@ -8,11 +8,11 @@ Built in `threnody_core::card` (the format), `threnody_net` (sending, receiving,
 
 A card is a typed item a text carries, which apps draw as a card with its own actions instead of as text:
 
-- **Contact.** Someone to get in touch with: on Threnody (their invite link or handle, Appendix S), or by phone, email or post. Apps offer *Add* (for an invite link or handle) and *Save to contacts*.
-- **Wi-Fi.** A network's name, password and security. Apps offer *Join* and *Copy password*.
+- **Contact.** Someone to get in touch with: on Threnody (their invite link or handle, Appendix S), or by phone, email or post. Apps offer *Add on Threnody* (*Add* on iOS; for an invite link or handle, on a card someone else sent) and *Save* (a vCard).
+- **Wi-Fi.** A network's name, password and security. Android offers *Join* and *Copy password*; Linux and iOS offer *Copy name* and *Copy password*.
 - **Location.** A place (WGS 84, to 10⁻⁷ degrees) with an optional label and accuracy. Apps offer *Open in maps*.
-- **Event.** A title, start, optional end, all-day flag, place and note. Apps offer *Add to calendar*.
-- **Secret.** A login, a payment card, a secure note or another item, as from a password manager: a title and named fields, some marked hidden (shown covered until revealed). Apps offer *Copy* per field and, when its `source` is `symbolon`, *Save to Symbolon*.
+- **Event.** A title, start, optional end, all-day flag, place and note. Apps offer *Add to calendar* (Linux and iOS through an `.ics` file).
+- **Secret.** A login, a payment card, a secure note or another item, as from a password manager: a title and named fields, some marked hidden (shown covered until revealed). Apps offer *Copy* per field (and *Copy number* for a payment card). `source` names where the secret came from (`symbolon`, say), for offering to save it back there; no app offers that yet.
 
 ## Wire format
 
@@ -39,7 +39,8 @@ Field names of a secret that apps know: `username`, `password`, `url`, `otp` (an
 
 Receivers keep a card only if it is well formed (`Card::clean`); otherwise the text stands alone, as from an older peer:
 
-- Every text is trimmed and cut to its limit (names 100 characters, notes and addresses 500, a secret's values 2,000), with control characters and bidirectional overrides removed. Names and labels lose their line breaks.
+- Every text is trimmed and cut to its limit (names, labels, handles and a secret's title 100 characters, an event's title 200, phone numbers 40, email addresses 254, a secret's field names 40 and its `source` 32, notes, places and addresses 500, a secret's values 2,000), with control characters and bidirectional overrides removed. Names and labels lose their line breaks. Field names and `source` are lower-cased.
+- A Wi-Fi password keeps at most 64 characters, and an open network's is dropped. A place's accuracy is at most 1,000 km; an event's end before its start is dropped.
 - Lists keep at most 5 phones or emails; a secret keeps at most 16 non-empty fields.
 - An invite link or handle that doesn't parse is dropped, so a card can't pass off a web address as one.
 - A contact needs a name and at least one way to reach them; a Wi-Fi network, a name of at most 32 bytes; a place, coordinates on the globe; an event, a title and a start; a secret, a title and a field.
@@ -50,10 +51,11 @@ History keeps the card with the entry (history key 22, the same encoding).
 ## Secrets, view once, no forwarding
 
 - **Who may get them.** A secret or a view-once card goes only to one contact, and only if every device of theirs said in its `Hello` that it shows cards (`FEATURE_CARDS`, 1 048 576). An older app would show the fallback, or keep the card for good. Sending one to a group fails.
-- **The sender's copy.** The sender's own history keeps only what it was: a secret's kind and title, or a view-once card's kind. What it held is not stored on the sending device, unless the user asks to keep what they send (`set_keep_sent_secrets`, off by default): then the sending device keeps the whole card, to open as often as it likes, still out of backups. What the receiver gets doesn't change.
+- **The sender's copy.** The sender's own history keeps only what it was: a secret's kind and title, or a view-once card's kind. What it held is not stored on the sending device, unless the user asks to keep what they send (`set_keep_sent_secrets`, off by default; the Android app's *Keep secrets I send*): then the sending device keeps the whole card, to open as often as it likes, still out of backups. Its history entry, card and all, then also reaches our other devices in transcripts (Appendix J). What the receiver gets doesn't change.
+- **Notes to self.** A card can be a note to self (`write_note_card`). It is never view once there, and the note keeps the whole card, which reaches our other devices as notes do.
 - **View once.** The receiver's history entry shows the card's kind but not its contents. Opening it (`open_card`) gives the contents once and empties the stored card in the same step, so it can't be opened again. The receiver's other devices get their own copy and each can open it once.
 - **No forwarding.** Apps offer no *Forward* for a card marked so, for a secret, or for a view-once card.
-- **A time of its own.** A card may say how long it stays (`expires_in_s`, at most a week; none means for good): it then disappears like a disappearing message, at that time or the chat's timer, whichever comes first. Unlike a disappearing message, it doesn't change the chat's timer.
+- **A time of its own.** A card may say how long it stays (`expires_in_s`, at most a week; none means for good): it then disappears like a disappearing message, at that time or the chat's timer, whichever comes first. Unlike a disappearing message, it doesn't change the chat's timer. Apps start a secret at a day: Android offers an hour, a day, a week or for good, with the starting choice and whether secrets are view once in its settings; Linux offers the same four; iOS an hour, a day or a week.
 - **Kept out of copies.** Backups leave out secrets and view-once cards, as they leave out disappearing messages (Appendix C, *Backups*). Apps copy a secret's fields as sensitive (kept out of keyboard clipboard history where the platform allows) and show hidden fields covered until revealed.
 
 ## Privacy

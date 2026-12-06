@@ -7,7 +7,8 @@ The relay is an ordinary Threnody identity that is a mutually approved contact o
 ## What it can and can't see
 
 - **It can't read anything.** Sessions through it are end-to-end encrypted between the phones, with their own handshake and ratchet. The relay forwards ciphertext.
-- **It does see metadata:** which of its contacts talks to which, when, and how much. That is why you run it yourself.
+- **It does see metadata:** which of its contacts talks to which, when, and how much. That is why you run it yourself. When phones reach each other through an onion circuit with the relay as one of its hops (Appendix I), it sees only the hops next to it.
+- **It holds messages for phones that are away.** Being mutually approved with both sides, it is one of their mailboxes (Appendix H): it keeps sealed messages for a phone (at most 100 and 16 MiB per phone, for up to 14 days, encrypted in its state) and delivers them when the phone connects. It can't open them. A sender that deposits through an onion circuit stays hidden from it; one that deposits directly doesn't.
 - **Its address is in your invite to it.** Anyone with that invite can try to connect. Only contacts you approve can use it as a relay, and with `--policy approved` nobody else gets a session at all.
 
 ## What you need
@@ -35,7 +36,7 @@ sudo install -d -o threnody -g threnody -m 700 /var/lib/threnody
 sudo -u threnody env THRENODY_HOME=/var/lib/threnody threnody init --passphrase
 ```
 
-Servers have no desktop keyring, so the identity key is sealed with a passphrase instead. Store the same passphrase as an encrypted systemd credential. Only this machine's systemd can decrypt it, and the service gets it at start without it ever sitting in a plain file:
+Servers have no desktop keyring, so the identity key is sealed with a passphrase instead (at least 8 characters). Without `--passphrase`, `init` stops with an error when there is no keyring, rather than store the key unprotected; `--no-keyring` asks for that explicitly. Store the same passphrase as an encrypted systemd credential. Only this machine's systemd can decrypt it, and the service gets it at start without it ever sitting in a plain file:
 
 ```sh
 sudo mkdir -p /etc/credstore.encrypted
@@ -43,7 +44,7 @@ sudo systemd-creds encrypt --name=threnody-passphrase - /etc/credstore.encrypted
 # type the passphrase, Enter, then Ctrl-D (a trailing newline is ignored)
 ```
 
-The node also reads a passphrase from `$THRENODY_PASSPHRASE_FILE`, if you'd rather manage the file yourself.
+The node also reads a passphrase from `$THRENODY_PASSPHRASE`, or from the file `$THRENODY_PASSPHRASE_FILE` names, if you'd rather manage it yourself. Either takes precedence over the systemd credential.
 
 ## 3. The service
 
@@ -131,7 +132,7 @@ For each phone that should use the relay (yours, your partner's, any other devic
 
 ## 5. Use it on the phones
 
-On each phone, open Settings › Connections › **Always-on relay** and choose the relay contact. On the Linux app it's Settings › **Always-on relay**. The device then keeps a session with the relay at all times, in the background too, and redials it within seconds when the network changes. Calls and messages go through it whenever no direct path opens, and a call that starts through it moves to a direct path if the two devices can open one.
+On each phone, open Settings › Connections › **Always-on relay** and choose the relay contact. On the Linux app it's Settings › **Always-on relay**. The iOS app has no such setting yet. The setting applies to the main identity only: an anonymous identity's address stays its own. The device then keeps a session with the relay at all times, in the background too, and redials it within seconds when the network changes. Calls and messages go through it whenever no direct path opens, and a call that starts through it moves to a direct path if the two devices can open one.
 
 The setting's title says whether the relay is connected right now. On the server, `tctl /peers` lists every device that is.
 

@@ -45,13 +45,13 @@ digest    = BLAKE3-keyed(d, le64(n) || plaintext with digest zeroed)[0..4]
 
 | cmd | Name | Data |
 |---|---|---|
-| 1 | EXTEND | `to` fingerprint (20) ‖ `e_pub` (1216), optionally followed by an address and a token (Appendix P) |
+| 1 | EXTEND | `to` fingerprint (20) ‖ `e_pub` (1216), optionally followed by flags and an address, a token or a meeting cookie (Appendix P) |
 | 2 | EXTENDED | `id` (32) ‖ `ct` (1120) ‖ `sig` (64) |
 | 3 | EXTEND_FAILED | — |
 | 4 | BEGIN | — (the last hop is the destination and attaches the stream) |
 | 5 | DATA | stream bytes (≤ 2039) |
 | 6 | END | — |
-| 7 | DEPOSIT | `to` (32) ‖ `total_len` (u32 BE) ‖ sealed bytes; the rest follows in DATA (Appendix H) |
+| 7 | DEPOSIT | `to` (32) ‖ `total_len` (u32 BE) ‖ deposit tag (16, only when the circuit reaches the mailbox over an anonymous link) ‖ sealed bytes; the rest follows in DATA (Appendix H, *Deposit keys*) |
 | 8 | DEPOSITED | `status` (1): 0 declined, 1 held, 2 delivered now (older nodes; now reported as held, see Appendix H) |
 
 The end-to-end Threnody handshake and session (Appendices A and B) run over the byte stream carried in DATA cells, so the destination authenticates A in the usual way.
@@ -61,18 +61,21 @@ The end-to-end Threnody handshake and session (Appendices A and B) run over the 
 These are carried as `AppMessage::Onion` (Appendix C, kind 10):
 
 ```
-OnionMsg = { 0: op, 1: circ u64, ? 2: e_pub, ? 3: id, ? 4: ct, ? 5: sig, ? 6: cell (2048), ? 7: token }
-op: 1 create, 2 created, 3 cell, 4 destroy
+OnionMsg = { 0: op, 1: circ u64, ? 2: e_pub, ? 3: id, ? 4: ct, ? 5: sig, ? 6: cell (2048), ? 7: token,
+             ? 8: cookie (16) }
+op: 1 create, 2 created, 3 cell, 4 destroy, 5 listen, 6 listening
 ```
 
-`token` appears only on `create`, paying a volunteer relay (Appendix P).
+`token` appears only on `create`, paying a volunteer relay (Appendix P), and on `listen`. `listen` and `listening` (circuit id 0, with `cookie`) register a meeting point with a volunteer relay over an anonymous link (Appendix N, *Meeting points*); on any other link they are ignored.
 
 ## Relay rules
 
-- **Who may create.** A node answers `CREATE` from any neighbour, with at most 64 circuits per neighbour. Only a hop created by a mutually approved neighbour, or paid with a relay token (Appendix P), may `EXTEND`; any other hop may only end there (`BEGIN` or `DEPOSIT`).
-- **Who to extend to.** On `EXTEND` on a hop a mutually approved neighbour created, a node checks for a live direct session with a mutually approved contact whose fingerprint is `to`. If there is one, it sends that contact `CREATE` on a new link circuit and returns its `CREATED` fields as `EXTENDED`. A volunteer relay may instead dial the address the `EXTEND` carries (Appendix P); a hop paid with a token goes on only that way, never to the relay's contacts. Otherwise it returns `EXTEND_FAILED`.
+- **Who may create.** A node answers `CREATE` from any neighbour, with at most 64 circuits per neighbour, and only with a circuit id not already in use on that link (by a hop of the neighbour's or a circuit of our own: both sides pick ids from one space). Circuits over anonymous links are limited further (Appendix P). Anything refused is answered with `DESTROY`, and nothing of it is kept. Only a hop created by a mutually approved neighbour, or paid with a relay token (Appendix P), may `EXTEND`; any other hop may only end there (`BEGIN` or `DEPOSIT`), or go on to a meeting point (Appendix N).
+- **Who to extend to.** On `EXTEND` on a hop a mutually approved neighbour created, a node checks for a live direct session with a mutually approved contact whose fingerprint is `to`. If there is one, it sends that contact `CREATE` on a new link circuit and returns its `CREATED` fields as `EXTENDED`. A volunteer relay may instead dial the address the `EXTEND` carries (a public address only, Appendix P), or pass the `CREATE` down the link that registered the `EXTEND`'s meeting cookie; a hop paid with a token goes on only those ways, never to the relay's contacts. Otherwise it returns `EXTEND_FAILED`.
 - **Passing cells on.** Cells that aren't recognized are forwarded on the paired link circuit. Cells from the next hop get this hop's backward layer and are forwarded upstream.
 - **Teardown.** `DESTROY`, or losing either link, tears the circuit down in both directions, including a next hop still being made: one whose `CREATED` arrives after the circuit is gone gets `DESTROY`. A hop takes one `EXTEND` at a time. A hop that has neither extended nor begun a stream 120 s after its `CREATE` is torn down too (a deposit still arriving then is declined).
+- **Backlog.** At each end of a circuit, ours and the destination's, at most 4 MiB of cells may wait for the local side to take them (`CIRCUIT_BUDGET`). A far end that sends faster has the circuit torn down.
+- **Who arrives.** The destination applies its accept policy to the identity authenticated over the circuit, as for any session, and counts a stranger arriving this way against the stranger limits of the neighbour that carried the circuit (Appendix A).
 
 ## When circuits are used
 
@@ -107,5 +110,5 @@ If any extension fails, A destroys the circuit and tries the next path.
 ## Known limits
 
 - **Unauthenticated layers.** As in Tor's original design, the per-hop layers aren't individually authenticated. Tampering is detected end to end, because the inner session is AEAD. But colluding first and last hops could tag cells to confirm they are on the same circuit, and such hops can already link them by timing.
-- **No cover traffic inside circuits.** Link-level constant-rate mode (§9 layer 1) still applies to each hop, and pads every frame of the link to at least an onion cell's size (Appendix C, *Padding*), so a link's ticks look the same whether they carry a cell or cover, when both ends pad this way.
+- **No cover traffic inside circuits.** Link-level constant-rate mode (§9 layer 1) still applies to each hop, and pads every frame of the link to at least an onion cell's size (Appendix C, *Padding*), so a cell and cover look the same size when both ends pad this way. Only with pacing on (*Hide when I send*, off by default) do the cells a link carries wait for its ticks; otherwise they go at once, padded, and their timing shows.
 - **Contacts-only relays.** Without directories, A can only use relays that are its own contacts. Volunteer relays from subscribed directories (Appendix P) lift this.

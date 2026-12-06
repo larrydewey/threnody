@@ -31,7 +31,7 @@ GIVE      R→C  80 D4 00 00 24 box_R                       -- M3 = box_R (36 B)
           C→R  90 00
 ```
 
-A tap is 1 + 6 + 7 + 1 = 15 APDUs, about 3 KB. Every command is at most 5 + 240 bytes and every response at most 243, so no extended-length APDUs are needed (support for them varies across Android HCE and iOS). The INS codes are even, avoiding the odd ones ISO 7816-3 historically reserves, and GET RESPONSE (C0) isn't used.
+A tap is 1 + 6 + 7 + 1 = 15 APDUs, about 3 KB. A device whose invite link is longer than `MAX_LINK` doesn't serve it over NFC. Every command is at most 5 + 240 bytes and every response at most 243, so no extended-length APDUs are needed (support for them varies across Android HCE and iOS). The INS codes are even, avoiding the odd ones ISO 7816-3 historically reserves, and GET RESPONSE (C0) isn't used.
 
 Status words:
 
@@ -55,11 +55,12 @@ Status words:
 
 **Reader rules.**
 
-- The SELECT response must start with `"TN"` and `max_version`; the reader speaks `min(max_version, 1)`. A SELECT answered with anything but `9000`, or a malformed response, means *not an invite*. `max_version = 0` means *unsupported*, and so does `6A86` in answer to the first OFFER chunk: a card that has dropped the version the reader offers still names its own highest in SELECT.
+- The SELECT response must start with `"TN"`, `max_version` and `flags`; the reader speaks `min(max_version, 1)`. A SELECT answered with anything but `9000`, or a malformed response, means *not an invite*. `max_version = 0` means *unsupported*, and so does `6A86` in answer to the first OFFER chunk: a card that has dropped the version the reader offers still names its own highest in SELECT.
 - After SELECT, any status word but `9000`, or a response that doesn't fit the step, is *garbled*.
 - The card's link must parse as an invite link (Appendix S) and name a fingerprint other than the reader's own; otherwise the tap is *garbled*.
-- The reader has the card's link once M2 opens and reports success after the GIVE's `9000`. If the tag goes away between those two points it still has the link, but the card may not have its fingerprint (a "half tap"): the apps then treat it as a scanned QR code.
-- A tag that goes away before M2 opens means the devices *moved*. A reader gives up after 32 round trips.
+- The reader has the card's link once M2 opens and reports success after the GIVE's `9000`. If the tag goes away between those two points it still has the link, but the card may not have its fingerprint (a "half tap"). The reader then goes on as after a full tap; the Android app words it as a scanned QR code, since the card's user may never be asked to add it.
+- A tag that goes away before M2 opens means the devices *moved*.
+- `run`, which the Android and Linux readers use, gives up after 32 round trips. The iOS reader drives `step` itself; the reader's states end every exchange within 15 round trips.
 
 ## Key schedule
 
@@ -91,15 +92,15 @@ The card's user sees the reader's fingerprint and chooses Add, which calls `Node
 - A contact that already sent a request is accepted at once.
 - An expectation never marks a contact verified or approved, never unblocks it, and never overrides a revocation or the `ApprovedOnly` policy. Your own fingerprint and blocked contacts are refused.
 
-The reader also calls `expect_contact` before dialing, so that a card that reached it first (a request already waiting) is accepted too. A restart drops expectations: the session then arrives as a message request, as after a QR scan today.
+The reader also calls `expect_contact` before dialing, so that a card that reached it first (a request already waiting) is accepted too. It does so only while the link field still holds the tapped link unedited: a hand-edited link isn't the device that was tapped. A restart drops expectations: the session then arrives as a message request, as after a QR scan today.
 
 ## Platforms
 
 | Platform | Card | Reader |
 |---|---|---|
-| Android | "My invite", while the dialog shows, the app is in front and the phone is unlocked | "Add a contact → Scan" listens for a tap beside the camera |
+| Android | "My invite", while the dialog shows, the app is in front and the phone is unlocked | "Scan a QR code" (or "Add a contact → Scan") listens for a tap beside the camera, also with the camera permission refused |
 | iOS | No: card emulation needs a restricted Apple entitlement | "Tap an Android phone" (Core NFC, ISO 7816 tag session) |
-| Linux | No: a PC/SC reader can't act as a card | "Tap a phone" with a PC/SC (CCID) NFC reader and `pcscd` |
+| Linux | No: a PC/SC reader can't act as a card | "Tap a phone" in "Add a contact", shown when `pcscd` answers and a reader is empty or holds a contactless card; it waits up to 30 s for a phone |
 
 Anonymous identities' invites and device-link codes are never served over NFC, and the reader always reveals the main identity's fingerprint only.
 
@@ -126,9 +127,9 @@ No node wire change: no new message, field or Hello feature bit. An older peer i
 - `threnody-core::tap`: the whole protocol, sans-IO (`Card`, `Reader`, `run`), with unit tests, `robustness::tap_card_survives_mutated_apdus` and the `nfc_card` fuzz target.
 - `threnody-net::handle`: `Node::expect_contact` and the expectations it keeps; `Node::spawn_session` and the accept policy consult them.
 - `threnody-ffi::tap`: `NfcCard`, `NfcReader`, the foreign `NfcTransport` trait, `NfcOutcome`/`NfcFailure`, and `ThrenodyNode::{nfc_reader, expect_contact}`.
-- Android: `Nfc.kt` (`NfcInviteService`, a `HostApduService` disabled until an invite shows; reader mode over `IsoDep`), `res/xml/nfc_invite.xml`, and the invite and scan screens.
-- iOS: `NfcTap.swift` (`NFCTagReaderSession`) and `AddContactView`.
-- Linux: `apps/linux/src/nfc.rs` (PC/SC through the `pcsc` crate, cargo feature `nfc`, on by default) and the "Add a contact" dialog.
+- Android: `Nfc.kt` (`NfcInviteService`, a `HostApduService` disabled until an invite shows, and disabled again when the main screen stops and when the app process starts; reader mode over `IsoDep`, NFC-A and NFC-B, with a 3 s timeout), `res/xml/nfc_invite.xml` (`requireDeviceUnlock`), and the invite and scan screens.
+- iOS: `NfcTap.swift` (`NFCTagReaderSession`), `AddContactView`, and the AID in `project.yml` (`com.apple.developer.nfc.readersession.iso7816.select-identifiers`).
+- Linux: `apps/linux/src/nfc.rs` (PC/SC through the `pcsc` crate, cargo feature `nfc`, on by default) and the "Add a contact" dialog. It sends APDUs only to a card whose ATR marks it contactless (PC/SC Part 3, `3B 8n 80 01`), never to a contact card or token such as a YubiKey, and passes over a contactless card that isn't showing an invite until it is lifted. Closing the dialog stops the wait.
 
 ## Not yet done
 

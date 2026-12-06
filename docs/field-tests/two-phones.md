@@ -14,16 +14,18 @@ matter:
 ## Lab equivalent (no phones, one Linux box)
 
 ```sh
+sudo ./scripts/nattest.sh                # the whole matrix below, one RESULT line per combo
 sudo ./scripts/nattest.sh plain  plain   # both home-router-like: expect direct QUIC
 sudo ./scripts/nattest.sh plain  random  # one CGNAT-like side: no predictable punch
 sudo ./scripts/nattest.sh random random  # both CGNAT-like: expect symmetric fallback
 ```
 
-The script puts both probes in netns, SNATs A's traffic to 198.51.100.2 and
+The script builds and runs `threnody-net`'s `probe` example on each side. It puts both probes in netns, SNATs A's traffic to 198.51.100.2 and
 B's to 203.0.113.2 (`random` = random external port per flow, like CGNAT),
 runs a private DHT (mainline testnet), and serves an always-on relay in the
 internet netns so the symmetric combinations can be checked for *fallback*
-rather than merely for failure.
+rather than merely for failure. Each probe prints `connected to <fp> via
+direct|relay <addr>`, and the script judges the combo from those lines.
 
 Every combo must end with a session:
 
@@ -49,12 +51,20 @@ Airplane), and reachability within the listed target.
 
 Pass criteria, one row per combination:
 
-- both sides print `connected to <fp> via <route>` where route is one of
-  `direct` / `relay` / `mailbox`, matching the expectation above;
+- both sides log the session and its route, matching the expectation
+  above. On Android, *Settings* → *Advanced* → *Diagnostics* logs
+  `* connected <fp>` for a direct session and `* connected <fp> via <relay
+  fp>` for one through a relay. The CLI prints `* connected to <name> at
+  <addr> [quic|tcp, …]` for a direct session and `* connected to <name>
+  through relay <relay> […]` for a relayed one. The iOS app has no
+  diagnostics log. A message left in a mailbox shows no session; it shows
+  as delivered once the recipient connects;
 - recovery after a reported network change: under ~10 s (recovery slot),
-  under ~2 s while the anchor session lives (Appendix N anchor feature);
-- no crash, no busy-loop candidates; Event log shows `symmetric` only when
-  CGNAT was in play.
+  under ~2 s while the always-on relay's session lives (*Settings* →
+  *Always-on relay*; Appendix N);
+- no crash, no busy-loop candidates; `symmetric NAT` shows only when CGNAT
+  was in play: on Android at the end of the `internet` line at the top of
+  *Diagnostics*, in the CLI on its `* internet addresses: …` line.
 
 Fail-log columns for the report: `{"combo", "route", "cold_start_s",
 "network_change_s", "candidates", "symmetric", "notes"}`.

@@ -1,6 +1,6 @@
 # Appendix D: WireGuard Full-Mesh Tunnels (v1)
 
-Status: implemented in `threnody-core::tunnel`, `threnody-net::node` (offers and events), `threnody-net::tunnels` (persistence) and `threnody-cli::tunnel` (wg-quick config, live `wg set`). Fulfils spec §8.
+Status: implemented in `threnody-core::tunnel`, `threnody-net::node` (offers and events), `threnody-net::tunnels` (persistence), `threnody-net::wg_userspace` and `threnody-tun` (userspace WireGuard on Android) and `threnody-cli::tunnel` (wg-quick config, live `wg set`). Fulfils spec §8.
 
 ## Keys
 

@@ -27,7 +27,7 @@ This is X-Wing exactly as specified in draft-connolly-cfrg-xwing-kem-11: a priva
 KDF(label, p0, p1, ...) = BLAKE3-derive_key(label, le64(|p0|) || p0 || le64(|p1|) || p1 || ...)
 ```
 
-Labels have the form `threnody v1 <date> <purpose>`, where the date is when the label was introduced (`2026-10-03` for every label in this appendix). Most are listed in `crypto/kdf.rs`; a few live beside the protocol that uses them (`rendezvous.rs`, `handle.rs`, `invite.rs`).
+Labels have the form `threnody v1 <date> <purpose>`, where the date is when the label was introduced (`2026-10-03` for every label in this appendix). Most are listed in `crypto/kdf.rs`; a few live beside the protocol that uses them (`rendezvous.rs`, `handle.rs`, `invite.rs`, and the beacon tag's in `discovery.rs`). This appendix writes labels by their purpose alone: `"session root"` stands for `"threnody v1 2026-10-03 session root"`.
 
 ## Messages
 
@@ -39,9 +39,11 @@ I -> R  HS3 = { 0: sealed_I }
 
 Each one travels in the envelope from Appendix C.
 
+The initiator offers both suites, ChaCha20-Poly1305 (1) first. The responder takes the first suite in its own order (ChaCha20-Poly1305, then AES-256-GCM) that the offer contains, and refuses an offer of more than 16 suites, or of none it supports.
+
 ### Transcript
 
-`T` is an incremental BLAKE3 hash keyed with the transcript label. `absorb(name, data)` appends `le64(|name|) || name || le64(|data|) || data`.
+`T` is an incremental BLAKE3 hash in `derive_key` mode with the transcript label (`"handshake transcript"`). `absorb(name, data)` appends `le64(|name|) || name || le64(|data|) || data`.
 
 ```
 absorb("protocol", "threnody/1")

@@ -10,8 +10,12 @@ cargo +nightly fuzz run app_message
 cargo +nightly fuzz run credential     # credential messages, presentations, relay tokens
 cargo +nightly fuzz run directory      # directory messages, documents, descriptors, EXTEND cells
 cargo +nightly fuzz run nfc_card       # NFC tap APDUs, card and reader sides (Appendix T)
-cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV)
+cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV), and video edits applied range by range
 cargo +nightly fuzz run transfer       # offers, transfer messages and pieces of large files (Appendix U)
 ```
+
+`fuzz/` is its own Cargo workspace with its own committed `Cargo.lock`: the main `Cargo.lock` plus `libfuzzer-sys` and `arbitrary`. Keep it. zkryptium 0.7.1 is yanked on crates.io and cargo resolves a yanked version only from a lockfile, so without it no target builds. When the main lockfile changes a shared dependency, update this one to match.
+
+`.github/workflows/fuzz.yml` runs every target for 300 seconds each on Mondays and on demand (`workflow_dispatch` takes the seconds per target). Its matrix lists the same targets as `fuzz/Cargo.toml`; add a new target to both.
 
 On stable Rust, `crates/threnody-core/src/robustness.rs` runs a seeded mutation test over the same parsers as part of `cargo test`.

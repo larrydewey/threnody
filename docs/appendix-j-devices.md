@@ -68,7 +68,9 @@ existing device E                                  new device N
 - **Refusal.** A wrong or expired code gets an explicit `LinkRefused`, so N fails at once instead of waiting.
 - **Aftermath.** E then broadcasts the new chain to every session with a peer that may see it (see *Exchange*). Every device of the account tells its user that a device joined: E when the link completes, the others when the new chain reaches them. Anyone holding a leaked code can link a device without asking, so the user learns of it on whichever device they are using and can remove it.
 
-Apps name a device on creation: the CLI uses the host name, and the Android app uses the phone's model (it renames a device still called "device"). Only our own devices and accepted contacts see these names. `/device rename <device> <name>` and the app's *Devices* screen rename any device of the account.
+Apps name a device on creation: the CLI and the Linux app use the host name, the Android app uses the phone's model, and the iOS app asks during setup, offering the phone's own name. The Android and Linux apps rename a device still called "device", and leave a name the user chose. Only our own devices and accepted contacts see these names. `/device rename <device> <name>` and the apps' *Devices* screens rename any device of the account.
+
+An anonymous identity (Appendix M) has no other devices: its node refuses to issue or use a link code, and to remove or rename a device.
 
 ## Own devices
 
@@ -115,11 +117,12 @@ content hash = BLAKE3(the whole file as sent)
 - **Windows.** The source answers a `Want` with up to 4 `Part`s from `offset`, or with `Missing`. A zero-length file is one empty `Part`. After the last part of a window the requester asks for the next, under the same random `request` id. It takes a fresh id when it changes source or starts again.
 - **Integrity.** Parts are taken only from the device asked, under its request id, in order, with `total` equal to the recorded size. The requester checks the hash over the whole file before keeping it. A hash that changes partway (the file changed at the source) starts the transfer again, so a file is never stitched from two versions.
 - **Losses.** `Want`, `Part` and `Missing` are plain sends. A transfer that hears nothing for 60 s, or whose source goes away, asks again from where it got to: of another sibling, or of the same one when it is back.
-- **Who is asked.** The author device first, if it is a connected sibling; else the longest-standing session. A sibling that says `Missing` isn't asked again for that file. The file counts as unavailable only once every other device of the account has said so. A sibling that can't serve (an older version, or the CLI, which keeps no files) doesn't fail a fetch.
+- **Who is asked.** The author device first, if it is a connected sibling; else the longest-standing session. A sibling that says `Missing` isn't asked again for that file. The file counts as unavailable only once every other device of the account has said so. A sibling that can't serve (an older version, which isn't asked, or a device with no file store, which answers `Missing`: the CLI, which keeps no files, and for now the iOS app) doesn't fail a fetch while another device may still have the file.
 - **What a source serves.** A source looks the `FileRef` up in its *own* history and reads only a location it recorded itself, never one named in a message, and at most 32 MiB. It serves the metadata-stripped form of an image or video if that has the recorded size, else the raw bytes if they have, else `Missing`. So a sender's original never leaves with metadata the sent copy didn't carry. A stripped video keeps its size, so one sent with its metadata is served without it. Two contents are kept in memory for 2 minutes for the windows still to come.
 - **Automatic downloads.** New photos and voice and video messages in synced history come over by themselves, on by default: only those neither sensitive nor disappearing, at most 30 days old, on unmetered networks, and only from a sibling reached directly (not through a relay, an onion circuit or Bluetooth). Sensitive and disappearing ones never do. Everything else comes when the user asks. Apps turn automatic downloads off on metered networks. The conditions hold for every window, not only the first: an automatic download under way pauses, keeping what it has, when automatic downloads are turned off, the device moves to mobile data, or its sibling is no longer reached directly. It goes on from there once they hold again.
 - **The queue.** A device keeps at most 64 queued fetches (2 at a time), newest first; automatic ones make room for the user's. The queue survives restarts (state `file-fetches`, references only, never bytes). Fetches for entries since deleted, expired or cleared are dropped.
-- **Keeping.** Apps keep fetched files privately (never in Downloads), and delete them when their message goes, as they do received photos.
+- **Keeping.** Apps keep fetched files privately (never in Downloads), and delete them when their message goes, as they do received photos. The user can still save a copy: *Save to Downloads* on Android, *Save a copy…* on Linux; both ask first for a sensitive or disappearing file.
+- **Platforms.** The Android and Linux apps fetch and serve files. The iOS app does neither yet: a file synced from another device shows there as being on another device.
 
 ## Ticks
 
@@ -144,6 +147,7 @@ Tick  = { 0: message id uint, 1: author device (32), ? 2: true (delivered),
 - **Approval.** Approving an account approves all of its devices. Devices that appear later inherit the account's approval.
 - **Sending.** A message to an account goes to every device: over live sessions where possible, otherwise sealed (Appendix H) for each device with a prekey bundle. Files are the exception: one goes live to one device, which passes its record on to its siblings (*History*, *Received files*).
 - **Display.** Incoming messages show the account, with the sending device's name.
+- **Changes.** When a contact's account chain adds or removes a device, every one of our devices notes it in that contact's chat, as a notice (Appendix C, history key 23, kind 6): a new device means a new safety number to compare.
 
 ## Offline keys across an account
 
