@@ -104,14 +104,42 @@ struct ThemeBackdrop: View {
         case let .pattern(pattern, ink, paper)?:
             PatternView(pattern: pattern, ink: Themes.ink(ink, dark: dark), paper: Themes.shade(paper, dark: dark), tile: tile)
         case let .photo(data)?:
-            if let image = UIImage(data: data) {
+            RemotePicture(data: data, maxSide: 2560) { image in
                 // Dimmed, so the messages read.
-                Image(uiImage: image).resizable().scaledToFill()
+                image.resizable().scaledToFill()
                     .overlay(dark ? Color.black.opacity(0.6) : Color.white.opacity(0.4))
                     .clipped()
-            } else {
+            } placeholder: {
                 Color.clear
             }
+        }
+    }
+}
+
+/// A picture someone else chose (a chat background, a group's picture, a
+/// link card's or an offered file's thumbnail): checked and decoded small
+/// off the main thread, once (`Media.picture`); `placeholder` until then,
+/// or for good if it can't be shown.
+struct RemotePicture<Content: View, Placeholder: View>: View {
+    let data: Data
+    /// Pixels on its longer side, at most.
+    let maxSide: Int
+    @ViewBuilder let content: (Image) -> Content
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                content(Image(decorative: image, scale: 1))
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: data) {
+            let data = data
+            let side = maxSide
+            image = (try? await offMain { Media.picture(data, maxSide: side) }) ?? nil
         }
     }
 }
@@ -128,10 +156,10 @@ struct GroupPicture: View {
                 .frame(width: size, height: size)
                 .background(Themes.color(color), in: Circle())
         case let .photo(data):
-            if let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFill()
+            RemotePicture(data: data, maxSide: max(128, Int(size * 3))) { image in
+                image.resizable().scaledToFill()
                     .frame(width: size, height: size).clipShape(Circle())
-            } else {
+            } placeholder: {
                 Circle().fill(.quaternary).frame(width: size, height: size)
             }
         }
@@ -152,6 +180,8 @@ struct ThemeSheet: View {
     @State private var photo: PhotosPickerItem?
     @State private var picturePhoto: PhotosPickerItem?
     @State private var emoji = ""
+    /// A picked photo that couldn't be used.
+    @State private var unusable = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -166,7 +196,7 @@ struct ThemeSheet: View {
                     Toggle(isOn: $keepOwn) {
                         VStack(alignment: .leading) {
                             Text("Keep My Own Look Here")
-                            Text("The plain background on your devices, whatever the theme. No one else is told.")
+                            Text("The plain background on this device, whatever the theme. Neither your other devices nor anyone else is told.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -194,6 +224,11 @@ struct ThemeSheet: View {
         }
         .onChange(of: photo) { _, item in load(item, picture: false) }
         .onChange(of: picturePhoto) { _, item in load(item, picture: true) }
+        .alert("Can't use that photo", isPresented: $unusable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("It isn't a photo Threnody can read, or it's too large.")
+        }
     }
 
     private var preview: some View {
@@ -300,26 +335,24 @@ struct ThemeSheet: View {
         }
     }
 
-    /// A picked photo shrunk to fit: at most 1600 points across and the
-    /// background limit, or 512 and the picture limit.
+    /// A picked photo shrunk to fit, off the main thread and never decoded
+    /// whole: a background at most 2400 pixels on its longer side (less if
+    /// that won't fit) and within the background limit; a picture 512
+    /// pixels and the picture limit. A photo that can't be made to fit
+    /// says so instead of doing nothing.
     private func load(_ item: PhotosPickerItem?, picture: Bool) {
         guard let item else { return }
         Task {
-            guard let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) else { return }
-            let side: CGFloat = picture ? 512 : 1600
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+            let sides = picture ? [512, 384] : [2400, 1800, 1200]
             let limit = Int(picture ? maxPicturePhoto() : maxBackgroundPhoto())
-            let scale = min(1, side / max(image.size.width, image.size.height))
-            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-            let small = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-            var q: CGFloat = 0.85
-            while q > 0.2 {
-                if let jpeg = small.jpegData(compressionQuality: q), jpeg.count <= limit {
-                    await MainActor.run {
-                        if picture { chosen.picture = .photo(data: jpeg) } else { chosen.background = .photo(data: jpeg) }
-                    }
+            let jpeg = (try? await offMain { Media.shrunkJPEG(data, sides: sides, limit: limit) }) ?? nil
+            await MainActor.run {
+                guard let jpeg else {
+                    unusable = true
                     return
                 }
-                q -= 0.1
+                if picture { chosen.picture = .photo(data: jpeg) } else { chosen.background = .photo(data: jpeg) }
             }
         }
     }

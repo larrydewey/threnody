@@ -382,9 +382,13 @@ struct LinkCard: View {
         let link = textLinks(text: preview.url).first
         Button { if let l = link { onLink(l) } } label: {
             VStack(alignment: .leading, spacing: 2) {
-                if !preview.image.isEmpty, let img = UIImage(data: Data(preview.image)) {
-                    Image(uiImage: img).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: 160).clipped()
+                if !preview.image.isEmpty {
+                    RemotePicture(data: Data(preview.image), maxSide: 960) { image in
+                        image.resizable().scaledToFill()
+                            .frame(maxWidth: .infinity, maxHeight: 160).clipped()
+                    } placeholder: {
+                        EmptyView()
+                    }
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     if !preview.title.isEmpty { Text(preview.title).font(.subheadline.bold()).lineLimit(2) }

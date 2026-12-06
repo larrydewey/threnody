@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import ImageIO
 import UIKit
@@ -308,6 +309,45 @@ enum Media {
         else { return nil }
         thumbs.setObject(cg, forKey: key, cost: cg.bytesPerRow * cg.height)
         return cg
+    }
+
+    /// Pictures others chose, decoded: see `picture`.
+    private static let pictures: NSCache<NSString, CGImage> = {
+        let c = NSCache<NSString, CGImage>()
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+
+    /// `data`, a picture someone else chose (a chat background, a group's
+    /// picture, a link card's or an offered file's thumbnail), upright and
+    /// at most `maxSide` pixels on its longer side; nil if it isn't one or
+    /// isn't `decodable`. Never `UIImage(data:)` for these: it decodes
+    /// whatever size the header declares (a few hundred kilobytes can
+    /// declare gigapixels), and again whenever it is drawn. Decoded once,
+    /// then cached in memory by a digest of the bytes. Call it off the
+    /// main thread.
+    static func picture(_ data: Data, maxSide: Int) -> CGImage? {
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let key = "\(digest)@\(maxSide)" as NSString
+        if let hit = pictures.object(forKey: key) { return hit }
+        guard let cg = thumbnail(data: data, maxSide: maxSide) else { return nil }
+        pictures.setObject(cg, forKey: key, cost: cg.bytesPerRow * cg.height)
+        return cg
+    }
+
+    /// A picked photo as a JPEG of at most `limit` bytes with no metadata:
+    /// decoded at the largest of `sides` (pixels on its longer side) that
+    /// fits, the quality lowered as needed; nil if none does or it isn't a
+    /// photo that may be decoded. Call it off the main thread.
+    static func shrunkJPEG(_ data: Data, sides: [Int], limit: Int) -> Data? {
+        for side in sides {
+            guard let cg = thumbnail(data: data, maxSide: side) else { return nil }
+            let image = UIImage(cgImage: cg)
+            for quality in [0.85, 0.75, 0.65, 0.55, 0.45] {
+                if let j = image.jpegData(compressionQuality: quality), j.count <= limit { return j }
+            }
+        }
+        return nil
     }
 
     /// As `thumbnail`, for bytes not saved yet (a picked photo).

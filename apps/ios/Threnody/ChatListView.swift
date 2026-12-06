@@ -43,6 +43,13 @@ struct ChatListView: View {
                                 Button("Archive", systemImage: "archivebox") { archive(row, true) }.tint(.gray)
                             }
                         }
+                        .contextMenu {
+                            // Outside the chat too, in case its theme
+                            // keeps the chat from showing.
+                            if row.invite == nil, row.ref.target != .notes {
+                                Button("Use My Own Look Here", systemImage: "paintbrush") { keepOwnLook(row) }
+                            }
+                        }
                     }
                     if !store.archived.isEmpty && store.folder == nil {
                         NavigationLink {
@@ -139,6 +146,20 @@ struct ChatListView: View {
                 failure = error.localizedDescription
             }
             store.refresh()
+        }
+    }
+
+    /// The plain background in this chat on this device, whatever its
+    /// theme (turned back off from the chat's theme sheet).
+    private func keepOwnLook(_ row: ChatRow) {
+        guard let n = store.node(for: row.ref.persona) else { return }
+        let t = ChatTarget(node: n, ref: row.ref, device: row.conversation?.device ?? row.ref.chatKey)
+        Task {
+            do {
+                try await offMain { try t.setOwnLook(true) }
+            } catch {
+                failure = error.localizedDescription
+            }
         }
     }
 

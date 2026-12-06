@@ -748,19 +748,23 @@ struct ChatView: View {
             return
         }
         let known = Set(offers.thumbs.keys).union(offers.thumbless)
-        let found = (try? await offMain { () -> ([UInt64: TransferState], [UInt64: Data?]) in
+        // Decoded here, off the main thread and checked first (never
+        // UIImage(data:), which decodes whatever size a header declares).
+        let found = (try? await offMain { () -> ([UInt64: TransferState], [UInt64: CGImage?]) in
             var states: [UInt64: TransferState] = [:]
-            var thumbs: [UInt64: Data?] = [:]
+            var thumbs: [UInt64: CGImage?] = [:]
             for e in offered {
                 guard let s = t.offerState(e) else { continue }
                 states[e.id] = s
-                if !known.contains(e.id), e.file?.sensitive == false { thumbs[e.id] = t.offerThumbnail(e) }
+                if !known.contains(e.id), e.file?.sensitive == false {
+                    thumbs[e.id] = .some(t.offerThumbnail(e).flatMap { Media.picture($0, maxSide: 720) })
+                }
             }
             return (states, thumbs)
         }) ?? ([:], [:])
         offers.states = found.0
-        for (id, data) in found.1 {
-            if let data, let image = UIImage(data: data) { offers.thumbs[id] = image } else { offers.thumbless.insert(id) }
+        for (id, cg) in found.1 {
+            if let cg { offers.thumbs[id] = UIImage(cgImage: cg) } else { offers.thumbless.insert(id) }
         }
     }
 
