@@ -12,6 +12,7 @@ cargo +nightly fuzz run directory      # directory messages, documents, descript
 cargo +nightly fuzz run nfc_card       # NFC tap APDUs, card and reader sides (Appendix T)
 cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV), and video edits applied range by range
 cargo +nightly fuzz run transfer       # offers, transfer messages and pieces of large files (Appendix U)
+cargo +nightly fuzz run link_preview   # links found in message text, and link-preview cards checked against them (Appendix C)
 ```
 
 `fuzz/` is its own Cargo workspace with its own committed `Cargo.lock`: the main `Cargo.lock` plus `libfuzzer-sys` and `arbitrary`. Keep it. zkryptium 0.7.1 is yanked on crates.io and cargo resolves a yanked version only from a lockfile, so without it no target builds. When the main lockfile changes a shared dependency, update this one to match.

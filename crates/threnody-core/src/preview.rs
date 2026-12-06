@@ -35,6 +35,8 @@ pub struct UrlPreview {
 pub const MAX_PREVIEW_TITLE: usize = 200;
 pub const MAX_PREVIEW_DESCRIPTION: usize = 300;
 pub const MAX_PREVIEW_SITE: usize = 100;
+/// Longest preview URL, in bytes: a card for a longer one is dropped.
+pub const MAX_PREVIEW_URL: usize = 8 * 1024;
 /// Largest preview image (a JPEG thumbnail the sender's app makes).
 pub const MAX_PREVIEW_IMAGE: usize = 24 * 1024;
 /// Largest image [`fetch_link_preview`] downloads for the app to shrink.
@@ -61,16 +63,20 @@ pub struct LinkPreview {
 }
 
 impl LinkPreview {
-    /// This preview, cleaned up for `text`: kept only if its URL is one of
-    /// the links in `text` (as [`find_links`] normalizes them), so the card
-    /// can't send its reader somewhere the message doesn't. Texts are cut
+    /// This preview, cleaned up for `text`: kept only if its URL, at most
+    /// [`MAX_PREVIEW_URL`] bytes, is one of the links in `text` (as
+    /// [`find_links`] normalizes them), so the card can't send its reader
+    /// somewhere the message doesn't. Texts are cut
     /// to their limits, on one line, without control characters or
     /// bidirectional overrides, and an image that
     /// isn't a JPEG within [`MAX_PREVIEW_IMAGE`] is dropped. None if
     /// nothing is left to show.
     pub fn for_text(self, text: &str) -> Option<Self> {
-        let url = find_links(&self.url).into_iter().next()?.url;
-        if !find_links(text).iter().any(|l| l.url == url) {
+        if self.url.len() > MAX_PREVIEW_URL {
+            return None;
+        }
+        let url = links(&self.url).next()?.url;
+        if !links(text).any(|l| l.url == url) {
             return None;
         }
         let clean = |s: &str, max: usize| -> String {
@@ -229,71 +235,100 @@ pub struct TextLink {
 /// address. Anything that isn't a valid URL with a host written out
 /// after the `//` is skipped.
 pub fn find_links(text: &str) -> Vec<TextLink> {
-    let mut out = Vec::new();
+    links(text).collect()
+}
+
+/// The links [`find_links`] finds, one at a time, for a caller that may
+/// stop at the first it wants.
+fn links(text: &str) -> impl Iterator<Item = TextLink> + '_ {
     let lower = text.to_ascii_lowercase();
     let mut from = 0;
-    while let Some(at) = next_scheme(&lower, from) {
-        let start = from + at;
-        let glued = text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let len = text[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
-            .unwrap_or(text.len() - start);
-        let end = start + trimmed_len(&text[start..start + len]);
-        from = start + len.max(1);
-        // "https:///x" would parse with "x" as its host.
-        let after = text[start..end].split_once("//").map_or("", |(_, a)| a);
-        if glued || after.starts_with(['/', '\\']) {
-            continue;
+    std::iter::from_fn(move || {
+        while let Some(at) = next_scheme(&lower, from) {
+            let start = from + at;
+            let glued = text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let len = text[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+                .unwrap_or(text.len() - start);
+            let end = start + trimmed_len(&text[start..start + len]);
+            from = start + len.max(1);
+            // "https:///x" would parse with "x" as its host.
+            let after = text[start..end].split_once("//").map_or("", |(_, a)| a);
+            if glued || after.starts_with(['/', '\\']) {
+                continue;
+            }
+            let Ok(url) = reqwest::Url::parse(&text[start..end]) else {
+                continue;
+            };
+            let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            return Some(TextLink {
+                range: start..end,
+                host: host.to_owned(),
+                url: url.into(),
+            });
         }
-        let Ok(url) = reqwest::Url::parse(&text[start..end]) else {
-            continue;
-        };
-        let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        out.push(TextLink {
-            range: start..end,
-            host: host.to_owned(),
-            url: url.into(),
-        });
-    }
-    out
+        None
+    })
 }
 
 /// Where the next "http://" or "https://" starts in `lower` at or after
-/// `from`, relative to `from`.
+/// `from`, relative to `from`. One pass forward, so finding every link
+/// in a text costs time in proportion to its length.
 fn next_scheme(lower: &str, from: usize) -> Option<usize> {
     let rest = &lower[from..];
-    [rest.find("http://"), rest.find("https://")]
-        .into_iter()
-        .flatten()
-        .min()
+    let mut at = 0;
+    // "http" is ASCII, so one byte past where it starts is still a
+    // character boundary.
+    while let Some(i) = rest[at..].find("http") {
+        let start = at + i;
+        let tail = &rest[start + 4..];
+        if tail.starts_with("://") || tail.starts_with("s://") {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
 }
 
 /// How much of `link` to keep: without trailing punctuation, nor closing
-/// brackets that close nothing in the link.
+/// brackets that close nothing in the link. The brackets are counted
+/// once, and the counts kept as characters are dropped from the end, so
+/// a link of thousands of closing brackets costs no more than its
+/// length.
 fn trimmed_len(link: &str) -> usize {
-    let mut s = link;
-    loop {
-        let Some(last) = s.chars().next_back() else {
-            return 0;
-        };
-        let unopened = |open: char| s.matches(open).count() < s.matches(last).count();
-        let drop = match last {
-            '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '*' | '~' => true,
-            ')' => unopened('('),
-            ']' => unopened('['),
-            '}' => unopened('{'),
-            _ => false,
+    const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+    // Opening and closing brackets of each kind in what is kept so far.
+    let mut counts = [[0usize; 2]; 3];
+    for c in link.chars() {
+        for (k, &(open, close)) in PAIRS.iter().enumerate() {
+            if c == open {
+                counts[k][0] += 1;
+            } else if c == close {
+                counts[k][1] += 1;
+            }
+        }
+    }
+    let mut end = link.len();
+    for last in link.chars().rev() {
+        let bracket = PAIRS.iter().position(|&(_, close)| close == last);
+        let drop = match bracket {
+            Some(k) => counts[k][0] < counts[k][1],
+            None => matches!(last, '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '*' | '~'),
         };
         if !drop {
-            return s.len();
+            return end;
         }
-        s = &s[..s.len() - last.len_utf8()];
+        if let Some(k) = bracket {
+            counts[k][1] -= 1;
+        }
+        end -= last.len_utf8();
     }
+    0
 }
 
 /// Fetches and parses a URL preview from the given URL.
@@ -544,6 +579,87 @@ mod tests {
             ..LinkPreview::default()
         };
         assert!(empty.for_text("https://a.example/").is_none());
+    }
+
+    /// Finding links costs time in proportion to the text, however its
+    /// brackets and would-be schemes are arranged: each of these took
+    /// minutes or hours when trimming recounted brackets per character
+    /// dropped and the scheme search rescanned the rest of the text.
+    #[test]
+    fn finding_links_is_linear() {
+        let parens = format!("https://a.example/{}", ")".repeat(1 << 20));
+        let opens = format!("https://a.example/{}", "(".repeat(1 << 20));
+        let schemes = "http:// ".repeat(1 << 17);
+        let half = "https:/".repeat(1 << 17);
+        let many = "https://a.example/ ".repeat(1 << 15);
+        let started = std::time::Instant::now();
+        assert_eq!(shown(&parens), vec!["https://a.example/"]);
+        assert_eq!(shown(&opens), vec![opens.as_str()]);
+        assert!(find_links(&schemes).is_empty());
+        assert!(find_links(&half).is_empty());
+        assert_eq!(find_links(&many).len(), 1 << 15);
+        // A card for that text, and one whose own address is the long
+        // one, are checked as quickly.
+        assert!(card("https://a.example/").for_text(&parens).is_some());
+        assert!(card(&parens).for_text("https://a.example/").is_none());
+        // Unoptimized, this takes well under a second; the quadratic
+        // version took hours.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// Trimming counts brackets of each kind on their own, as characters
+    /// are dropped from the end.
+    #[test]
+    fn trims_unopened_brackets_of_each_kind() {
+        assert_eq!(trimmed_len("a(b)"), 4);
+        assert_eq!(trimmed_len("a(b))"), 4);
+        assert_eq!(trimmed_len("a[b]])."), 4);
+        assert_eq!(trimmed_len("a{b}}"), 4);
+        assert_eq!(trimmed_len("a(b]"), 3);
+        assert_eq!(trimmed_len("a((b))).,"), 6);
+        assert_eq!(trimmed_len("a(b)]"), 4);
+        assert_eq!(trimmed_len("))"), 0);
+        assert_eq!(trimmed_len("é)"), "é".len());
+        assert_eq!(trimmed_len(""), 0);
+    }
+
+    /// The counting trimmer keeps exactly what the obvious one (recount
+    /// what is left after every character dropped) keeps.
+    #[test]
+    fn trimming_matches_recounting() {
+        fn recounted(link: &str) -> usize {
+            let mut s = link;
+            while let Some(last) = s.chars().next_back() {
+                let unopened = |open: char| s.matches(open).count() < s.matches(last).count();
+                let drop = match last {
+                    '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '*' | '~' => true,
+                    ')' => unopened('('),
+                    ']' => unopened('['),
+                    '}' => unopened('{'),
+                    _ => false,
+                };
+                if !drop {
+                    break;
+                }
+                s = &s[..s.len() - last.len_utf8()];
+            }
+            s.len()
+        }
+        let alphabet: Vec<char> = "()[]{}.,!?;:'*~aé/".chars().collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..20_000 {
+            let len = next() % 12;
+            let link: String = (0..len)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            assert_eq!(trimmed_len(&link), recounted(&link), "{link:?}");
+        }
     }
 
     #[test]

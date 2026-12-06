@@ -66,3 +66,9 @@ name = "transfer"
 path = "fuzz_targets/transfer.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "link_preview"
+path = "fuzz_targets/link_preview.rs"
+test = false
+doc = false
