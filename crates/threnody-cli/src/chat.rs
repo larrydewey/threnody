@@ -29,6 +29,8 @@ pub struct Options {
     pub connect: Vec<String>,
     pub policy: AcceptPolicy,
     pub constant_rate: Option<Duration>,
+    /// Hold what we send for the next cover-traffic frame.
+    pub pace: bool,
     /// Reach contacts through onion circuits first when possible.
     pub onion_first: bool,
     /// Strip metadata from images we send.
@@ -212,6 +214,7 @@ pub async fn run(opts: Options) -> Result<()> {
         let _ = node.set_tunnel_port(None);
     }
     node.set_prefer_onion(opts.onion_first);
+    node.set_pace_messages(opts.pace);
     node.set_use_volunteers(opts.use_volunteers);
     node.set_directory_threshold(opts.directory_threshold);
     if let Some((addr, review)) = &opts.serve_directory {
@@ -2649,7 +2652,13 @@ impl Ui {
             None => say!("  tunnel       off (run with --tunnel)"),
         }
         let rate = match self.node.constant_rate() {
-            Some(d) => format!("cover traffic every {} ms", d.as_millis()),
+            Some(d) if self.node.pace_messages() => {
+                format!("cover traffic every {} ms, sending paced", d.as_millis())
+            }
+            Some(d) => format!(
+                "cover traffic every {} ms; messages go at once (--pace)",
+                d.as_millis()
+            ),
             None => "off (--no-cover)".into(),
         };
         let onion = if self.node.prefer_onion() {

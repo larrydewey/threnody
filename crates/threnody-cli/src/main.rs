@@ -157,13 +157,20 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Policy::Anyone)]
         policy: Policy,
         /// Send one padded frame per interval per session, with cover traffic
-        /// when idle: hides when messages are sent, at a bandwidth cost
-        /// (each frame is about 6.5 kB). On by default.
+        /// when idle, so an observer can't tell when you are idle, at a
+        /// bandwidth cost (each frame is about 6.5 kB). On by default.
+        /// Messages still go out at once, so their timing shows: --pace
+        /// hides that too.
         #[arg(long, value_name = "MS", default_value_t = DEFAULT_COVER_MS, conflicts_with = "no_cover")]
         constant_rate_ms: u64,
-        /// Turn cover traffic off (messages go out as soon as they're sent).
+        /// Turn cover traffic off.
         #[arg(long)]
         no_cover: bool,
+        /// With cover traffic, hold what we send (messages, receipts, and
+        /// relay and onion cells carried for others) for the next frame, so
+        /// sending looks like idling. Slower: up to one interval per hop.
+        #[arg(long, conflicts_with = "no_cover")]
+        pace: bool,
         /// Dial contacts directly instead of through onion circuits first.
         #[arg(long)]
         no_onion: bool,
@@ -1043,6 +1050,7 @@ fn main() -> Result<()> {
             policy,
             constant_rate_ms,
             no_cover,
+            pace,
             no_onion,
             keep_metadata,
             disappear_default,
@@ -1111,6 +1119,7 @@ fn main() -> Result<()> {
                 policy: policy.into(),
                 constant_rate: (!no_cover)
                     .then(|| std::time::Duration::from_millis(constant_rate_ms.max(10))),
+                pace: pace && !no_cover,
                 onion_first: !no_onion,
                 strip_metadata: !keep_metadata,
                 default_timer: match disappear_default.as_str() {
@@ -1560,6 +1569,21 @@ mod tests {
         assert_eq!(made_ago(now - 2 * 86_400_000, now), "2 days ago");
         assert_eq!(made_ago(now - 5_000, now), "under a minute ago");
         assert_eq!(made_ago(now + 5_000, now), "just now");
+    }
+
+    /// `--pace` turns pacing on, and only goes with cover traffic.
+    #[test]
+    fn pacing_is_a_run_option() {
+        let pace = |args: &[&str]| {
+            Cli::try_parse_from(["threnody", "run"].iter().chain(args)).map(|c| match c.cmd {
+                Cmd::Run { pace, .. } => pace,
+                _ => unreachable!(),
+            })
+        };
+        assert!(!pace(&[]).unwrap());
+        assert!(pace(&["--pace"]).unwrap());
+        assert!(pace(&["--pace", "--constant-rate-ms", "10000"]).unwrap());
+        assert!(pace(&["--pace", "--no-cover"]).is_err());
     }
 
     /// The directory options `args` give `threnody run`.
