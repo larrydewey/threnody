@@ -421,6 +421,110 @@ fn transfer_parsers_survive_mutated_input() {
     }
 }
 
+/// Call signalling and media packets (Appendix Q): what decodes keeps
+/// its limits and round-trips, and no mutated packet opens.
+#[test]
+fn call_parsers_survive_mutated_input() {
+    use crate::call::{
+        CallMsg, GroupCallMsg, HangupReason, MAX_SIGNAL, MediaKeys, call_of, unwrap_relayed,
+        valid_reaction, wrap_relayed,
+    };
+
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([15; 32]);
+    let calls: Vec<Vec<u8>> = [
+        CallMsg::Offer {
+            call: 1,
+            secret: [2; 32],
+            video: true,
+        },
+        CallMsg::Ringing { call: 1 },
+        CallMsg::Answer {
+            call: 1,
+            secret: [3; 32],
+            video: false,
+        },
+        CallMsg::Hangup {
+            call: 1,
+            reason: HangupReason::Busy,
+        },
+        CallMsg::Update {
+            call: 1,
+            video: true,
+        },
+        CallMsg::Signal {
+            call: 1,
+            data: b"v=0 o=- 1 1 IN IP4 0.0.0.0".to_vec(),
+        },
+        CallMsg::Reaction {
+            call: 1,
+            emoji: "\u{1f44d}".into(),
+        },
+    ]
+    .iter()
+    .map(|m| m.encode().unwrap())
+    .collect();
+    let groups: Vec<Vec<u8>> = [
+        GroupCallMsg::Start {
+            call: 5,
+            video: true,
+            secret: [4; 32],
+            salt: Some([8; 16]),
+        },
+        GroupCallMsg::Join {
+            call: 5,
+            video: false,
+            links: vec![[1; 32], [6; 32]],
+            salt: Some([5; 16]),
+        },
+        GroupCallMsg::Leave { call: 5 },
+        GroupCallMsg::Leg {
+            call: 5,
+            to: [2; 32],
+            data: b"o v=0".to_vec(),
+        },
+        GroupCallMsg::Update {
+            call: 5,
+            video: true,
+            links: vec![[3; 32]],
+        },
+    ]
+    .iter()
+    .map(|m| m.encode().unwrap())
+    .collect();
+    let mut caller = MediaKeys::new(9, &[1; 32], &[2; 32], true);
+    let packets: Vec<Vec<u8>> = (0..4).map(|i| caller.seal(i, &[i; 100]).unwrap()).collect();
+
+    for _ in 0..ITERATIONS {
+        for m in &calls {
+            if let Ok(c) = CallMsg::decode(&mutate(&mut rng, m)) {
+                assert_ne!(c.call(), 0);
+                match &c {
+                    CallMsg::Signal { data, .. } => assert!(data.len() <= MAX_SIGNAL),
+                    CallMsg::Reaction { emoji, .. } => assert!(valid_reaction(emoji)),
+                    _ => {}
+                }
+                assert_eq!(CallMsg::decode(&c.encode().unwrap()).unwrap(), c);
+            }
+        }
+        for m in &groups {
+            if let Ok(g) = GroupCallMsg::decode(&mutate(&mut rng, m)) {
+                assert_eq!(GroupCallMsg::decode(&g.encode().unwrap()).unwrap(), g);
+            }
+        }
+        let mut callee = MediaKeys::new(9, &[1; 32], &[2; 32], false);
+        for p in &packets {
+            let bad = mutate(&mut rng, p);
+            if bad != *p {
+                assert!(callee.open(&bad).is_err());
+            }
+            let relayed = mutate(&mut rng, &wrap_relayed(&[7; 32], p));
+            if let Some((_, inner)) = unwrap_relayed(&relayed) {
+                let _ = call_of(inner);
+            }
+        }
+    }
+}
+
 #[test]
 fn tap_card_survives_mutated_apdus() {
     use crate::crypto::hybrid::HybridSecret;

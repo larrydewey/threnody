@@ -38,6 +38,7 @@ reason: 0 ended, 1 declined, 2 busy, 3 unanswered, 4 failed,
 - **Timeouts.** An unanswered call ends after 60 s. An answered call whose media stops arriving for 30 s ends as `failed`.
 - **Failover.** A call outlives its session. If the session ends mid-call (Wi-Fi went, the Bluetooth link dropped), each side reaches the peer again at once by every path a new call would use: the last address, the DHT rendezvous, and a relay circuit. Whichever comes up first carries the call, and a relayed one moves to a direct path later. If media stops for 4 s on a session that still looks up (its path may have died before the lease notices), the side punches and dials where the peer may be, as the side that moved does, at most every 15 s. A new session replaces the old one, and the media continues. The phone also keeps its standby path warm during a call (Appendix N, Fast recovery), so losing Wi-Fi costs about a second.
 - **Pacing.** Call messages and stream-carried media go out immediately, even under constant-rate cover traffic. A call's media reveals the call anyway, and setup can't wait for 2-second ticks.
+- **Fuzzing.** `CallMsg`, `GroupCallMsg` and media packets, relayed or not, have a fuzz target (`fuzz/`, `call`) and a seeded mutation test that runs with `cargo test`: what decodes keeps its limits and re-encodes to the same message, and no altered packet opens.
 
 ## Media keys
 
@@ -158,7 +159,6 @@ A pair without a session sends its packets to a participant R that it reaches an
 - Group calls: mixing or forwarding one upload for everyone (an SFU with frame encryption), which needs RTP forwarding below WebRTC; and calls bigger than eight. Group calls on iOS, which has no calls yet.
 - Media over onion circuits.
 - A Tamarin model of the call key derivation.
-- Fuzzing `CallMsg`.
 
 ## Calls in the chat
 

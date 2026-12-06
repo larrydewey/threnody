@@ -12,6 +12,7 @@ cargo +nightly fuzz run directory      # directory messages, documents, descript
 cargo +nightly fuzz run nfc_card       # NFC tap APDUs, card and reader sides (Appendix T)
 cargo +nightly fuzz run media          # metadata removal from photos and videos (JPEG, PNG, WebP, GIF, MP4/MOV), video edits applied range by range, and edits for the input as the start of a far larger video
 cargo +nightly fuzz run transfer       # offers, transfer messages and pieces of large files (Appendix U)
+cargo +nightly fuzz run call           # call signalling (CallMsg, GroupCallMsg) and media packets, relayed or not (Appendix Q)
 cargo +nightly fuzz run link_preview   # links found in message text, and link-preview cards checked against them (Appendix C)
 ```
 

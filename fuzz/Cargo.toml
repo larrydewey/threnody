@@ -72,3 +72,9 @@ name = "link_preview"
 path = "fuzz_targets/link_preview.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "call"
+path = "fuzz_targets/call.rs"
+test = false
+doc = false
