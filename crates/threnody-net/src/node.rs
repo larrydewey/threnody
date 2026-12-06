@@ -1357,8 +1357,11 @@ impl Node {
             .export_backup(&self.shared.identity, passphrase)?)
     }
 
-    /// Binds a TCP listener and accepts sessions in the background.
+    /// Binds a TCP listener and accepts sessions in the background. An
+    /// anonymous identity may listen only on loopback (see
+    /// [`Node::may_listen`]).
     pub async fn listen(&self, addr: &str) -> Result<SocketAddr> {
+        self.may_listen(addr).await?;
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
         let node = self.clone();
@@ -1397,6 +1400,28 @@ impl Node {
             }
         });
         Ok(local)
+    }
+
+    /// Refuses to listen on `addr` for an anonymous identity unless every
+    /// address it names is loopback. Anyone who can reach a device's
+    /// address could connect to a persona listening there and be told its
+    /// fingerprint in the handshake, tying it to the main identity at the
+    /// same address without any invite (Appendix M). Personas are reached
+    /// at their meeting point, over a link they open themselves, so they
+    /// need no listener.
+    pub(crate) async fn may_listen(&self, addr: &str) -> Result<()> {
+        if !self.shared.persona {
+            return Ok(());
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !a.ip().to_canonical().is_loopback()) {
+            return Err(NetError::NotAllowed(
+                "an anonymous identity doesn't listen on this device's addresses: \
+                 it is reached at its meeting point"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn run_inbound(&self, mut stream: TcpStream, addr: SocketAddr) -> Result<()> {

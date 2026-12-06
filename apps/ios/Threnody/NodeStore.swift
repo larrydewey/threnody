@@ -659,17 +659,11 @@ final class NodeStore: ObservableObject {
         let opened = try? await offMain { () -> ThrenodyNode in
             let n = try ThrenodyNode.open(home: home, passphrase: KeyVault.passphrase(home: URL(fileURLWithPath: home)), tunnelPort: nil)
             Privacy.apply(to: n, persona: true)
-            // The same port as before, so its invites keep working.
-            let addr: String
-            if let port = Prefs.number(Prefs.portKey(id)), let a = try? n.listen(addr: "0.0.0.0:\(port)") {
-                addr = a
-            } else {
-                addr = try n.listen(addr: "0.0.0.0:0")
-            }
-            // Not if an erase came meanwhile: the port would say it existed.
-            if let port = addr.split(separator: ":").last.flatMap({ UInt64($0) }) {
-                Prefs.setNumber(Prefs.portKey(id), port, generation: gen)
-            }
+            // No listener: on this phone's addresses anyone who reached
+            // them could learn its fingerprint and tie it to the main
+            // identity (Appendix M). It is met at its meeting point, over
+            // a link it opens itself. The port older versions kept goes.
+            Prefs.setNumber(Prefs.portKey(id), nil, generation: gen)
             return n
         }
         guard let n = opened else { return }
@@ -688,9 +682,6 @@ final class NodeStore: ObservableObject {
             }
         }
     }
-
-    /// The port an anonymous identity listens on, for its invite.
-    func personaPort(_ id: String) -> UInt64? { Prefs.number(Prefs.portKey(id)) }
 
     func createPersona(label: String, expiresMs: UInt64?) async throws {
         guard let main = node else { return }

@@ -440,3 +440,43 @@ async fn a_device_nobody_can_dial_is_met_at_a_volunteer_relay() {
     );
     let _ = (v1, v2);
 }
+
+/// An anonymous identity listens nowhere (it may not listen on this
+/// device's addresses), yet is reached at its meeting point, which is all
+/// its invite names.
+#[tokio::test]
+async fn a_persona_with_no_listener_is_met_at_its_meeting_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, v1, v2, a) = network(&dir).await;
+    let main_home = Home::new(dir.path().join("me"));
+    let me = main_home.create_identity(None).unwrap();
+    let (_, home, pid) = threnody_core::persona::Personas::new(&main_home, &me)
+        .create("market", None, None, 0)
+        .unwrap();
+    let (p, mut prx) = Node::new(NodeConfig {
+        home,
+        identity: pid,
+        policy: AcceptPolicy::Anyone,
+        constant_rate: None,
+        tunnel_port: None,
+    })
+    .unwrap();
+    assert!(p.listen("0.0.0.0:0").await.is_err());
+    let link = d.node.serve_directory(&d.addr, false).unwrap();
+    p.subscribe_directory(&link).await.unwrap();
+    p.set_meeting_point(true);
+    timeout(Duration::from_secs(20), async {
+        while p.own_meetings().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no meeting point");
+
+    let invite = p.invite_link(None);
+    assert!(invite.addrs.is_empty());
+    let parsed: threnody_core::invite::InviteLink = invite.to_string().parse().unwrap();
+    assert_eq!(a.node.reach_invite(&parsed).await.unwrap(), p.identity());
+    next(&mut prx, |e| matches!(e, Event::Connected { .. })).await;
+    let _ = (v1, v2);
+}

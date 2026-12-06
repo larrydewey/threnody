@@ -2008,6 +2008,8 @@ impl ThrenodyNode {
     /// Starts listening; returns the bound address. QUIC (UDP) listens on
     /// the same port, for IPv4 and IPv6, and with it reaching contacts
     /// across the internet starts (unless turned off; see `set_reach_internet`).
+    /// An anonymous identity's node refuses any address but loopback: it
+    /// is met at its meeting point, so apps don't call this for one.
     pub fn listen(&self, addr: String) -> Result<String> {
         let bound = self.rt.block_on(self.node.listen(&addr)).map_err(fail)?;
         let quic = self.rt.block_on(async {

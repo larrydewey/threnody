@@ -1,10 +1,10 @@
 import SwiftUI
 
 /// Settings → Anonymous identities: each has its own keys, contacts and
-/// chats, and nothing links it to you unless you reveal it. On iPhone one
-/// is reachable only while Threnody is open and on the same network as
-/// whoever has its invite: iOS suspends the app, and anonymous identities
-/// never use the DHT.
+/// chats, and nothing links it to you unless you reveal it. One is reached
+/// at its meeting point at a volunteer relay, never on this phone's own
+/// addresses, and on iPhone only while Threnody is open: iOS suspends the
+/// app, and anonymous identities never use the DHT.
 @MainActor
 struct PersonasView: View {
     @EnvironmentObject private var store: NodeStore
@@ -36,7 +36,7 @@ struct PersonasView: View {
                     }
                 }
             } footer: {
-                Text("Tap one to show its invite; swipe to rename or burn it. On iPhone an anonymous identity can be reached only while Threnody is open and on the same network as whoever has its invite.")
+                Text("Tap one to show its invite; swipe to rename or burn it. An anonymous identity is reached through a volunteer relay, so you need a relay directory, and on iPhone only while Threnody is open.")
             }
             Section {
                 Button("New anonymous invite", systemImage: "plus") { creating = true }

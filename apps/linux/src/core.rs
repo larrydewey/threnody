@@ -202,7 +202,6 @@ pub struct Persona {
     pub node: Node,
     pub label: String,
     pub home: PathBuf,
-    pub port: u16,
     alive: Arc<AtomicBool>,
     /// Keeps other nodes (`threnody --persona … run`) off its directory.
     _lock: std::fs::File,
@@ -381,10 +380,6 @@ impl Core {
 
     pub fn persona_label(&self, id: &str) -> Option<String> {
         lock(&self.personas).get(id).map(|p| p.label.clone())
-    }
-
-    pub fn persona_port(&self, id: &str) -> Option<u16> {
-        lock(&self.personas).get(id).map(|p| p.port)
     }
 
     /// Anonymous identities as the main identity lists them, with whether
@@ -912,22 +907,14 @@ impl Core {
             return Ok(node.invite_link(String::new()));
         }
         let ip = Self::lan_ip();
-        let (node, port) = match persona {
-            None => (self.main.clone(), self.port),
-            Some(id) => (
-                self.node(Some(id))?,
-                self.persona_port(id)
-                    .ok_or("that anonymous identity isn't running")?,
-            ),
-        };
         // With internet reachability on, the link's key finds us anyway.
-        if ip.is_none() && !node.reach_internet() {
+        if ip.is_none() && !self.main.reach_internet() {
             return Err("No network: connect to a network to make an invite.".into());
         }
         let addr = ip
-            .map(|ip| std::net::SocketAddr::new(ip, port).to_string())
+            .map(|ip| std::net::SocketAddr::new(ip, self.port).to_string())
             .unwrap_or_default();
-        Ok(node.invite_link(addr))
+        Ok(self.main.invite_link(addr))
     }
 
     pub fn link_code(&self) -> Result<String, String> {
@@ -1123,20 +1110,14 @@ impl Core {
             None
         };
         let node = ThrenodyNode::open(rec.home.clone(), pw, None).map_err(|e| e.to_string())?;
-        let key = format!("port_{}", rec.id);
-        let want = self.settings().number(&key).unwrap_or(0);
         self.apply_privacy_to(&node, true);
         node.set_foreground(self.foreground.load(Ordering::Relaxed));
-        let addr = node
-            .listen(format!("0.0.0.0:{want}"))
-            .or_else(|_| node.listen("0.0.0.0:0".into()))
-            .map_err(|e| e.to_string())?;
-        let port: u16 = addr
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(0);
-        self.settings().set_number(&key, Some(u32::from(port)));
+        // No listener: on this computer's addresses anyone who reached
+        // them could learn its fingerprint and tie it to the main identity
+        // (Appendix M). It is met at its meeting point, over a link it
+        // opens itself. The port older versions kept goes.
+        self.settings()
+            .set_number(&format!("port_{}", rec.id), None);
         // Settings applied: its scheduled messages may go out now.
         node.start_scheduled_sending();
         let alive = Arc::new(AtomicBool::new(true));
@@ -1148,7 +1129,6 @@ impl Core {
                 node,
                 label: rec.label.clone(),
                 home,
-                port,
                 alive,
                 _lock: dir_lock,
             },
@@ -1157,10 +1137,7 @@ impl Core {
         if let Some(h) = self.identity_home(Some(&rec.id)) {
             wipe_dir(&h.join("edited"));
         }
-        self.say(format!(
-            "anonymous identity {} listening on port {port}",
-            short(&rec.id)
-        ));
+        self.say(format!("anonymous identity {} started", short(&rec.id)));
         // Same directories as the main identity, through links of its own.
         let links: Vec<String> = self
             .main

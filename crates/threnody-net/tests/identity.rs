@@ -267,3 +267,37 @@ async fn a_persona_takes_no_part_in_wifi_direct() {
     .await;
     assert!(matches!(e, Event::Message { .. }), "{e:?}");
 }
+
+/// A persona never listens on this device's addresses: anyone who could
+/// reach them could connect, learn its fingerprint from the handshake and
+/// tie it to the main identity at the same address (Appendix M). Loopback
+/// stays allowed, and the main identity is unaffected.
+#[tokio::test]
+async fn a_persona_listens_on_no_device_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_home = Home::new(dir.path().join("me"));
+    let me = main_home.create_identity(None).unwrap();
+    let (_, home, pid) = Personas::new(&main_home, &me)
+        .create("market", None, None, 0)
+        .unwrap();
+    let (p, _rx) = Node::new(NodeConfig {
+        home,
+        identity: pid,
+        policy: AcceptPolicy::Anyone,
+        constant_rate: None,
+        tunnel_port: None,
+    })
+    .unwrap();
+    for addr in ["0.0.0.0:0", "[::]:0", "[::ffff:10.0.0.1]:0", "10.0.0.1:0"] {
+        assert!(p.listen(addr).await.is_err(), "TCP on {addr}");
+        assert!(p.listen_quic(addr).await.is_err(), "QUIC on {addr}");
+    }
+    #[cfg(unix)]
+    assert!(p.standby_socket().is_err());
+    assert!(p.quic_addr().is_none());
+    assert!(p.listen("127.0.0.1:0").await.is_ok());
+    assert!(p.listen_quic("127.0.0.1:0").await.is_ok());
+
+    let main = spawn(&dir, "main").await;
+    assert!(main.node.listen("0.0.0.0:0").await.is_ok());
+}

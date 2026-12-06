@@ -127,32 +127,31 @@ object Threnody {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("personas", Context.MODE_PRIVATE)
 
     /**
-     * Opens a persona's node: sealed with the same Keystore key, listening
-     * on a port of its own (kept, so its invites keep working). No
-     * Bluetooth or discovery: those would show nearby devices who it is.
+     * Opens a persona's node: sealed with the same Keystore key. It doesn't
+     * listen: on this phone's addresses anyone who reached them could learn
+     * its fingerprint and tie it to the main identity (Appendix M), so it
+     * is met at its meeting point, over a link it opens itself. No
+     * Bluetooth or discovery either: those would show nearby devices who
+     * it is.
      */
     @Synchronized
     private fun openPersona(ctx: Context, rec: PersonaRecord): ThrenodyNode {
         personaNodes[rec.id]?.let { return it }
         val n = ThrenodyNode.open(rec.home, KeyVault.passphrase(ctx, rec.home), null)
-        val port = prefs(ctx).getInt("port_${rec.id}", 0)
         applyPrivacyTo(ctx, n)
-        val addr = try { n.listen("0.0.0.0:$port") } catch (_: Exception) { n.listen("0.0.0.0:0") }
         // Settings applied: its scheduled messages may go out now.
         n.startScheduledSending()
-        prefs(ctx).edit().putInt("port_${rec.id}", addr.substringAfterLast(':').toInt()).apply()
+        // The port older versions listened on.
+        prefs(ctx).edit().remove("port_${rec.id}").apply()
         personaNodes[rec.id] = n
         pump(ctx, n, rec.id)
-        say("anonymous identity ${rec.id.take(6)} listening on port ${addr.substringAfterLast(':')}")
+        say("anonymous identity ${rec.id.take(6)} started")
         // The same directories as the main identity, through links of its own.
         Thread {
             try { DirectoryUi.followMain(ctx, n) } catch (e: Exception) { say("! followMain: ${e.message}") }
         }.apply { isDaemon = true }.start()
         return n
     }
-
-    /** The port a persona listens on, for its invites. */
-    fun personaPort(ctx: Context, id: String): Int = prefs(ctx).getInt("port_$id", 0)
 
     /** Makes and starts a new anonymous identity. */
     fun createPersona(ctx: Context, label: String, expiresMs: Long?): PersonaRecord {

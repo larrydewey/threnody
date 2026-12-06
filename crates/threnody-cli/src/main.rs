@@ -1102,12 +1102,11 @@ fn main() -> Result<()> {
                      each would show nearby devices or contacts who you are."
                 );
             }
-            // Not the main identity's port, so the two aren't one service.
-            let listen = if persona && listen == "0.0.0.0:7450" {
-                "0.0.0.0:0".to_owned()
-            } else {
-                listen
-            };
+            // An anonymous identity listens on none of this machine's
+            // addresses: anyone reaching them could learn its fingerprint
+            // and tie it to the main identity there (Appendix M). It is
+            // reached at its meeting point; only loopback may be asked for.
+            let no_listen = no_listen || (persona && listen == "0.0.0.0:7450");
             let control = daemon.then(|| chat::control_path(&home));
             let rt = tokio::runtime::Runtime::new()?;
             let r = rt.block_on(chat::run(chat::Options {

@@ -720,9 +720,16 @@ impl Node {
     /// Makes a UDP socket for the standby network and returns its file
     /// descriptor. The platform binds it to that network (on Android,
     /// `Network.bindSocket`) and then calls [`Node::standby_bound`].
+    /// Not for an anonymous identity, which never accepts sessions on
+    /// this device's addresses (see [`Node::listen`]).
     #[cfg(unix)]
     pub fn standby_socket(&self) -> Result<i32> {
         use std::os::fd::AsRawFd;
+        if self.is_persona() {
+            return Err(NetError::NotAllowed(
+                "an anonymous identity keeps no standby path".into(),
+            ));
+        }
         let sock = crate::quic::bind("[::]:0".parse().map_err(|_| NetError::Closed)?)
             .or_else(|_| crate::quic::bind(SocketAddr::from(([0, 0, 0, 0], 0))))?;
         let fd = sock.as_raw_fd();

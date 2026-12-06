@@ -322,8 +322,11 @@ impl Node {
     }
 
     /// Opens the QUIC endpoint on `addr` (UDP) and accepts sessions over it
-    /// in the background. Bind `[::]:port` for IPv4 and IPv6 together.
+    /// in the background. Bind `[::]:port` for IPv4 and IPv6 together. An
+    /// anonymous identity may listen only on loopback, as for
+    /// [`Node::listen`].
     pub async fn listen_quic(&self, addr: &str) -> Result<SocketAddr> {
+        self.may_listen(addr).await?;
         let addr: SocketAddr = tokio::net::lookup_host(addr)
             .await?
             .next()

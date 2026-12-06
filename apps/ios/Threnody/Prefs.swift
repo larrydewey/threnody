@@ -29,8 +29,8 @@ enum Prefs {
     /// at every relay hop), so speed wins by default.
     static let optIn: Set<String> = [pace]
 
-    /// The port an anonymous identity listens on, kept so its invites
-    /// keep working across launches.
+    /// The port an anonymous identity listened on up to 1.6; cleared, as
+    /// it no longer listens.
     static func portKey(_ persona: String) -> String { "port_\(persona)" }
 
     static var file: URL { Paths.home.appendingPathComponent("ios-settings.plist") }
