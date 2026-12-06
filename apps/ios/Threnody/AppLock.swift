@@ -127,6 +127,7 @@ final class AppLock: ObservableObject {
         status = ""
         retryAt = 0
         notice = false
+        biometricStale = false
     }
 
     /// Checks an entry on the lock screen. The duress PIN looks exactly
