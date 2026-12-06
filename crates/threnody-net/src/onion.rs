@@ -369,6 +369,10 @@ pub(crate) struct OnionState {
     /// Per carrier and meeting cookie: start of the current minute and
     /// meeting EXTENDs in it.
     meet_rate: HashMap<(Carrier, [u8; 16]), (Instant, u32)>,
+    /// Hops that began a deposit (some since finished or gone): what
+    /// [`OnionState::deposit_room`] looks at for every cell, rather than
+    /// every hop.
+    depositing: HashSet<Link>,
 }
 
 /// Counts one more event for `key` in its current minute; false past `max`.
@@ -473,8 +477,9 @@ impl OnionState {
         };
         let carrier = Carrier::of(up, hop.net);
         let (all, here) = self
-            .hops
+            .depositing
             .iter()
+            .filter_map(|l| self.hops.get(l).map(|h| (l, h)))
             .filter(|(_, h)| h.contact == hop.contact)
             .filter_map(|(l, h)| {
                 h.deposit
@@ -1019,6 +1024,12 @@ impl Node {
                             sealed: data[head_len..].to_vec(),
                         });
                     }
+                    // Deposits that finished, or whose hop went, drop out.
+                    let OnionState {
+                        hops, depositing, ..
+                    } = &mut *st;
+                    depositing.retain(|l| hops.get(l).is_some_and(|h| h.deposit.is_some()));
+                    depositing.insert(up);
                     true
                 }
                 _ => false,
