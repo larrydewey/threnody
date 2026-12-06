@@ -684,7 +684,7 @@ pub fn pick(
     // One's own look, here only.
     let own_row = adw::SwitchRow::builder()
         .title("Keep my own look here")
-        .subtitle("The plain background on your devices, whatever the theme. No one else is told.")
+        .subtitle("The plain background in this chat on this computer, whatever the theme. Your other devices and no one else are told.")
         .active(own)
         .build();
     own_row.connect_active_notify(move |r| set_own(r.is_active()));

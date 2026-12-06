@@ -1486,50 +1486,11 @@ impl App {
                 }
                 (Some(peer.clone()), None)
             }
-            NodeEvent::GroupMembersChanged {
-                group,
-                added,
-                removed,
-                by,
-            } => {
-                // "Carol was removed by Bob", "Carol left", while the group
-                // is open.
-                if self.showing_group(group)
-                    && let Ok(n) = self.core.node(persona.as_deref())
-                    && let Some(who) = added.iter().chain(removed).next()
-                {
-                    let me = n.device_fingerprint();
-                    let ours: Vec<String> =
-                        n.devices().into_iter().map(|d| d.fingerprint).collect();
-                    let actor = match by.as_deref() {
-                        Some(b) if b == who => Actor::Itself,
-                        Some(b) if b == me => Actor::ThisDevice,
-                        Some(b) if ours.iter().any(|o| o == b) => Actor::Us,
-                        Some(b) => Actor::Other(self.name(persona.as_deref(), b)),
-                        None => Actor::Itself,
-                    };
-                    let who = self.name(persona.as_deref(), who);
-                    if let Some(text) = member_notice(!added.is_empty(), &who, actor) {
-                        self.toast(&text);
-                    }
-                }
-                (Some(group.clone()), None)
-            }
-            NodeEvent::GroupRoleChanged {
-                group,
-                member,
-                role,
-            } => {
-                if self.showing_group(group)
-                    && self
-                        .core
-                        .node(persona.as_deref())
-                        .is_ok_and(|n| n.device_fingerprint() == *member)
-                {
-                    self.toast(role_notice(*role));
-                }
-                (Some(group.clone()), None)
-            }
+            // "Carol was removed by Bob", "You're now an admin": the group's
+            // history notes these (as notices), so reloading the open chat
+            // shows them; a toast as well said it twice.
+            NodeEvent::GroupMembersChanged { group, .. }
+            | NodeEvent::GroupRoleChanged { group, .. } => (Some(group.clone()), None),
             NodeEvent::GroupChangeFailed { group, reason } => {
                 let name = self.title_of(persona.as_deref(), group);
                 self.toast(&format!("Couldn't apply your change to {name}: {reason}"));
@@ -1790,14 +1751,6 @@ impl App {
             }
         }
         self.refresh_soon();
-    }
-
-    /// Whether the open chat is `group`.
-    fn showing_group(&self, group: &str) -> bool {
-        self.chat
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| matches!(&c.chat().target, Target::Group(g) if g == group))
     }
 
     /// A scheduled message to `about` (a contact's device, or a group)
@@ -3310,7 +3263,7 @@ impl App {
             &privacy,
             settings::COVER,
             "Cover traffic",
-            "Each session sends a padded frame every 2 s (10 s on metered networks), so traffic doesn't show when you send",
+            "Each session sends a padded frame every 2 s (10 s on metered networks), so an observer can't tell when you're idle. With \u{201c}Hide when I send\u{201d}, not when you send either",
         );
         toggle(
             &privacy,
@@ -4866,41 +4819,6 @@ impl Tab {
     }
 }
 
-/// Who made a membership change, as its notice names them.
-#[derive(Debug, PartialEq)]
-enum Actor {
-    /// The member itself (it joined or left), or no one said.
-    Itself,
-    /// This device: the screen already shows it.
-    ThisDevice,
-    /// Another of our devices.
-    Us,
-    Other(String),
-}
-
-/// "Carol was removed by Bob", "Carol left", "You removed Carol"; nothing
-/// for a change made on this device.
-fn member_notice(added: bool, who: &str, by: Actor) -> Option<String> {
-    Some(match (by, added) {
-        (Actor::ThisDevice, _) => return None,
-        (Actor::Itself, true) => format!("{who} joined"),
-        (Actor::Itself, false) => format!("{who} left"),
-        (Actor::Us, true) => format!("You added {who}"),
-        (Actor::Us, false) => format!("You removed {who}"),
-        (Actor::Other(by), true) => format!("{who} was added by {by}"),
-        (Actor::Other(by), false) => format!("{who} was removed by {by}"),
-    })
-}
-
-/// When this device's role changes (`role`: 0 owner, 1 admin, 2 member).
-fn role_notice(role: u8) -> &'static str {
-    match role {
-        0 => "You are now an owner",
-        1 => "You are now an admin",
-        _ => "You are now a member",
-    }
-}
-
 /// The day a credential expires at the end of (days since 1970, UTC).
 fn expiry_date(day: u32) -> String {
     glib::DateTime::from_unix_utc(i64::from(day) * 86_400)
@@ -4921,33 +4839,6 @@ fn expiry_note(day: u32) -> String {
             "Valid through {date}. Every proof shows this date, and it isn't the end of a \
              month as most are: it could set your proofs apart from other holders'."
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn membership_notices_name_who_did_it() {
-        assert_eq!(member_notice(false, "Carol", Actor::ThisDevice), None);
-        assert_eq!(
-            member_notice(false, "Carol", Actor::Us).as_deref(),
-            Some("You removed Carol")
-        );
-        assert_eq!(
-            member_notice(false, "Carol", Actor::Other("Bob".into())).as_deref(),
-            Some("Carol was removed by Bob")
-        );
-        assert_eq!(
-            member_notice(false, "Carol", Actor::Itself).as_deref(),
-            Some("Carol left")
-        );
-        assert_eq!(
-            member_notice(true, "Carol", Actor::Other("Bob".into())).as_deref(),
-            Some("Carol was added by Bob")
-        );
-        assert_eq!(role_notice(1), "You are now an admin");
     }
 }
 
