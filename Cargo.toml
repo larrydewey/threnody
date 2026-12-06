@@ -43,7 +43,7 @@ socket2 = { version = "0.6", features = ["all"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 rpassword = "7"
 # BBS signatures with blind issuance and per-verifier pseudonyms (IETF CFRG drafts).
-zkryptium = { version = "0.7.1", default-features = false, features = ["bbsplus_nym"] }
+zkryptium = { version = "0.9.0", default-features = false, features = ["bbsplus_nym"] }
 ml-dsa = { version = "0.1.1", features = ["zeroize"] }
 # Userspace WireGuard (boringtun) for Android/iOS/unprivileged
 boringtun = "0.7.1"

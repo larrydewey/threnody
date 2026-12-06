@@ -6,7 +6,7 @@ An issuer vouches for attributes of someone, such as "member of the hackspace" o
 
 ## Primitives
 
-- **BBS signatures** on BLS12-381 with SHA-256, following `draft-irtf-cfrg-bbs-signatures`. Blind issuance follows `draft-irtf-cfrg-bbs-blind-signatures`, and pseudonyms follow `draft-irtf-cfrg-bbs-per-verifier-linkability`. The implementation is the `zkryptium` crate (0.7, features `bbsplus_nym`).
+- **BBS signatures** on BLS12-381 with SHA-256, following `draft-irtf-cfrg-bbs-signatures-15`. Blind issuance follows `draft-irtf-cfrg-bbs-blind-signatures-05`, and pseudonyms follow `draft-irtf-cfrg-bbs-per-verifier-linkability-05`. The implementation is the `zkryptium` crate (0.9, features `bbsplus_nym`). Before 2.0.0 it was zkryptium 0.7.1 (drafts -12, -02 and -03); see [Before 2.0.0](#before-200).
 - **ML-DSA-65** (FIPS 204), deterministic, with context strings. It is used beside Ed25519 wherever an issuer signs something that must stay unforgeable against a quantum adversary.
 
 ## Issuer keys
@@ -59,9 +59,11 @@ The receipt makes issuance post-quantum authenticated: a holder never accepts a 
 
 ```
 Presentation = { 0: issuer_id, 1: header, 2: total (attribute count), 3: [* [index, key, value]],
-                 4: proof, 5: pseudonym (48), ? 6: ML-DSA signature }
+                 4: proof, 5: pseudonym (48), ? 6: ML-DSA signature, 7: format (2) }
 proof = ProofGenWithNym(pk, signature, header, ph = binding, context, disclosed indexes)
 ```
+
+The proof is encoded as the blind signatures draft says: an 8-byte length, then the BBS proof. Threnody never commits to an undisclosed attribute, so nothing follows. A presentation without `format` 2 is refused (see [Before 2.0.0](#before-200)).
 
 Field 6 is reserved for an ML-DSA signature over the presentation (context `threnody presentation pq sig`). Threnody never sends one; a verifier that receives one checks it against the issuer key's ML-DSA key and refuses the presentation if it fails.
 
@@ -70,7 +72,7 @@ The verifier checks the following:
 - The issuer key is the one it trusts for this purpose.
 - The header names that issuer and hasn't expired.
 - The disclosed indexes are strictly increasing and below `total`.
-- The proof is exactly `240 + 32·(total − disclosed + 3) + 32` bytes. This check runs before any BBS code sees the bytes.
+- The proof is exactly `8 + 240 + 32·(total − disclosed + 3) + 32` bytes. This check runs before any BBS code sees the bytes.
 - The proof verifies for its own `context` and `binding`.
 
 Everything else (the hidden attributes, the link secret, the signature) stays hidden.
@@ -83,6 +85,13 @@ Every presentation carries `pseudonym = Nym(nym_secret, context)`. It is the sam
 
 - **Between peers**, `context = "threnody peer nym v1" || verifier identity`. A verifier recognises a returning credential, and no two verifiers can link what they saw.
 - **For relay tokens**, the context is a relay, a day and a slot (Appendix P). This is what lets a relay rate-limit a credential without identifying it.
+
+## Before 2.0.0
+
+Threnody before 2.0.0 used zkryptium 0.7.1. Its verifier accepted a forged proof (one with `Abar` and `Bbar` the identity point) for any disclosed attributes. Anyone who knew an issuer key could present attributes it never issued, or pay relays with tokens no directory issued. zkryptium 0.9 refuses such proofs, and 2.0.0 uses it.
+
+- **Unchanged.** Issuer keys and their ids, commitments, blind signatures, pseudonym secrets and pseudonyms are the same bytes as before. Credentials and pinned issuers kept from before 2.0.0 still work, and a verifier sees the same pseudonym for a credential as it did. Issuance works between 1.x and 2.0 nodes either way.
+- **Changed.** Proofs follow the newer drafts and verify only under the same ones. A 2.0 node refuses a presentation without `format` 2 ("presentation from Threnody before 2.0"). A 1.x node refuses a 2.0 presentation, as its proof is 8 bytes longer than it expects. Either way the verifier's user sees the proof fail; nothing is accepted by mistake. Relay tokens are presentations too (Appendix P).
 
 ## Peer protocol
 
@@ -104,4 +113,4 @@ op: 1 offer, 2 request, 3 issued, 4 decline, 5 ask, 6 proof
 - **Post-quantum.** Issuer keys, issuance receipts and the sessions credentials travel in are post-quantum (X-Wing and ML-DSA). BBS proofs are not. An adversary able to break discrete logarithms in BLS12-381 could forge a presentation. Unlinkability is perfect, so recorded presentations stay unlinkable even then. There is no standardised post-quantum anonymous credential to use instead.
 - **Sharing.** A holder can't hand a presentation to someone else (it is bound to the session). It could still share its whole credential and secrets, as with any bearer credential.
 - **Issuers know what they issued**, and to whom. They can't recognise its presentations, provided every holder has the same key and expiry from them. A holder sees only the key it was offered, so an issuer could still make up a second generation-0 key for one holder without that holder noticing; any verifier that has seen the other key refuses that holder's presentations, which exposes it. An issuer could also give one holder an unusual expiry, which the holder's app shows with the offer.
-- **Not audited.** `zkryptium` follows IETF drafts and has not been audited. Threnody checks every size before passing network bytes to it, and contains any panic it raises as a failed verification. The mutation tests (`robustness.rs`) and the `credential` fuzz target exercise these paths.
+- **Not audited.** `zkryptium` follows IETF drafts and has not been audited. Releases before 0.9 accepted forged proofs (see [Before 2.0.0](#before-200)). Threnody checks every size before passing network bytes to it, and contains any panic it raises as a failed verification. The mutation tests (`robustness.rs`) and the `credential` fuzz target exercise these paths.

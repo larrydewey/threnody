@@ -16,7 +16,7 @@ cargo +nightly fuzz run call           # call signalling (CallMsg, GroupCallMsg)
 cargo +nightly fuzz run link_preview   # links found in message text, and link-preview cards checked against them (Appendix C)
 ```
 
-`fuzz/` is its own Cargo workspace with its own committed `Cargo.lock`: the main `Cargo.lock` plus `libfuzzer-sys` and `arbitrary`. Keep it. zkryptium 0.7.1 is yanked on crates.io and cargo resolves a yanked version only from a lockfile, so without it no target builds. When the main lockfile changes a shared dependency, update this one to match.
+`fuzz/` is its own Cargo workspace with its own committed `Cargo.lock`: the main `Cargo.lock` plus `libfuzzer-sys` and `arbitrary`. Keep it, so the targets build the same dependency versions as the code they test, and the fuzz job resolves nothing new. When the main lockfile changes a shared dependency, update this one to match.
 
 `.github/workflows/fuzz.yml` runs every target for 300 seconds each on Mondays and on demand (`workflow_dispatch` takes the seconds per target). Its matrix lists the same targets as `fuzz/Cargo.toml`; add a new target to both.
 

@@ -23,17 +23,20 @@
 //! Issued      = { 0: header, 1: [* attribute], 2: signature (80),
 //!                 3: nym_entropy (32), 4: receipt (ML-DSA) }
 //! Presentation= { 0: issuer_id, 1: header, 2: total, 3: [* [index, key, value]],
-//!                 4: proof, 5: pseudonym (48) }
+//!                 4: proof, 5: pseudonym (48), 7: format (2) }
 //! ```
 
 use const_cbor::Decoder;
 use zeroize::Zeroizing;
-use zkryptium::bbsplus::commitment::BlindFactor;
+use zkryptium::bbsplus::commitment::{BlindFactor, Message};
 use zkryptium::bbsplus::keys::{BBSplusPublicKey, BBSplusSecretKey};
-use zkryptium::bbsplus::pseudonym::{BBSplusPseudonym, PseudonymSecret};
+use zkryptium::bbsplus::proof::{BlindProofGenInput, BlindProofVerifyInput, Disclosure};
+use zkryptium::bbsplus::pseudonym::{
+    BBSplusPseudonym, PseudonymSecret, VerifyFinalizeWithNymInput,
+};
 use zkryptium::keys::pair::KeyPair;
 use zkryptium::schemes::algorithms::{BBSplus, BbsBls12381Sha256, Scheme};
-use zkryptium::schemes::generics::{BlindSignature, Commitment, PoKSignature};
+use zkryptium::schemes::generics::{BlindPoKSignature, BlindSignature, Commitment};
 
 use crate::cbor::{self, finish, fixed_bytes, read_map, required};
 use crate::crypto::kdf::{derive, label};
@@ -57,6 +60,10 @@ const PQ_CTX_RECEIPT: &[u8] = b"threnody credential receipt";
 const PQ_CTX_DIRECTORY: &[u8] = b"threnody directory";
 /// One pseudonym secret per credential.
 const NYMS: usize = 1;
+/// The format of presentations' proofs (field 7). Threnody before 2.0
+/// sent none: its proofs follow older drafts (zkryptium 0.7, whose
+/// verifier also accepted forged proofs) and no longer verify.
+const PRESENTATION_FORMAT: u64 = 2;
 
 /// The schema of the anonymous tokens that volunteer relays accept.
 pub const RELAY_SCHEMA: &str = "threnody/relay-access/1";
@@ -67,11 +74,11 @@ fn bbs_err(_: zkryptium::errors::Error) -> Error {
     Error::BadSignature
 }
 
-/// Runs a `zkryptium` call on bytes that may come from the network. Its
-/// parsers index and subtract without checking (an IETF-draft
-/// implementation), so sizes are checked before every call; this also
-/// turns any panic that remains into a verification failure rather than a
-/// crash a peer could trigger.
+/// Runs a `zkryptium` call on bytes that may come from the network. It
+/// implements IETF drafts, is not audited, and its parsers panicked on
+/// crafted input before 0.9, so sizes are checked before every call; this
+/// also turns any panic that remains into a verification failure rather
+/// than a crash a peer could trigger.
 fn guarded<T>(f: impl FnOnce() -> core::result::Result<T, zkryptium::errors::Error>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| Error::BadSignature)?
@@ -83,11 +90,12 @@ fn guarded<T>(f: impl FnOnce() -> core::result::Result<T, zkryptium::errors::Err
 pub const COMMITMENT_LEN: usize = 176;
 
 /// The exact length of a proof over `total` attributes with `disclosed` of
-/// them shown: 3 points, 3 scalars, one response per hidden value (the
-/// hidden attributes, the holder's secret, its pseudonym secret and the
-/// blinding factor), and the challenge.
+/// them shown: the length of the BBS proof that follows (8 bytes), then 3
+/// points, 3 scalars, one response per hidden value (the hidden attributes,
+/// the holder's secret, its pseudonym secret and the blinding factor), and
+/// the challenge. No commitments follow: nothing is committed-disclosed.
 fn proof_len(total: usize, disclosed: usize) -> usize {
-    3 * 48 + 3 * 32 + 32 * (total - disclosed + 3) + 32
+    8 + 3 * 48 + 3 * 32 + 32 * (total - disclosed + 3) + 32
 }
 
 /// Days since the Unix epoch, the unit of credential expiry and relay epochs.
@@ -267,9 +275,11 @@ impl Issuer {
             label::ISSUER_MLDSA_KEY,
             &[&seed[..], &gen_bytes],
         ));
-        let pair = KeyPair::<Bbs>::generate(&ikm[..], None, None).map_err(|_| Error::InvalidKey)?;
+        let (bbs_secret, bbs_key) = KeyPair::<Bbs>::generate(&ikm[..], None, None)
+            .map_err(|_| Error::InvalidKey)?
+            .into_parts();
         let pq = PqSigner::from_seed(&pq_seed);
-        let bbs_public = pair.public_key().to_bytes();
+        let bbs_public = bbs_key.to_bytes();
         let pq_public = pq.public();
         let msg = key_parts(&identity.public(), generation, &bbs_public, &pq_public);
         let key = IssuerKey {
@@ -282,9 +292,8 @@ impl Issuer {
         };
         Ok(Self {
             identity: Identity::from_seed(&seed),
-            bbs_secret: BBSplusSecretKey::from_bytes(&pair.private_key().to_bytes())
-                .map_err(|_| Error::InvalidKey)?,
-            bbs_public: pair.public_key().clone(),
+            bbs_secret,
+            bbs_public: bbs_key,
             pq,
             key,
         })
@@ -332,7 +341,7 @@ impl Issuer {
                 NYMS,
                 Some(&header),
                 &entropy,
-                Some(&messages),
+                Some(&bbs_messages(&messages)),
             )
         })
         .map_err(|_| Error::Malformed("credential request"))?;
@@ -368,6 +377,30 @@ fn attribute_message(k: &str, v: &str) -> Result<Vec<u8>> {
         e.array_len(2)?.str(k)?.str(v)?;
         Ok(())
     })
+}
+
+/// BBS messages are hashed to scalars (the drafts' `HASH` flag), as they
+/// always were: credentials issued before 2.0 still verify.
+fn bbs_messages(messages: &[Vec<u8>]) -> Vec<Message> {
+    messages.iter().cloned().map(Message::hash).collect()
+}
+
+/// Which of `total` attributes a proof shows: those at `indexes`.
+fn disclosures(total: usize, indexes: &[usize]) -> Vec<Disclosure> {
+    (0..total)
+        .map(|i| {
+            if indexes.contains(&i) {
+                Disclosure::Disclose
+            } else {
+                Disclosure::Hide
+            }
+        })
+        .collect()
+}
+
+/// The one message the holder commits to: its link secret.
+fn link_message(link_secret: &[u8; 32]) -> [Message; 1] {
+    [Message::hash(link_secret.to_vec())]
 }
 
 fn receipt_digest(
@@ -450,9 +483,11 @@ impl Request {
     pub fn new() -> Result<Self> {
         let link_secret = Zeroizing::new(random_bytes::<32>());
         let nym = PseudonymSecret::random();
-        let (commitment, blind) =
-            Commitment::<Bbs>::commit_with_nym(Some(&[link_secret.to_vec()]), vec![nym.clone()])
-                .map_err(|_| Error::Malformed("credential commitment"))?;
+        let (commitment, blind) = Commitment::<Bbs>::commit_with_nym(
+            Some(&link_message(&link_secret)),
+            vec![nym.clone()],
+        )
+        .map_err(|_| Error::Malformed("credential commitment"))?;
         debug_assert_eq!(commitment.to_bytes().len(), COMMITMENT_LEN);
         Ok(Self {
             link_secret,
@@ -491,12 +526,14 @@ impl Request {
         let secrets = guarded(|| {
             sig.verify_finalize_with_nym(
                 &pk,
-                Some(&issued.header),
-                Some(&messages),
-                Some(&[self.link_secret.to_vec()]),
                 vec![nym],
-                Some(&entropy),
-                Some(&blind),
+                VerifyFinalizeWithNymInput {
+                    header: Some(&issued.header),
+                    messages: &bbs_messages(&messages),
+                    blind_messages: &link_message(&self.link_secret),
+                    signer_nym_entropy: Some(&entropy),
+                    secret_prover_blind: Some(&blind),
+                },
             )
         })?;
         let nym_secret = secrets.first().ok_or(Error::BadSignature)?.to_bytes();
@@ -624,7 +661,7 @@ impl Credential {
         context: &[u8],
         binding: &[u8],
     ) -> Result<Presentation> {
-        let messages = attribute_messages(&self.attributes)?;
+        let messages = bbs_messages(&attribute_messages(&self.attributes)?);
         let indexes: Vec<usize> = self
             .attributes
             .iter()
@@ -632,23 +669,26 @@ impl Credential {
             .filter(|(_, (k, _))| disclose.contains(&k.as_str()))
             .map(|(i, _)| i)
             .collect();
+        let shown = disclosures(self.attributes.len(), &indexes);
         let pk =
             BBSplusPublicKey::from_bytes(&self.key.bbs_public).map_err(|_| Error::InvalidKey)?;
         let nym = PseudonymSecret::from_bytes(&self.nym_secret).map_err(bbs_err)?;
         let blind = BlindFactor::from_bytes(&self.blind).map_err(bbs_err)?;
-        let (proof, pseudonym) = guarded(|| {
-            PoKSignature::<Bbs>::proof_gen_with_nym(
+        let (proof, pseudonym, _) = guarded(|| {
+            BlindPoKSignature::<Bbs>::proof_gen_with_nym(
                 &pk,
                 &self.signature,
-                Some(&self.header_bytes),
-                Some(binding),
-                &vec![nym],
+                &[nym],
                 context,
-                Some(&messages),
-                Some(&[self.link_secret.to_vec()]),
-                Some(&indexes),
-                Some(&[]),
-                Some(&blind),
+                BlindProofGenInput {
+                    header: Some(&self.header_bytes),
+                    ph: Some(binding),
+                    issuer_messages: &messages,
+                    blind_messages: &link_message(&self.link_secret),
+                    issuer_message_disclosures: &shown,
+                    blind_message_disclosures: &[Disclosure::Hide],
+                    secret_prover_blind: Some(&blind),
+                },
             )
         })?;
         let pseudonym: [u8; PSEUDONYM_LEN] = pseudonym
@@ -790,11 +830,13 @@ impl Presentation {
             .map(|(_, k, v)| (k.clone(), v.clone()))
             .collect();
         check_profile(&attributes)?;
-        let messages: Vec<Vec<u8>> = self
-            .disclosed
-            .iter()
-            .map(|(_, k, v)| attribute_message(k, v))
-            .collect::<Result<_>>()?;
+        let messages = bbs_messages(
+            &self
+                .disclosed
+                .iter()
+                .map(|(_, k, v)| attribute_message(k, v))
+                .collect::<Result<Vec<_>>>()?,
+        );
         let indexes: Vec<usize> = self
             .disclosed
             .iter()
@@ -803,22 +845,25 @@ impl Presentation {
         if self.proof.len() != proof_len(total, indexes.len()) {
             return Err(Error::Malformed("proof length"));
         }
+        // The attributes, then the link secret, which is never shown.
+        let mut shown = disclosures(total, &indexes);
+        shown.push(Disclosure::Hide);
         let pk = BBSplusPublicKey::from_bytes(&key.bbs_public).map_err(|_| Error::InvalidKey)?;
         guarded(|| {
-            let proof = PoKSignature::<Bbs>::from_bytes(&self.proof)?;
+            let proof = BlindPoKSignature::<Bbs>::from_bytes(&self.proof, 0)?;
             let nym = BBSplusPseudonym::from_bytes(&self.pseudonym)?;
             proof.proof_verify_with_nym(
                 &pk,
-                Some(&self.header),
-                Some(binding),
                 &nym,
                 context,
                 NYMS,
-                Some(total),
-                Some(&messages),
-                Some(&[]),
-                Some(&indexes),
-                Some(&[]),
+                BlindProofVerifyInput {
+                    header: Some(&self.header),
+                    ph: Some(binding),
+                    issuer_known_messages_no: total,
+                    disclosed_messages: &messages,
+                    message_disclosures: &shown,
+                },
             )
         })?;
 
@@ -856,7 +901,7 @@ impl Presentation {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         cbor::to_vec(1024 + self.proof.len(), |e| {
-            let map_len = 6 + usize::from(self.pq_signature.is_some());
+            let map_len = 7 + usize::from(self.pq_signature.is_some());
             e.map_len(map_len)?;
             e.u8(0)?.bytes(&self.issuer)?;
             e.u8(1)?.bytes(&self.header)?;
@@ -870,14 +915,15 @@ impl Presentation {
             if let Some(sig) = &self.pq_signature {
                 e.u8(6)?.bytes(sig)?;
             }
+            e.u8(7)?.u64(PRESENTATION_FORMAT)?;
             Ok(())
         })
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
         let mut dec = Decoder::new(b);
-        let (mut is, mut h, mut t, mut dis, mut p, mut n, mut pq) =
-            (None, None, None, None, None, None, None);
+        let (mut is, mut h, mut t, mut dis, mut p, mut n, mut pq, mut format) =
+            (None, None, None, None, None, None, None, None);
         read_map(&mut dec, |k, d| {
             match k {
                 0 => is = Some(fixed_bytes::<32>(d)?),
@@ -919,11 +965,17 @@ impl Presentation {
                     }
                     pq = Some(b.to_vec());
                 }
+                7 => format = Some(d.u64()?),
                 _ => return Ok(false),
             }
             Ok(true)
         })?;
         finish(&dec)?;
+        match format {
+            Some(PRESENTATION_FORMAT) => {}
+            None => return Err(Error::Malformed("presentation from Threnody before 2.0")),
+            Some(other) => return Err(Error::UnsupportedVersion(other)),
+        }
         Ok(Self {
             issuer: required(is, "issuer id")?,
             header: required(h, "header")?,
@@ -1605,5 +1657,147 @@ mod tests {
             assert_eq!(CredMsg::decode(&m.encode().unwrap()).unwrap(), m);
         }
         assert!(CredMsg::decode(&[0xa0]).is_err());
+    }
+
+    // Made by Threnody 1.x (zkryptium 0.7.1): a credential issued by the
+    // generation-0 key of `Identity::from_seed(&[0x11; 32])` on `attrs()`,
+    // schema "example/member/1", expiring on day 99 999; its presentation
+    // of "over18" to `Identity::from_seed(&[0x22; 32])`, bound to
+    // `presentation_binding(b"session", &[9; 32])`; and a relay token for
+    // `Identity::from_seed(&[0x33; 32])`, epoch 20 000, slot 0, e_pub [5; 64].
+    const V1_SIGNATURE: &str = "\
+        a25ae3741967b8480f56613f865cc15640b88a241fe6c7a3c0abfeeb7e30621bb0112f96f82daaa3feecd771\
+        d63b82e64f782b68587df9634f43ae12f6d8036c4ddd6fd8578c71630d492ae396aaec59";
+    const V1_LINK_SECRET: &str = "\
+        d3af5b9c3f98681209dbe496dc0b6f54918e7c460b943c1eaa4ffa76bd5cb0ef";
+    const V1_NYM_SECRET: &str = "\
+        3a63fe36d36c27dac4d7ac51dfb955caca7d58eee66a0fab76b66d030d90ba1b";
+    const V1_BLIND: &str = "\
+        70754d048a5bafb1d6cb1c5f47882ba6513d7fd6ed7aa0f7820b61aea99c7d4d";
+    const V1_PRESENTATION: &str = "\
+        a600582040fa8e92eace97310b1a1a42087394dbb41f774d0c20d6a4e5854800294fa94501583ea400010158\
+        2040fa8e92eace97310b1a1a42087394dbb41f774d0c20d6a4e5854800294fa94502706578616d706c652f6d\
+        656d6265722f31031a0001869f020303818302666f766572313863796573045901b0871c1871344948a33c81\
+        f793ebe2d95dec0ffc071bde6f1bfa8f02341407998207c83859302a37e1b49883ea9f0ae89daaa989412d24\
+        492c7beb2d42dd16982835bb51d845cffb02aa6e2a3c3c4f084f32e093c7f9e45f968fe955b860aab23a8dd0\
+        095b0d601590e17f4cc6e548bfbba53038a261ed41fa721ee3eee7bd1a1b2123ded4e63be067982ad8e4826f\
+        b85b430eda8cf13ed3a0ad2d26cf497845bb7477140beb5f6544c5c9541452ec243671a79f370dc801470916\
+        b1cbb71a2a8789136e6d4e62ba2b1cb14bcb06100a3e0aa85aab3062aae38a941472415be7da5be57c0ea61c\
+        9a9918c1fde247499b6b4b898feb25152ad63b85a1e337b949e274e74804ad5e513e85c8f3450c948c2750a7\
+        21c9193f97614e26da87c850e9801638c3ff9088dd0679a8513ed4011e556c864c82f66ff7d643b6c994f230\
+        ed97bffff639027f6ab0f74f660e09a993a323f16c231418320a6d190afe1b46e894a6ea27705048841e757c\
+        bc2389754ed9643740d1b768d742c8dcb6fc19acec10b3e7adeb62a4eb4f03815bf509278a1a562ee67c0d66\
+        99e9a179f69398036506562f4d94fc85e9ac4bdfcd7f5f5a549305583080d839644cd682183f0556770aa088\
+        2715f7276875c0279de96f99089912983e3910add76fb7c24b73ae9d2ed4111b7a";
+    const V1_RELAY_TOKEN: &str = "\
+        a300194e20010002590215a600582040fa8e92eace97310b1a1a42087394dbb41f774d0c20d6a4e585480029\
+        4fa945015843a4000101582040fa8e92eace97310b1a1a42087394dbb41f774d0c20d6a4e5854800294fa945\
+        0277746872656e6f64792f72656c61792d6163636573732f3103194e20020003800459017088f217388760ed\
+        bbd1d3725338b2c96e84691051b1f34f23d14ae95720d6428cf349f67941000dc2fe87a7ea2f0353f2a76c82\
+        d30dd0cac0046a61fd370ffe45ac0fc5d74a5f138ab212ee5ce059ab5e78de8b3327b77d130042acb5567468\
+        3187a93075605d6b80adeddcfc23f6a6f56685be889f9ca22f61e0f3d10e47a5cce6da4435cb6f7999a17469\
+        01cbfb0b4b3a56eecf63a35498718b46bc493d58b882ab94e07c3079e4587b1434d6a1973b0c3813cbab50e4\
+        1199455c44945326957589d7ded61bc628248f5e316831f0fe03e3cdb19e171c2c19d5ec384d126d2dcfdfce\
+        49d262ceb52e2d48cd4d65557e07801e91796ece9319ce5bbb94d0f6a8820b95e5c62e5fe2d36326ed1a01eb\
+        a63cfb7f87b85ca99a2fa388e42c1a5268fb8c2c62d39b363971516e3fd0e2e7425f157f743e6901f29df0a3\
+        3f66c0e36404d7ff8b5f24481f3f5e68b5c8ab120468201ab1ea2132df4d162553c2c72751337f9f191cdf68\
+        6fa83af2a2fc6b28cc055830a1a6c569c6f14c285aeb4c241c97938d9935e358e065bbf5b1336f6d60c8c04b\
+        8657d6877442ad619d6da332fedae7ca";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn v1_issuer() -> Issuer {
+        Issuer::new(&Identity::from_seed(&[0x11; 32]), 0).unwrap()
+    }
+
+    #[test]
+    fn credentials_held_from_before_2_0_still_present() {
+        // Keys, signatures and pseudonym secrets didn't change: a credential
+        // stored by 1.x proves in the new format, and a verifier sees the
+        // pseudonym it saw before.
+        let issuer = v1_issuer();
+        let header = Header {
+            issuer: issuer.key().id(),
+            schema: "example/member/1".into(),
+            expires_day: 99_999,
+        };
+        let held = Credential {
+            key: issuer.key().clone(),
+            header_bytes: header.encode().unwrap(),
+            header,
+            attributes: attrs(),
+            signature: unhex(V1_SIGNATURE).try_into().unwrap(),
+            link_secret: Zeroizing::new(unhex(V1_LINK_SECRET).try_into().unwrap()),
+            nym_secret: Zeroizing::new(unhex(V1_NYM_SECRET).try_into().unwrap()),
+            blind: Zeroizing::new(unhex(V1_BLIND).try_into().unwrap()),
+            receipt: Vec::new(),
+        };
+        let cred = Credential::decode(&held.encode().unwrap()).unwrap();
+        let ctx = peer_context(&Identity::from_seed(&[0x22; 32]).public());
+        let binding = presentation_binding(b"session", &[9; 32]);
+        let p = cred.present(&["over18"], &ctx, &binding).unwrap();
+        let p = Presentation::decode(&p.encode().unwrap()).unwrap();
+        let v = p
+            .verify(issuer.key(), &ctx, &binding, crate::now_ms())
+            .unwrap();
+        assert_eq!(v.attributes, vec![("over18".to_owned(), "yes".to_owned())]);
+        // The 1.x presentation's pseudonym (field 5) is the same.
+        let old = unhex(V1_PRESENTATION);
+        let at = old
+            .windows(3)
+            .position(|w| w == [0x05, 0x58, PSEUDONYM_LEN as u8])
+            .unwrap();
+        assert_eq!(p.pseudonym[..], old[at + 3..at + 3 + PSEUDONYM_LEN]);
+    }
+
+    #[test]
+    fn presentations_from_before_2_0_are_refused() {
+        let issuer = v1_issuer();
+        let ctx = peer_context(&Identity::from_seed(&[0x22; 32]).public());
+        let binding = presentation_binding(b"session", &[9; 32]);
+        let now = crate::now_ms();
+        let old = unhex(V1_PRESENTATION);
+        assert!(matches!(
+            Presentation::decode(&old),
+            Err(Error::Malformed("presentation from Threnody before 2.0"))
+        ));
+        assert!(matches!(
+            RelayToken::decode(&unhex(V1_RELAY_TOKEN)),
+            Err(Error::Malformed("presentation from Threnody before 2.0"))
+        ));
+        // Marked as the new format, its proof has the old length...
+        let mut marked = old.clone();
+        marked[0] += 1;
+        marked.extend_from_slice(&[0x07, PRESENTATION_FORMAT as u8]);
+        let mut p = Presentation::decode(&marked).unwrap();
+        assert!(matches!(
+            p.verify(issuer.key(), &ctx, &binding, now),
+            Err(Error::Malformed("proof length"))
+        ));
+        // ...and given the new length prefix it still doesn't verify.
+        let mut prefixed = (p.proof.len() as u64).to_be_bytes().to_vec();
+        prefixed.extend_from_slice(&p.proof);
+        p.proof = prefixed;
+        assert!(p.verify(issuer.key(), &ctx, &binding, now).is_err());
+    }
+
+    #[test]
+    fn presentation_format_is_checked() {
+        let issuer = Issuer::new(&Identity::generate(), 0).unwrap();
+        let cred = issued(&issuer, "example/member/1", &attrs());
+        let p = cred.present(&[], b"ctx", &[0; 32]).unwrap();
+        let mut b = p.encode().unwrap();
+        // The format is the last field.
+        assert_eq!(b[b.len() - 2..], [0x07, 0x02]);
+        *b.last_mut().unwrap() = 3;
+        assert!(matches!(
+            Presentation::decode(&b),
+            Err(Error::UnsupportedVersion(3))
+        ));
     }
 }

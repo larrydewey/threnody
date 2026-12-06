@@ -3,14 +3,14 @@
 [advisories]
 ignore = [
     # crypto-bigint 0.5.5: timing variability in operations meant to be
-    # constant time. It comes in through zkryptium -> bls12_381_plus 0.8 ->
-    # elliptic-curve 0.13, and no release of either moves off it yet
-    # (zkryptium 0.8 still uses bls12_381_plus 0.8). bls12_381_plus does its
-    # field and scalar arithmetic itself and uses crypto-bigint only for the
-    # group order constant and word/byte conversions; zkryptium uses
-    # elliptic-curve only for hash-to-curve message expansion and group
-    # traits. No secret arithmetic runs through crypto-bigint. Drop this
-    # once zkryptium moves to a fixed crypto-bigint (>= 0.7.6).
+    # constant time. Since zkryptium 0.9 (on crypto-bigint 0.7.11) it comes
+    # in only through elliptic-curve 0.13 under p256, p384 and k256, which
+    # openmls_rust_crypto 0.6 and hpke-rs-rust-crypto 0.7 pull in for the
+    # MLS ciphersuites on NIST curves and secp256k1. Threnody's groups use
+    # only MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 and refuse key
+    # packages and groups of any other ciphersuite (threnody-groups), so
+    # none of that curve arithmetic ever runs. Drop this once openmls moves
+    # to elliptic-curve 0.14 (crypto-bigint >= 0.7.6).
     "RUSTSEC-2026-0387",
     # libsqlite3-sys 0.35.0 (bundled SQLite CVE-2026-119375): it is in
     # Cargo.lock only because openmls 0.9 has an optional dependency on
