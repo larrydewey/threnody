@@ -1,0 +1,6 @@
+- Security release after a full review: safer link previews, pictures and videos from others, meeting points, mailboxes, groups and credentials.
+- Bluetooth now works on Android 10 and 11.
+- A warning when an account's device history forks.
+- Removing a device from your account now removes it from your groups too.
+- Secret and view-once cards no longer go to your other devices.
+- Messages aren't marked read behind the app lock.

@@ -2,7 +2,7 @@
 
 **Version:** 1.0 (wire protocol major version 1, minor version 0; see [Appendix C](docs/appendix-c-wire-format.md))  
 **Date:** 2026-12-06 (first issued 2026-10-03)  
-**Status:** Formal Design Specification (Closed). Implemented by the Rust reference implementation, release 1.6.1; where it does not yet do what this document asks, the text says so.  
+**Status:** Formal Design Specification (Closed). Implemented by the Rust reference implementation, release 2.0.0; where it does not yet do what this document asks, the text says so.  
 **License:** This specification is released under the Apache License 2.0.  
 **Copyright:** Public domain dedication of the protocol design intent; implementations remain under their own licenses.
 
