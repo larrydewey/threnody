@@ -3,14 +3,12 @@ package org.threnody.app
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -68,25 +66,58 @@ object Themes {
         }
     }
 
-    /** A photo behind the messages: cropped to fill, and dimmed so text reads. */
-    private fun photo(ctx: Context, data: ByteArray): Drawable? {
-        val bmp = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return null
-        val pic = object : BitmapDrawable(ctx.resources, bmp) {
-            override fun draw(canvas: Canvas) {
-                val b = bounds
-                val scale = maxOf(b.width().toFloat() / bmp.width, b.height().toFloat() / bmp.height)
-                val w = bmp.width * scale
-                val h = bmp.height * scale
-                canvas.save()
-                canvas.clipRect(b)
-                canvas.translate(b.left + (b.width() - w) / 2, b.top + (b.height() - h) / 2)
-                canvas.scale(scale, scale)
-                canvas.drawBitmap(bmp, 0f, 0f, paint)
-                canvas.restore()
+    /**
+     * A photo behind the messages: cropped to fill, and dimmed so text
+     * reads. Decoded off the main thread, at most the screen's size, and
+     * only if its header allows ([Pictures]); until then, or if it can't
+     * be shown, only the dimming.
+     */
+    private fun photo(ctx: Context, data: ByteArray): Drawable {
+        val m = ctx.resources.displayMetrics
+        val side = maxOf(m.widthPixels, m.heightPixels).coerceIn(1, 2560)
+        val scrim = ColorDrawable(if (ctx.isNight) 0x99000000.toInt() else 0x66FFFFFF)
+        return LayerDrawable(arrayOf(PhotoDrawable(data, side), scrim))
+    }
+
+    /** A picture drawn to fill its bounds, cropped, once [Pictures] has decoded it. */
+    private class PhotoDrawable(data: ByteArray, side: Int) : Drawable() {
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private var bmp: Bitmap? = null
+
+        init {
+            // At once if decoded before; otherwise drawn when it is.
+            Pictures.get(data, side, Pictures.BACKGROUND) { b ->
+                if (b != null) {
+                    bmp = b
+                    invalidateSelf()
+                }
             }
         }
-        val scrim = ColorDrawable(if (ctx.isNight) 0x99000000.toInt() else 0x66FFFFFF)
-        return LayerDrawable(arrayOf(pic, scrim))
+
+        override fun draw(canvas: Canvas) {
+            val p = bmp ?: return
+            val b = bounds
+            val scale = maxOf(b.width().toFloat() / p.width, b.height().toFloat() / p.height)
+            val w = p.width * scale
+            val h = p.height * scale
+            canvas.save()
+            canvas.clipRect(b)
+            canvas.translate(b.left + (b.width() - w) / 2, b.top + (b.height() - h) / 2)
+            canvas.scale(scale, scale)
+            canvas.drawBitmap(p, 0f, 0f, paint)
+            canvas.restore()
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+        }
+
+        override fun setColorFilter(cf: ColorFilter?) {
+            paint.colorFilter = cf
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity() = PixelFormat.TRANSLUCENT
     }
 
     /** The chat's accent, or null for the app's own. */
@@ -98,8 +129,15 @@ object Themes {
         return if (light > 160) 0xFF1B1B1F.toInt() else Color.WHITE
     }
 
-    /** Shows a group's picture on `a` (emoji on its colour, or the photo); false if it has none. */
+    /**
+     * Shows a group's picture on `a` (emoji on its colour, or the photo);
+     * false if it has none to show yet, and the caller shows its own. A
+     * photo is decoded off the main thread, at the avatar's size and only
+     * if its header allows ([Pictures]), then shown unless `a` was given
+     * another picture meanwhile; after that it is shown at once.
+     */
     fun showPicture(a: Avatar, picture: PictureInfo?): Boolean {
+        a.pictureKey = null
         when (picture) {
             is PictureInfo.Emoji -> {
                 a.text = picture.emoji
@@ -109,14 +147,26 @@ object Themes {
                 }
             }
             is PictureInfo.Photo -> {
-                val bmp = BitmapFactory.decodeByteArray(picture.data, 0, picture.data.size) ?: return false
-                a.text = ""
-                a.background = androidx.core.graphics.drawable.RoundedBitmapDrawableFactory
-                    .create(a.resources, bmp).apply { isCircular = true }
+                val key = Pictures.key(picture.data, a.side)
+                Pictures.cached(key)?.let { setPhoto(a, it); return true }
+                a.pictureKey = key
+                Pictures.get(picture.data, a.side, Pictures.GROUP, key) { bmp ->
+                    if (bmp != null && a.pictureKey == key) {
+                        a.pictureKey = null
+                        setPhoto(a, bmp)
+                    }
+                }
+                return false
             }
             null -> return false
         }
         return true
+    }
+
+    private fun setPhoto(a: Avatar, bmp: Bitmap) {
+        a.text = ""
+        a.background = androidx.core.graphics.drawable.RoundedBitmapDrawableFactory
+            .create(a.resources, bmp).apply { isCircular = true }
     }
 
     /**

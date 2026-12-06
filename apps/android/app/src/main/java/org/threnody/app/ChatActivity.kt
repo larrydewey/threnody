@@ -1715,7 +1715,8 @@ class ChatActivity : Activity() {
         val id = e.id
         Threading.io {
             val b = try {
-                node.offerThumbnail(device, id)?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                // The sender chose it: decoded small, if its header allows.
+                node.offerThumbnail(device, id)?.let { Pictures.decode(it, OFFER_THUMB_SIDE, Pictures.PREVIEW) }
             } catch (_: Exception) {
                 null
             }
@@ -4131,6 +4132,8 @@ class ChatActivity : Activity() {
         private const val FETCH_POLL = 1
         /** Files larger than this (8 MiB) say they're being saved, as it takes a moment. */
         private const val SAVE_NOTICE = 8_388_608uL
+        /** Longest side an offer's thumbnail is decoded at (they are sent at 320). */
+        private const val OFFER_THUMB_SIDE = 720
         /** Longest quote snippet, as the node cuts it. */
         const val MAX_QUOTE_CHARS = 200
         /** Opens the notes to self. */

@@ -216,6 +216,12 @@ class TopBar(ctx: Context, back: (() -> Unit)?) : LinearLayout(ctx) {
  * in the dark), the way Material tints its containers.
  */
 class Avatar(ctx: Context, size: Int = 44) : TextView(ctx) {
+    /** Its width and height in pixels. */
+    val side = ctx.dp(size)
+
+    /** The group photo it waits for ([Themes.showPicture]), if any. */
+    var pictureKey: String? = null
+
     init {
         gravity = Gravity.CENTER
         textSize = size / 2.5f

@@ -115,7 +115,9 @@ class ImageActivity : Activity() {
     }
 
     private fun still(location: String, side: Int) {
-        Threading.background {
+        // Decoding a large photo takes a while: on the I/O threads, not the
+        // serial one node calls wait on.
+        Threading.io {
             val b = Media.decode(Media.source(this, location), side)
             runOnUiThread {
                 if (b == null) {

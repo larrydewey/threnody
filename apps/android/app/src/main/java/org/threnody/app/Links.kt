@@ -11,7 +11,6 @@ import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.view.View
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -106,14 +105,24 @@ object Links {
         background = rounded(androidx.core.graphics.ColorUtils.setAlphaComponent(fg, 0x22), a.dp(8).toFloat())
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = a.dp(6) }
         clipToOutline = true
-        thumbnail(p.image)?.let { bmp ->
-            addView(ImageView(a).apply {
-                setImageBitmap(bmp)
+        // The sender chose the picture: decoded off the main thread, small
+        // and only if its header allows ([Pictures]); at once when a
+        // redrawn chat shows the card again.
+        if (p.image.isNotEmpty()) {
+            val image = ImageView(a).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 adjustViewBounds = true
                 maxHeight = a.dp(180)
                 contentDescription = null
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                visibility = View.GONE
+            }
+            addView(image, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            Pictures.get(p.image, CARD_SIDE, Pictures.PREVIEW) { bmp ->
+                if (bmp != null) {
+                    image.setImageBitmap(bmp)
+                    image.visibility = View.VISIBLE
+                }
+            }
         }
         val text = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
@@ -146,8 +155,8 @@ object Links {
         getChildAt(0)?.takeIf { it is ImageView }?.setOnClickListener(open)
     }
 
-    private fun thumbnail(jpeg: ByteArray): Bitmap? =
-        if (jpeg.isEmpty()) null else try { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) } catch (_: Exception) { null }
+    /** Longest side a card's picture is decoded at (they are sent at 400). */
+    private const val CARD_SIDE = 960
 
     /**
      * A fetched picture as a card's thumbnail: at most 400 px on its
@@ -157,16 +166,9 @@ object Links {
     fun shrink(raw: ByteArray): ByteArray {
         if (raw.isEmpty()) return raw
         return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ByteArray(0)
-            var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 400) sample *= 2
-            val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size,
-                BitmapFactory.Options().apply { inSampleSize = sample }) ?: return ByteArray(0)
-            val scale = minOf(1f, 400f / maxOf(decoded.width, decoded.height))
-            val bmp = Bitmap.createScaledBitmap(decoded, maxOf(1, (decoded.width * scale).toInt()),
-                maxOf(1, (decoded.height * scale).toInt()), true)
+            // The website chose the bytes: a picture whose header declares
+            // a sane size, decoded straight to the card's size.
+            val bmp = Pictures.decode(raw, 400, Pictures.FETCHED) ?: return ByteArray(0)
             val limit = uniffi.threnody_ffi.maxPreviewImage().toInt()
             for (quality in listOf(80, 65, 50, 35)) {
                 val out = java.io.ByteArrayOutputStream()
