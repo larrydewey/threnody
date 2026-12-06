@@ -906,6 +906,20 @@ impl Node {
         self.emit(Event::ReachNote { note });
     }
 
+    /// Whether a knock naming `id` is answered. Knocks aren't signed, so
+    /// one can name anyone: never ourselves, someone already connected, a
+    /// mutually approved contact or one of our own devices. Those reach us
+    /// through the records we share, and a knock naming one could
+    /// otherwise have us probe the addresses it lists (our LAN included)
+    /// as for a contact, take a contact's punch slot, and recognise
+    /// probes made with the handle's public key as theirs.
+    fn knock_may_name(&self, id: &PublicIdentity) -> bool {
+        *id != self.identity()
+            && !self.connected(id)
+            && !self.shared.mutual(id)
+            && !self.own_devices().contains(id)
+    }
+
     async fn answer_knocks(&self, dht: &AsyncDht) {
         let state = self.handles();
         let spots: Vec<(&Mutex<Option<Own>>, Spot)> = [&state.own, &state.invite]
@@ -941,7 +955,7 @@ impl Node {
             };
             let (slot, spot) = &spots[i];
             let fresh = now.saturating_sub(k.candidates.issued_ms) < KNOCK_FRESH_MS;
-            if k.id == self.identity() || !fresh || self.connected(&k.id) {
+            if !fresh || !self.knock_may_name(&k.id) {
                 continue;
             }
             let new = lock(slot)
@@ -955,7 +969,7 @@ impl Node {
             });
             self.add_probe_key(k.id, spot.probe_key());
             let symmetric = k.candidates.flags & FLAG_SYMMETRIC != 0;
-            if !self.punch(k.id, &k.candidates.list, symmetric, Urge::Start) {
+            if !self.punch(k.id, &k.candidates.list, symmetric, Urge::Knock) {
                 // Not now (other strangers are punched, or it backs off):
                 // the knock stays new, and the next poll tries again.
                 if let Some(o) = lock(slot).as_mut() {
@@ -1079,6 +1093,48 @@ mod tests {
             "probed a LAN address for a stranger"
         );
         assert!(node.punch(k, &at("203.0.113.9:7450"), false, Urge::Start));
+    }
+
+    #[tokio::test]
+    async fn knocks_naming_a_contact_get_no_contact_treatment() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = test_node(&dir, "a");
+        node.listen_quic("127.0.0.1:0").await.unwrap();
+        let friend = Identity::generate().public();
+        node.update_contacts(|c| {
+            c.observe(friend, None, 0);
+            let x = c.get_mut(&friend).unwrap();
+            (x.local_approved, x.remote_approved) = (true, true);
+            x.set_discovery_key([5; 32]);
+        });
+        // A knock can name anyone: one naming our contact is ignored.
+        assert!(!node.knock_may_name(&friend));
+        assert!(!node.knock_may_name(&node.identity()));
+        assert!(node.knock_may_name(&Identity::generate().public()));
+        // Even punched for a knock, it gets the stranger rules: never our
+        // LAN.
+        let lan = at("192.168.1.1:53");
+        assert!(!node.punch(friend, &lan, false, Urge::Knock));
+        // A handle's public probe key kept under its name doesn't make
+        // probes from anyone holding the handle count as the contact's.
+        node.add_probe_key(friend, [9; 32]);
+        let forged = threnody_core::rendezvous::probe(&[9; 32], &friend);
+        let keys: Vec<_> = lock(&node.handles().probe_keys)
+            .iter()
+            .map(|(p, (k, _))| (*p, *k))
+            .collect();
+        assert_eq!(
+            crate::reach::recognise(&forged, now_ms() / 1000, &node.contacts(), &keys),
+            None
+        );
+        // A stranger's still is.
+        let k = knocker(&node);
+        let keys = [(k, [9; 32])];
+        let probe = threnody_core::rendezvous::probe(&[9; 32], &k);
+        assert_eq!(
+            crate::reach::recognise(&probe, now_ms() / 1000, &node.contacts(), &keys),
+            Some(k)
+        );
     }
 
     #[tokio::test]

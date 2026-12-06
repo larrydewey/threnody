@@ -165,6 +165,10 @@ pub struct Reachability {
 pub(crate) enum Urge {
     /// Its record is new to us: we start, and ask it to join in.
     Start,
+    /// As [`Urge::Start`], for a knock on our handle or invite. Knocks
+    /// aren't signed and can name anyone, so the punch keeps to the
+    /// stranger rules whoever it names (and whatever approval says later).
+    Knock,
     /// Its record asks for us: join in, even while backing off.
     Answer,
     /// Its probe arrived: it is punching toward us.
@@ -1219,7 +1223,7 @@ impl Node {
         // addresses of their choosing: a stranger is probed only at public
         // addresses (loopback too when we listen there, for tests), never
         // our LAN or a broadcast one.
-        let stranger = !self.shared.mutual(&peer);
+        let stranger = urge == Urge::Knock || !self.shared.mutual(&peer);
         let on_loopback = quic.local.ip().is_loopback();
         let allowed = |ip: IpAddr| {
             quic.can_reach(ip) && (!stranger || is_public(&ip) || on_loopback && ip.is_loopback())
@@ -1242,7 +1246,7 @@ impl Node {
             let running = inner.punches.contains_key(&peer);
             let strangers = inner.punches.values().filter(|p| p.stranger).count();
             if targets.is_empty()
-                || (backing_off && urge == Urge::Start && !running)
+                || (backing_off && matches!(urge, Urge::Start | Urge::Knock) && !running)
                 || (inner.punches.len() >= MAX_PUNCHES && !recovering && !running)
                 || (stranger && strangers >= MAX_STRANGER_PUNCHES && !running)
             {
@@ -1262,7 +1266,7 @@ impl Node {
                 return true;
             }
             let lasts = match urge {
-                Urge::Start => {
+                Urge::Start | Urge::Knock => {
                     // Ask the contact to join in: our record says we seek it.
                     let now = now_ms();
                     let t = inner.seeking.entry(peer).or_default();
@@ -1311,7 +1315,7 @@ impl Node {
             inner.last_punch.insert(peer, now_ms());
             p
         };
-        if urge == Urge::Start {
+        if matches!(urge, Urge::Start | Urge::Knock) {
             self.rdv().republish.notify_one();
             self.rdv().poll.notify_one();
         }
@@ -1610,7 +1614,7 @@ pub(crate) fn probes_for(
 /// about it still recognise each other. An untimed one, which anyone who
 /// once saw it could replay, is never recognised from a contact that
 /// times its probes.
-fn recognise(
+pub(crate) fn recognise(
     data: &[u8],
     now_secs: u64,
     contacts: &Contacts,
@@ -1621,10 +1625,15 @@ fn recognise(
     }
     let mutual = || contacts.iter().filter(|c| c.mutually_approved());
     let timed = mutual().flat_map(keys);
-    let untimed = mutual()
-        .filter(|c| !c.timed_probes)
-        .flat_map(keys)
-        .chain(handle_keys.iter().map(|(p, k)| (p, k)));
+    // A handle's probe key is public to everyone holding the handle: it
+    // never stands for a mutually approved contact, whose probes use the
+    // key only the two share (a knock can name anyone).
+    let untimed = mutual().filter(|c| !c.timed_probes).flat_map(keys).chain(
+        handle_keys
+            .iter()
+            .filter(|(p, _)| !contacts.get(p).is_some_and(Contact::mutually_approved))
+            .map(|(p, k)| (p, k)),
+    );
     rendezvous::recognise_timed_probe(data, now_secs, timed)
         .or_else(|| rendezvous::recognise_probe(data, untimed))
 }
