@@ -1298,6 +1298,59 @@ async fn a_removed_device_is_dropped_from_our_groups() {
     assert_eq!(bob.groups.held_for(&pid), 0, "nothing held for it");
 }
 
+/// The laptop made a group (no roster: it alone owns it) and is stolen.
+/// The phone, a plain member, removes it from the account and takes the
+/// group over on the proof of the chain; Bob checks it, and takes nothing
+/// from the laptop after.
+#[tokio::test]
+async fn a_removed_creator_loses_a_group_without_a_roster() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut laptop = spawn(&dir, "laptop").await;
+    let mut phone = spawn(&dir, "phone").await;
+    let mut bob = spawn(&dir, "bob").await;
+    let bid = approve(&mut laptop, &mut bob).await;
+    let code = laptop.node.create_link_code(laptop.addr.clone());
+    phone.node.link_with(&code).await.unwrap();
+    let (lid, pid) = (laptop.node.identity(), phone.node.identity());
+    let g = laptop.groups.create("ours").unwrap();
+    laptop.groups.invite(&laptop.node, &g, &bid).unwrap();
+    until(&mut [&mut laptop, &mut bob, &mut phone], |ns| {
+        ns[1].in_group(&g) && ns[2].in_group(&g)
+    })
+    .await;
+    assert!(!phone.groups.has_roster(&g));
+    phone.node.connect(&bob.addr, None).await.unwrap();
+
+    phone.node.remove_device(&lid).unwrap();
+    let led_by_phone = |n: &N| {
+        n.groups
+            .list()
+            .iter()
+            .any(|(x, _, lead, m)| *x == g && *lead == pid && !m.contains(&lid))
+    };
+    until(&mut [&mut laptop, &mut bob, &mut phone], |ns| {
+        led_by_phone(ns[1]) && led_by_phone(ns[2])
+    })
+    .await;
+
+    // What the thief sends from its own copy reaches Bob as nothing.
+    let _ = laptop.groups.send_text(&laptop.node, &g, "from the thief");
+    phone
+        .groups
+        .send_text(&phone.node, &g, "still ours")
+        .unwrap();
+    until(&mut [&mut laptop, &mut bob, &mut phone], |ns| {
+        ns[1].texts(&g).iter().any(|t| t == "still ours")
+    })
+    .await;
+    settle(
+        &mut [&mut laptop, &mut bob, &mut phone],
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(bob.texts(&g).iter().all(|t| t != "from the thief"));
+}
+
 #[tokio::test]
 async fn admins_invite_on_running_nodes() {
     let dir = tempfile::tempdir().unwrap();

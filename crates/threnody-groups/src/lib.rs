@@ -35,6 +35,7 @@ use openmls::prelude::*;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::storage::StorageProvider as _;
+use threnody_core::account::AccountChain;
 use threnody_core::crypto::random_bytes;
 use threnody_core::message::{Clip, Mention, Quote};
 use threnody_core::{Identity, PublicIdentity};
@@ -77,6 +78,13 @@ pub const MAX_FUTURE_BYTES_ALL: usize = 8 << 20;
 /// How long messages from a branch that outranks ours may wait for the
 /// commit that explains them before we ask to be brought back in step.
 pub const FORK_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Account chains kept as proof that a device was removed from its account:
+/// at most this many about one device (forks of its account), and in all.
+pub const MAX_REVOCATIONS_PER_DEVICE: usize = 2;
+pub const MAX_REVOCATIONS: usize = 512;
+/// Devices known (from the node's chains) to be removed from their
+/// accounts, kept for checks; past this the oldest are forgotten.
+const MAX_KNOWN_REVOKED: usize = 4096;
 
 type Pid = PublicIdentity;
 
@@ -679,6 +687,10 @@ struct Own {
     install: bool,
     /// Only check that it would go through, without committing.
     check_only: bool,
+    /// A takeover from a coordinator removed from its account: the chain
+    /// that removed it, in which we are a current device. It goes with the
+    /// commit, so every member can check it.
+    proof: Option<AccountChain>,
 }
 
 impl Own {
@@ -708,10 +720,48 @@ pub struct Groups {
     /// Members whose request to be brought back we passed on to our
     /// coordinator.
     relays: Vec<(GroupId, PublicIdentity)>,
+    /// Account chains that removed a device in one of our groups
+    /// (Appendix J): proof, which anyone can check, that it was revoked.
+    /// Every device removed in any of them counts as revoked, forks
+    /// included, so a stolen device can't escape by forking its account.
+    revocations: Vec<AccountChain>,
+    /// Devices the caller told us were removed from their accounts (from
+    /// chains its node holds), oldest first.
+    known_revoked: Vec<Pid>,
     /// Behaves as a version without roles (tests only).
     legacy: bool,
     /// Working through the future-epoch buffer.
     draining: bool,
+}
+
+/// Whether `who` is revoked, by `known` or by one of `chains`.
+fn revoked_in(known: &[Pid], chains: &[AccountChain], who: &Pid) -> bool {
+    known.contains(who) || chains.iter().any(|c| c.state().removed.contains(who))
+}
+
+/// The roster a takeover by `committer` is checked against when the
+/// coordinator of `before` was removed from its account: `proof` (a valid
+/// chain) must remove the coordinator and still hold `committer`, which
+/// isn't revoked itself. The committer then counts as an owner device: in
+/// a group without a roster (`has_roster` false) as its owner, otherwise as
+/// one more owner device, which may take over as any owner device may.
+fn revocation_base(
+    before: &Roster,
+    has_roster: bool,
+    committer: &Pid,
+    committer_revoked: bool,
+    proof: &AccountChain,
+) -> Option<Roster> {
+    let st = proof.state();
+    if committer_revoked || !st.removed.contains(&before.lead) || !st.has(committer) {
+        return None;
+    }
+    if !has_roster {
+        return Some(Roster::legacy(*committer));
+    }
+    before
+        .apply(&[RosterChange::AddOwners(vec![*committer])])
+        .ok()
 }
 
 fn credential_for(id: &PublicIdentity) -> CredentialWithKey {
@@ -781,6 +831,8 @@ impl Groups {
             key_packages: Vec::new(),
             repairs: Vec::new(),
             relays: Vec::new(),
+            revocations: Vec::new(),
+            known_revoked: Vec::new(),
             legacy: false,
             draining: false,
         }
@@ -849,8 +901,16 @@ impl Groups {
         for (id, g) in &self.groups {
             rosters.insert(*id, g.roster().ok().flatten());
         }
+        let chains = self
+            .revocations
+            .iter()
+            .map(AccountChain::encode)
+            .collect::<threnody_core::Result<Vec<_>>>()?;
+        let size = size + chains.iter().map(|c| c.len() + 8).sum::<usize>();
         Ok(threnody_core::cbor::to_vec(size, |e| {
-            e.map_len(7)?;
+            // Key 7 (revocation proofs) only when there are any: older
+            // versions skip it either way.
+            e.map_len(7 + usize::from(!chains.is_empty()))?;
             e.u8(0)?.u8(STATE_VERSION)?;
             e.u8(1)?.array_len(values.len())?;
             for (k, v) in values.iter() {
@@ -948,6 +1008,12 @@ impl Groups {
             for (g, p, term) in &self.repairs {
                 e.array_len(3)?.bytes(g)?.bytes(p.as_bytes())?.u32(*term)?;
             }
+            if !chains.is_empty() {
+                e.u8(7)?.array_len(chains.len())?;
+                for c in &chains {
+                    e.bytes(c)?;
+                }
+            }
             Ok(())
         })?)
     }
@@ -963,6 +1029,7 @@ impl Groups {
         let mut key_packages = Vec::new();
         let mut local: HashMap<GroupId, Local> = HashMap::new();
         let (mut pending_adds, mut repairs) = (Vec::new(), Vec::new());
+        let mut revocations = Vec::new();
         {
             let mut values = me
                 .provider
@@ -1032,6 +1099,14 @@ impl Groups {
                             repairs.push((fixed_bytes::<16>(d)?, decode_pid(d)?, d.u32()?));
                         }
                     }
+                    7 => {
+                        for _ in 0..d.array_len()? {
+                            // Checked again: a damaged one is dropped.
+                            if let Ok(c) = AccountChain::decode(d.bytes()?) {
+                                revocations.push(c);
+                            }
+                        }
+                    }
                     _ => return Ok(false),
                 }
                 Ok(true)
@@ -1062,6 +1137,7 @@ impl Groups {
         me.key_packages = key_packages;
         me.pending_adds = pending_adds;
         me.repairs = repairs;
+        me.revocations = revocations;
         Ok(me)
     }
 
@@ -1450,6 +1526,222 @@ impl Groups {
         self.commit(group, own)
     }
 
+    /// Whether `who` was removed from its account, as far as we know: by a
+    /// chain we hold as proof, or by what the caller told us.
+    pub fn is_revoked(&self, who: &PublicIdentity) -> bool {
+        revoked_in(&self.known_revoked, &self.revocations, who)
+    }
+
+    /// The caller (whose node holds account chains) knows these devices
+    /// were removed from their accounts. Revocation is for good, so they
+    /// stay known.
+    pub fn note_revoked(&mut self, devices: &[PublicIdentity]) {
+        for d in devices {
+            if !self.known_revoked.contains(d) {
+                self.known_revoked.push(*d);
+            }
+        }
+        let extra = self.known_revoked.len().saturating_sub(MAX_KNOWN_REVOKED);
+        self.known_revoked.drain(..extra);
+    }
+
+    /// Keeps `chain` (a verified account chain) as proof that the devices
+    /// it removed are revoked, if it removed a device in one of our groups;
+    /// anything else isn't ours to keep. Returns those of our groups'
+    /// devices it shows are revoked that we didn't know were.
+    ///
+    /// A longer chain of the same account replaces the one it extends; a
+    /// fork is kept beside it, at most [`MAX_REVOCATIONS_PER_DEVICE`] about
+    /// one device, and every device either branch removed counts.
+    pub fn note_revocation(&mut self, chain: &AccountChain) -> Vec<PublicIdentity> {
+        let ours: Vec<Pid> = self.groups.values().flat_map(Group::members).collect();
+        let relevant: Vec<Pid> = chain
+            .state()
+            .removed
+            .iter()
+            .copied()
+            .filter(|d| ours.contains(d))
+            .collect();
+        if relevant.is_empty() || self.revocations.iter().any(|c| c.extends(chain)) {
+            return Vec::new();
+        }
+        let new: Vec<Pid> = relevant
+            .iter()
+            .copied()
+            .filter(|d| !self.is_revoked(d))
+            .collect();
+        self.revocations.retain(|c| !chain.extends(c));
+        let room = relevant.iter().any(|d| {
+            self.revocations
+                .iter()
+                .filter(|c| c.state().removed.contains(d))
+                .count()
+                < MAX_REVOCATIONS_PER_DEVICE
+        });
+        if room {
+            self.revocations.push(chain.clone());
+        }
+        // Past the cap, those about devices in none of our groups go first.
+        while self.revocations.len() > MAX_REVOCATIONS {
+            let i = self
+                .revocations
+                .iter()
+                .position(|c| !c.state().removed.iter().any(|d| ours.contains(d)))
+                .unwrap_or(0);
+            self.revocations.remove(i);
+        }
+        new
+    }
+
+    /// A chain we hold that removed `device`, to pass on as proof.
+    pub fn revocation_of(&self, device: &PublicIdentity) -> Option<&AccountChain> {
+        self.revocations
+            .iter()
+            .find(|c| c.state().removed.contains(device))
+    }
+
+    /// The members of `group`.
+    pub fn members(&self, group: &GroupId) -> Result<Vec<PublicIdentity>> {
+        Ok(self.group(group)?.members())
+    }
+
+    /// Acts on the devices in `group` we know were removed from their
+    /// accounts: the coordinator removes them; an owner device or admin
+    /// that may, proposes it; anyone else leaves it to them. If the
+    /// coordinator itself was removed, the remaining owner device in the
+    /// group with the lowest identity takes over and removes it. Should
+    /// no owner device be left (a group without a roster, whose creator
+    /// alone owns it, say), the lowest of the removed device's account's
+    /// other devices in the group does, on the proof of the chain that
+    /// removed it ([`GroupWire::Message`] key 10), which every member checks.
+    pub fn enforce_revocations(&mut self, group: &GroupId) -> Result<Output> {
+        let me = self.me;
+        if self.is_revoked(&me) {
+            return Ok(Output::default());
+        }
+        let g = self.group(group)?;
+        let members = g.members();
+        let gone: Vec<Pid> = members
+            .iter()
+            .copied()
+            .filter(|m| self.is_revoked(m))
+            .collect();
+        if gone.is_empty() {
+            return Ok(Output::default());
+        }
+        let roster = g.roster()?;
+        let lead = g.lead();
+        if !gone.contains(&lead) {
+            if lead == me {
+                return self.commit(
+                    group,
+                    Own {
+                        removes: gone,
+                        consume: roster.is_some(),
+                        ..Own::default()
+                    },
+                );
+            }
+            let mut out = Output::default();
+            for d in &gone {
+                if let Ok(o) = self.remove(group, d) {
+                    out.extend(o);
+                }
+            }
+            return Ok(out);
+        }
+        // The coordinator was removed: an owner device takes over...
+        if let Some(r) = &roster
+            && !r.update_needed()
+            && let Some(next) = r
+                .owners
+                .iter()
+                .copied()
+                .filter(|o| members.contains(o) && !self.is_revoked(o))
+                .min_by_key(|o| *o.as_bytes())
+        {
+            return if next == me {
+                self.take_over_removing(group, &gone)
+            } else {
+                Ok(Output::default())
+            };
+        }
+        // ...or, with none left, one of its account's other devices.
+        let Some(chain) = self
+            .revocations
+            .iter()
+            .find(|c| c.state().removed.contains(&lead) && c.state().has(&me))
+            .cloned()
+        else {
+            return Ok(Output::default());
+        };
+        let next = members
+            .iter()
+            .copied()
+            .filter(|m| chain.state().has(m) && !self.is_revoked(m))
+            .min_by_key(|m| *m.as_bytes());
+        if next != Some(me) {
+            return Ok(Output::default());
+        }
+        self.take_over_revoked(group, chain)
+    }
+
+    /// Takes over from a coordinator removed from its account, as another
+    /// device of that account that isn't an owner device of the group:
+    /// becomes its coordinator (and owner device), removing every device
+    /// the chain removed, and sends the chain with the commit as proof.
+    fn take_over_revoked(&mut self, group: &GroupId, chain: AccountChain) -> Result<Output> {
+        let me = self.me;
+        let g = self.group(group)?;
+        let removes: Vec<Pid> = g
+            .members()
+            .into_iter()
+            .filter(|m| chain.state().removed.contains(m))
+            .collect();
+        let roster = match g.roster()? {
+            Some(r) if r.update_needed() => {
+                return Err(GroupError::Unexpected("roster from a newer version"));
+            }
+            Some(r) if r.owners.contains(&me) => vec![RosterChange::Lead(me)],
+            Some(_) => vec![RosterChange::AddOwners(vec![me]), RosterChange::Lead(me)],
+            None => Vec::new(),
+        };
+        self.commit(
+            group,
+            Own {
+                removes,
+                roster,
+                proof: Some(chain),
+                ..Own::default()
+            },
+        )
+    }
+
+    /// Someone in `group` tells us a device there was removed from its
+    /// account, with the chain that did it: if it checks out, we stop
+    /// delivering to and taking anything from that device, and remove it
+    /// if that's ours to do.
+    fn on_revoked(&mut self, from: Pid, group: GroupId, chain: &[u8]) -> Result<Output> {
+        if !self.group(&group)?.members().contains(&from) {
+            return Err(GroupError::NotMember(from.fingerprint().to_string()));
+        }
+        // Nothing new, as when every one of our devices tells us: no work.
+        if self
+            .revocations
+            .iter()
+            .any(|c| c.encode().is_ok_and(|b| b == chain))
+        {
+            return Ok(Output::default());
+        }
+        let chain = AccountChain::decode(chain)?;
+        let members = self.group(&group)?.members();
+        let new = self.note_revocation(&chain);
+        if !new.iter().any(|d| members.contains(d)) {
+            return Ok(Output::default());
+        }
+        self.enforce_revocations(&group)
+    }
+
     /// The successor claims ownership: its devices own the group from now
     /// on, the old owners stay as admins. The 14 days of silence the apps
     /// wait for are client policy (`node::GroupNode::can_claim`).
@@ -1665,6 +1957,7 @@ impl Groups {
                         message: message.clone(),
                         proposals: Vec::new(),
                         sync,
+                        chain: None,
                     },
                 })
                 .collect(),
@@ -1674,6 +1967,13 @@ impl Groups {
 
     /// Handles a group message received from authenticated peer `from`.
     pub fn handle(&mut self, from: PublicIdentity, wire: GroupWire) -> Result<Output> {
+        // A device removed from its account has no say in any group (its
+        // asking to leave aside).
+        if self.is_revoked(&from) && !matches!(wire, GroupWire::Leave { .. }) {
+            return Err(GroupError::NotAllowed(
+                "that device was removed from its account",
+            ));
+        }
         match wire {
             GroupWire::KeyPackageRequest { group, name } => Ok(Output {
                 send: vec![],
@@ -1696,15 +1996,17 @@ impl Groups {
                 message,
                 proposals,
                 sync,
-            } => self.on_message(from, group, message, proposals, sync),
+                chain,
+            } => self.on_message(from, group, message, proposals, sync, chain),
             GroupWire::Forward {
                 group,
                 to,
                 message,
                 proposals,
                 sync,
+                chain,
                 ..
-            } => self.on_forward(from, group, to, message, proposals, sync),
+            } => self.on_forward(from, group, to, message, proposals, sync, chain),
             // Delivery bookkeeping, not group state: see `node::GroupNode`.
             GroupWire::Receipt { .. } | GroupWire::AddDevice { .. } => Ok(Output::default()),
             GroupWire::Leave {
@@ -1723,12 +2025,14 @@ impl Groups {
                 member,
                 sync,
             } => self.on_resync(from, group, member, sync),
+            GroupWire::Revoked { group, chain } => self.on_revoked(from, group, &chain),
         }
     }
 
     /// Passes a member's message on to another member it couldn't reach.
     /// Both must be in the group as we know it; the result goes out as a
     /// plain `Message`, never forwarded again.
+    #[allow(clippy::too_many_arguments)]
     fn on_forward(
         &self,
         from: PublicIdentity,
@@ -1737,13 +2041,14 @@ impl Groups {
         message: Vec<u8>,
         proposals: Vec<Vec<u8>>,
         sync: Option<SyncHint>,
+        chain: Option<Vec<u8>>,
     ) -> Result<Output> {
         let to = PublicIdentity::from_bytes(&to)?;
         let members = self.group(&group)?.members();
         if !members.contains(&from) {
             return Err(GroupError::NotMember(from.fingerprint().to_string()));
         }
-        if to == self.me || to == from || !members.contains(&to) {
+        if to == self.me || to == from || !members.contains(&to) || self.is_revoked(&to) {
             return Err(GroupError::NotMember(to.fingerprint().to_string()));
         }
         Ok(Output {
@@ -1754,6 +2059,7 @@ impl Groups {
                     message,
                     proposals,
                     sync,
+                    chain,
                 },
             }],
             events: vec![],
@@ -1889,6 +2195,11 @@ impl Groups {
         // ...and who made the Welcome: the group's coordinator.
         let sender = staged.welcome_sender().map_err(mls)?;
         let sender = identity_of(sender.credential(), sender.signature_key().as_slice())?;
+        if self.is_revoked(&sender) {
+            return Err(GroupError::NotAllowed(
+                "welcome made by a device removed from its account",
+            ));
+        }
         let roster = if self.legacy {
             None
         } else {
@@ -1964,6 +2275,7 @@ impl Groups {
         bytes: Vec<u8>,
         proposals: Vec<Vec<u8>>,
         sync: Option<SyncHint>,
+        chain: Option<Vec<u8>>,
     ) -> Result<Output> {
         let legacy = self.legacy;
         let g = self.group(&group)?;
@@ -2011,11 +2323,22 @@ impl Groups {
                     message: bytes,
                     proposals,
                     sync,
+                    chain,
                 },
             );
             return Ok(Output::default());
         }
         let content_type = protocol.content_type();
+        // A takeover from a coordinator removed from its account comes with
+        // the chain that removed it (only a commit's is looked at).
+        let proof = match chain {
+            Some(c) if content_type == ContentType::Commit => {
+                let c = AccountChain::decode(&c)?;
+                self.note_revocation(&c);
+                Some(c)
+            }
+            _ => None,
+        };
         let is_proposal = content_type == ContentType::Proposal;
         if epoch < ours && is_proposal {
             // Held or mailboxed across a commit: its proposer proposes it
@@ -2073,13 +2396,21 @@ impl Groups {
                 return Err(e);
             }
         };
+        // Nothing counts from a device removed from its account, whoever
+        // passed it on: not its messages, proposals or commits.
+        if revoked_in(&self.known_revoked, &self.revocations, &sender) {
+            restore_proposals(&self.provider, &mut g.mls, snapshot);
+            return Err(GroupError::NotAllowed(
+                "sent by a device removed from its account",
+            ));
+        }
         let leaving = leaving_from_aad(processed.aad());
         let event = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => {
                 application_event(group, sender, &app.into_bytes())?
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                return self.on_commit(&group, sender, *staged, snapshot, &leaving);
+                return self.on_commit(&group, sender, *staged, snapshot, &leaving, proof.as_ref());
             }
             ProcessedMessageContent::ProposalMessage(q) => {
                 return self.on_proposal(&group, sender, *q, bytes);
@@ -2222,14 +2553,19 @@ impl Groups {
         staged: StagedCommit,
         snapshot: Option<Vec<QueuedProposal>>,
         leaving: &[(LeafNodeIndex, [u8; 64])],
+        proof: Option<&AccountChain>,
     ) -> Result<Output> {
         let me = self.me;
         let legacy = self.legacy;
+        let sender_revoked = self.is_revoked(&sender);
         let g = self.groups.get_mut(group).ok_or(GroupError::UnknownGroup)?;
         let before_roster = g.roster()?;
         let before = before_roster
             .clone()
             .unwrap_or_else(|| Roster::legacy(g.owner));
+        // Whether the sender took over from a coordinator removed from its
+        // account, on the proof of the chain that removed it.
+        let mut by_revocation = false;
         let checked = (|| -> Result<Option<Roster>> {
             if legacy {
                 // As versions without roles: the creator commits, alone.
@@ -2260,7 +2596,26 @@ impl Groups {
                 )?);
             }
             let after_r = after.clone().unwrap_or_else(|| before.clone());
-            check_commit(&before, &after_r, &sender, &props, &members_after)?;
+            if let Err(e) = check_commit(&before, &after_r, &sender, &props, &members_after) {
+                // Not the coordinator's, nor an owner device's: a device of
+                // the removed coordinator's own account may take over,
+                // removing it, if the chain it sent shows both.
+                let base = proof
+                    .filter(|_| !members_after.contains(&before.lead))
+                    .and_then(|c| {
+                        revocation_base(
+                            &before,
+                            before_roster.is_some(),
+                            &sender,
+                            sender_revoked,
+                            c,
+                        )
+                    })
+                    .ok_or(e)?;
+                let after_r = after.clone().unwrap_or_else(|| base.clone());
+                check_commit(&base, &after_r, &sender, &props, &members_after)?;
+                by_revocation = true;
+            }
             Ok(after)
         })();
         let after = match checked {
@@ -2303,6 +2658,8 @@ impl Groups {
             events.extend(role_changes(group, &before, after, &g.members()));
             g.owner = after.lead;
             successor = after.successors.contains(&me) && !before.successors.contains(&me);
+        } else if by_revocation {
+            g.owner = sender;
         }
         events.push(GroupEvent::Committed {
             group: *group,
@@ -2435,6 +2792,7 @@ impl Groups {
                     message,
                     proposals: Vec::new(),
                     sync,
+                    chain: None,
                 },
             }],
             events: vec![],
@@ -2523,11 +2881,21 @@ impl Groups {
 
     fn try_commit(&mut self, group: &GroupId, own: &Own) -> Result<Output> {
         let me = self.me;
+        let me_revoked = self.is_revoked(&me);
         let g = self.groups.get_mut(group).ok_or(GroupError::UnknownGroup)?;
         let before_roster = g.roster()?;
         let before = before_roster
             .clone()
             .unwrap_or_else(|| Roster::legacy(g.owner));
+        // What members check our commit against: for a takeover from a
+        // coordinator removed from its account, the roster in which we may.
+        let check_before = match &own.proof {
+            Some(c) => revocation_base(&before, before_roster.is_some(), &me, me_revoked, c)
+                .ok_or(GroupError::NotAllowed(
+                    "only another device of the coordinator's account can take over",
+                ))?,
+            None => before.clone(),
+        };
         let members = g.members();
         // Which stored proposals go in.
         let mut include: Vec<ProposalRef> = Vec::new();
@@ -2675,8 +3043,11 @@ impl Groups {
         let props = g.commit_proposals(&me, staged.queued_proposals())?;
         let after_roster = roster_from(staged.group_context().extensions()).transpose();
         let checked = after_roster.and_then(|after| {
-            let after_r = after.clone().unwrap_or_else(|| before.clone());
-            check_commit(&before, &after_r, &me, &props, &members_after).map(|_| after)
+            if own.proof.is_some() && members_after.contains(&before.lead) {
+                return Err(GroupError::NotAllowed("the removed coordinator must go"));
+            }
+            let after_r = after.clone().unwrap_or_else(|| check_before.clone());
+            check_commit(&check_before, &after_r, &me, &props, &members_after).map(|_| after)
         });
         let after = match checked {
             Ok(a) => a,
@@ -2725,8 +3096,11 @@ impl Groups {
         g.attachable.clear();
         if let Some(a) = &after {
             g.owner = a.lead;
+        } else if own.proof.is_some() {
+            g.owner = me;
         }
         let sync = g.sync();
+        let chain = own.proof.as_ref().map(AccountChain::encode).transpose()?;
         let mut send: Vec<Outgoing> = members
             .iter()
             .filter(|p| **p != me)
@@ -2737,6 +3111,7 @@ impl Groups {
                     message: message.clone(),
                     proposals: attached.clone(),
                     sync,
+                    chain: chain.clone(),
                 },
             })
             .collect();
@@ -3192,7 +3567,7 @@ impl Groups {
         // rather than was removed.
         if let (Some(_), Some(p), Some(e)) = (&roster, &proposal, epoch)
             && e == ours
-            && let Ok(mut out) = self.on_message(from, group, p.clone(), Vec::new(), None)
+            && let Ok(mut out) = self.on_message(from, group, p.clone(), Vec::new(), None, None)
             && out
                 .events
                 .iter()
@@ -3639,6 +4014,249 @@ mod tests {
         net.node(p).epoch_state(g).unwrap().0
     }
 
+    /// An account of `devices` (the first made it, each added with its
+    /// own consent), then `removed` removed by `by`.
+    fn account(devices: &[&Identity], removed: &[Pid], by: &Identity) -> AccountChain {
+        use threnody_core::account::Action;
+        let mut chain = AccountChain::genesis(devices[0], "first").unwrap();
+        for d in &devices[1..] {
+            let mut link = chain.propose(Action::Add {
+                device: d.public(),
+                name: "another".into(),
+            });
+            link.sign(devices[0]).unwrap();
+            link.sign(d).unwrap();
+            chain.append(link).unwrap();
+        }
+        for r in removed {
+            let mut link = chain.propose(Action::Remove { device: *r });
+            link.sign(by).unwrap();
+            chain.append(link).unwrap();
+        }
+        chain
+    }
+
+    fn members_at(net: &mut Mini, at: &Pid, g: &GroupId) -> Vec<Pid> {
+        net.node(at).members(g).unwrap()
+    }
+
+    /// A group as created (no roster), whose creator's device `a` is
+    /// stolen and removed from its account by its other device `b`, a plain
+    /// member. `c` holds no chain of that account: the chain comes with the
+    /// takeover. From then on nothing from the thief counts.
+    #[test]
+    fn another_device_of_a_removed_creator_takes_over_a_group_without_a_roster() {
+        let (ids, p, mut net, g) = team(4);
+        let (a, b, c, e) = (p[0], p[1], p[2], p[3]);
+        // e isn't in the group yet: the thief's spy.
+        let out = net.node(&a).remove(&g, &e).unwrap();
+        net.deliver(a, out);
+        assert!(!net.node(&a).has_roster(&g).unwrap());
+        let chain = account(&[&ids[0], &ids[1]], &[a], &ids[1]);
+
+        // Nobody else may take over on that chain: not c, not in the chain.
+        assert!(net.node(&c).note_revocation(&chain) == vec![a]);
+        assert!(
+            net.node(&c)
+                .enforce_revocations(&g)
+                .unwrap()
+                .send
+                .is_empty()
+        );
+        let mut fresh = Groups::restore(&ids[2], &net.node(&c).export().unwrap()).unwrap();
+        assert!(fresh.is_revoked(&a), "the chain is kept");
+        assert!(fresh.take_over_revoked(&g, chain.clone()).is_err());
+        // c learned it here; start c over without it, so it learns from
+        // the commit alone.
+        let state = net.node(&c).export().unwrap();
+        let mut plain = Groups::restore(&ids[2], &state).unwrap();
+        plain.revocations.clear();
+        net.nodes.insert(c, plain);
+
+        assert_eq!(net.node(&b).note_revocation(&chain), vec![a]);
+        let out = net.node(&b).enforce_revocations(&g).unwrap();
+        assert!(
+            out.send
+                .iter()
+                .any(|o| o.to == c && matches!(&o.wire, GroupWire::Message { chain: Some(_), .. })),
+            "the proof goes with the commit"
+        );
+        // The thief gets nothing more (its node drops it): leave it out.
+        let mut out = out;
+        out.send.retain(|o| o.to != a);
+        net.deliver(b, out);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        for x in [b, c] {
+            let (_, _, lead, members) = net
+                .node(&x)
+                .list()
+                .into_iter()
+                .find(|(id, ..)| *id == g)
+                .unwrap();
+            assert_eq!(lead, b);
+            assert!(!members.contains(&a));
+        }
+        assert!(net.node(&c).is_revoked(&a), "c kept the proof");
+
+        // The thief, on its own branch, adds its spy: c takes none of it.
+        let out = net.node(&a).invite(&g, e).unwrap();
+        net.deliver(a, out);
+        let before = epoch(&mut net, &c, &g);
+        let out = net.node(&a).send_text(&g, "from the thief").unwrap();
+        for o in out.send.iter().filter(|o| o.to == c) {
+            assert!(net.node(&c).handle(a, o.wire.clone()).is_err());
+            // Passed on by a member, it fares no better.
+            if let GroupWire::Message { message, .. } = &o.wire {
+                let r = net
+                    .node(&c)
+                    .handle(b, GroupWire::message(g, message.clone()));
+                assert!(r.is_err(), "{r:?}");
+            }
+        }
+        assert_eq!(epoch(&mut net, &c, &g), before);
+        assert!(!members_at(&mut net, &c, &g).contains(&e));
+        // The new coordinator goes on as owner: it adds people.
+        let out = net.node(&b).invite(&g, e).unwrap();
+        net.errors.clear();
+        net.deliver(b, out);
+        assert!(members_at(&mut net, &c, &g).contains(&e));
+    }
+
+    /// With a roster but no other owner device in the group: the removed
+    /// coordinator's other device, an admin here, takes over on the chain's
+    /// proof and becomes an owner device; members check it.
+    #[test]
+    fn another_device_of_a_removed_coordinator_takes_over_as_owner() {
+        let (ids, p, mut net, g) = team(4);
+        let (a, b, c, d) = (p[0], p[1], p[2], p[3]);
+        for x in [b, c] {
+            let out = net.node(&a).promote(&g, x).unwrap();
+            net.deliver(a, out);
+        }
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        // A chain that removes a but in which c isn't: c can't take over.
+        let other = account(&[&ids[0], &ids[3]], &[a], &ids[3]);
+        net.node(&c).note_revocation(&other);
+        assert!(
+            net.node(&c)
+                .enforce_revocations(&g)
+                .unwrap()
+                .send
+                .is_empty()
+        );
+        // b's own account removes a.
+        let chain = account(&[&ids[0], &ids[1]], &[a], &ids[1]);
+        net.node(&b).note_revocation(&chain);
+        let mut out = net.node(&b).enforce_revocations(&g).unwrap();
+        out.send.retain(|o| o.to != a);
+        net.deliver(b, out);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        for x in [b, c, d] {
+            let r = net.node(&x).roster(&g).unwrap();
+            assert_eq!((r.lead, &r.owners[..]), (b, &[b][..]));
+            assert!(!members_at(&mut net, &x, &g).contains(&a));
+        }
+    }
+
+    /// A member removed from its account that isn't the coordinator: its
+    /// other device in the group sends the chain; the coordinator, who
+    /// holds no chain of that account, removes it, and members stop taking
+    /// anything from it. A chain about someone else changes nothing.
+    #[test]
+    fn a_removed_member_is_removed_on_its_siblings_word() {
+        let (ids, p, mut net, g) = team(4);
+        let (a, b, c, d) = (p[0], p[1], p[2], p[3]);
+        let chain = account(&[&ids[2], &ids[3]], &[c], &ids[3]);
+        let unrelated = account(
+            &[&Identity::generate(), &Identity::generate()],
+            &[],
+            &ids[3],
+        );
+        let r = net.node(&a).handle(
+            d,
+            GroupWire::Revoked {
+                group: g,
+                chain: unrelated.encode().unwrap(),
+            },
+        );
+        assert!(r.unwrap().send.is_empty());
+        // Only a member's word counts.
+        let x = Identity::generate().public();
+        let wire = GroupWire::Revoked {
+            group: g,
+            chain: chain.encode().unwrap(),
+        };
+        assert!(net.node(&a).handle(x, wire.clone()).is_err());
+        // Before it's removed, c's messages still read at b; not after.
+        let hi = net.node(&c).send_text(&g, "hi").unwrap();
+        let to_b = hi.send.iter().find(|o| o.to == b).unwrap().wire.clone();
+        net.node(&b).note_revocation(&chain);
+        assert!(net.node(&b).handle(c, to_b).is_err());
+        let mut out = net.node(&a).handle(d, wire).unwrap();
+        out.send.retain(|o| o.to != c);
+        net.deliver(a, out);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        for x in [a, b, d] {
+            assert!(!members_at(&mut net, &x, &g).contains(&c));
+        }
+        // A forged or garbled chain is refused.
+        let mut bytes = chain.encode().unwrap();
+        let n = bytes.len();
+        bytes[n - 3] ^= 1;
+        assert!(
+            net.node(&a)
+                .handle(
+                    d,
+                    GroupWire::Revoked {
+                        group: g,
+                        chain: bytes
+                    }
+                )
+                .is_err()
+        );
+    }
+
+    /// Forks of an account: every device either branch removed counts, so a
+    /// stolen device that forks its account to remove the others is still
+    /// revoked itself, and keeps no power. At most two chains per device
+    /// are kept, and only chains about our groups' members.
+    #[test]
+    fn revocation_proofs_are_bounded_and_forks_revoke_both() {
+        let (ids, p, mut net, g) = team(3);
+        let (a, b) = (p[0], p[1]);
+        let honest = account(&[&ids[0], &ids[1]], &[b], &ids[0]);
+        let forged = account(&[&ids[0], &ids[1]], &[a], &ids[1]);
+        let n = net.node(&p[2]);
+        assert_eq!(n.note_revocation(&honest), vec![b]);
+        assert_eq!(n.note_revocation(&forged), vec![a]);
+        assert!(n.is_revoked(&a) && n.is_revoked(&b));
+        // The longer chain replaces the one it extends.
+        let mut longer = honest.clone();
+        let mut link = longer.propose(threnody_core::account::Action::Rename {
+            device: a,
+            name: "laptop".into(),
+        });
+        link.sign(&ids[0]).unwrap();
+        longer.append(link).unwrap();
+        n.note_revocation(&longer);
+        assert_eq!(n.revocations.len(), 2);
+        assert!(n.revocations.contains(&longer) && !n.revocations.contains(&honest));
+        // A second branch about b is kept, a third isn't; strangers'
+        // chains never are.
+        let third = account(&[&ids[0], &ids[1], &Identity::generate()], &[b], &ids[0]);
+        n.note_revocation(&third);
+        assert_eq!(n.revocations.len(), 3);
+        let fourth = account(&[&ids[0], &ids[1], &Identity::generate()], &[b], &ids[0]);
+        n.note_revocation(&fourth);
+        assert_eq!(n.revocations.len(), 3);
+        let stranger = Identity::generate();
+        let other = Identity::generate();
+        let away = account(&[&stranger, &other], &[stranger.public()], &other);
+        assert!(n.note_revocation(&away).is_empty());
+        assert_eq!(n.revocations.len(), 3);
+        let _ = g;
+    }
+
     #[test]
     fn capabilities_advertise_the_roster_and_xwing() {
         let (a, b) = (Identity::generate(), Identity::generate());
@@ -3763,6 +4381,7 @@ mod tests {
             message: commit.tls_serialize_detached().unwrap(),
             proposals: vec![proposal, vec![1, 2, 3]],
             sync: None,
+            chain: None,
         };
         let before = epoch(&mut net, &d, &g);
         assert!(matches!(
@@ -3966,6 +4585,7 @@ mod tests {
             message: commit,
             proposals: vec![proposal.clone(), vec![1, 2, 3]],
             sync: None,
+            chain: None,
         };
         assert!(net.node(&b).handle(c, wire).is_err());
         assert_eq!(net.node(&b).stored_proposals(&g), 1, "only Bob's own");
@@ -3980,6 +4600,7 @@ mod tests {
             message,
             proposals: vec![proposal],
             sync,
+            chain: None,
         };
         for x in [a, b] {
             net.node(&x).handle(c, chat.clone()).unwrap();
@@ -4023,6 +4644,7 @@ mod tests {
                 auth: [0; 8],
                 lead: [0; 8],
             }),
+            chain: None,
         };
         for _ in 0..2 {
             let x = Identity::generate().public();

@@ -15,6 +15,7 @@
 //! A forwarder delivers the same way but never forwards again, so a
 //! message crosses at most one forwarding member.
 
+use threnody_core::account::AccountChain;
 use threnody_core::call::GroupCallMsg;
 use threnody_core::history::{ConversationId, Entry, FileNote, MAX_POLL_QUESTION, Poll};
 use threnody_core::message::{Clip, Mention, Quote};
@@ -1343,6 +1344,7 @@ impl GroupNode {
                 message,
                 proposals,
                 sync,
+                chain,
             } = o.wire
             else {
                 continue;
@@ -1352,6 +1354,7 @@ impl GroupNode {
                 message: message.clone(),
                 proposals: proposals.clone(),
                 sync,
+                chain: chain.clone(),
             };
             if let Ok(b) = direct.encode()
                 && node.send(&o.to, AppMessage::Group(b)).is_ok()
@@ -1366,6 +1369,7 @@ impl GroupNode {
                     reference: 0,
                     proposals,
                     sync,
+                    chain,
                 };
                 if let Ok(b) = fwd.encode() {
                     let _ = node.send(&via, AppMessage::Group(b));
@@ -1661,6 +1665,13 @@ impl GroupNode {
         payload: &[u8],
     ) -> Result<Vec<Update>> {
         let wire = GroupWire::decode(payload)?;
+        // What our node knows of devices removed from their accounts counts
+        // in the group too, as do chains members send us.
+        if let Ok(members) = self.groups.members(wire.group()) {
+            let gone: Vec<PublicIdentity> =
+                members.into_iter().filter(|m| node.is_revoked(m)).collect();
+            self.groups.note_revoked(&gone);
+        }
         match wire {
             GroupWire::Receipt {
                 group,
@@ -1709,10 +1720,25 @@ impl GroupNode {
                 self.settle(from, group);
                 Ok(Vec::new())
             }
+            wire @ GroupWire::Revoked { .. } => {
+                let out = self.groups.handle(from, wire)?;
+                self.drop_held_for_revoked();
+                self.apply(node, out, true)
+            }
             wire => {
                 let out = self.groups.handle(from, wire)?;
                 self.apply(node, out, true)
             }
+        }
+    }
+
+    /// Nothing held goes to a device removed from its account.
+    fn drop_held_for_revoked(&mut self) {
+        let held = self.held.len();
+        let groups = &self.groups;
+        self.held.retain(|h| !groups.is_revoked(&h.to));
+        if self.held.len() != held {
+            self.save_held();
         }
     }
 
@@ -1912,11 +1938,19 @@ impl GroupNode {
 
     /// Devices were removed from their accounts (`Event::AccountChanged`):
     /// they lose their roles and their membership, so later epochs are
-    /// unreadable to them, and nothing held for them is sent. The
-    /// coordinator removes them; an owner device or admin that may
-    /// proposes it; if the device removed was our own coordinating device,
-    /// the remaining owner device of ours with the lowest identity takes
-    /// over and removes it. Always on: a stolen phone keeps no power.
+    /// unreadable to them, and nothing held for them is sent. Members that
+    /// hold the account chain also refuse anything from them from now on.
+    ///
+    /// The chain that removed a device is proof anyone can check, so we
+    /// pass it on: a device of the removed one's own account to every other
+    /// member of each group it is in (most aren't our contacts, and would
+    /// never learn otherwise), anyone else to the coordinator. Then the
+    /// coordinator removes it; an owner device or admin that may proposes
+    /// it; if it was the coordinator, the remaining owner device with the
+    /// lowest identity takes over and removes it, or, with no owner device
+    /// left (a group without a roster, which its creator alone owns), the
+    /// lowest of its account's other devices in the group, on the chain's
+    /// proof. Always on: a stolen phone keeps no power.
     pub fn revoked(&mut self, node: &Node, removed: &[PublicIdentity]) -> Vec<Update> {
         let removed: Vec<PublicIdentity> = removed
             .iter()
@@ -1926,12 +1960,25 @@ impl GroupNode {
         if removed.is_empty() {
             return Vec::new();
         }
+        self.groups.note_revoked(&removed);
+        let mut chains: Vec<AccountChain> = Vec::new();
+        for d in &removed {
+            if let Some(c) = node.revoking_chain(d)
+                && !chains.contains(&c)
+            {
+                chains.push(c);
+            }
+        }
+        for c in &chains {
+            self.groups.note_revocation(c);
+        }
         let held = self.held.len();
         self.held.retain(|h| !removed.contains(&h.to));
         if self.held.len() != held {
             self.save_held();
         }
         let me = node.identity();
+        let ours = node.account();
         let mut updates = Vec::new();
         for (group, _, lead, members) in self.groups.list() {
             let gone: Vec<PublicIdentity> = members
@@ -1942,46 +1989,38 @@ impl GroupNode {
             if gone.is_empty() {
                 continue;
             }
-            let Ok(roster) = self.groups.roster(&group) else {
-                continue;
-            };
-            let out = if gone.contains(&lead) && roster.role(&me) == MemberRole::Owner {
-                // The coordinating device of our account was removed (it's
-                // no longer "ours" now): one of us takes over, the same one
-                // on every device.
-                let next = roster
-                    .owners
+            let tell: Vec<PublicIdentity> = if gone.iter().any(|d| ours.state().removed.contains(d))
+            {
+                members
                     .iter()
                     .copied()
-                    .filter(|o| {
-                        !removed.contains(o)
-                            && members.contains(o)
-                            && (*o == me || node.is_own_device(o))
-                    })
-                    .min_by_key(|o| *o.as_bytes());
-                if next != Some(me) {
-                    continue;
-                }
-                self.groups.take_over_removing(&group, &gone)
+                    .filter(|m| *m != me && !self.groups.is_revoked(m))
+                    .collect()
+            } else if lead != me && !self.groups.is_revoked(&lead) {
+                vec![lead]
             } else {
-                let mut out = Output::default();
-                for d in &gone {
-                    if *d == lead {
-                        continue;
-                    }
-                    if let Ok(o) = self.groups.remove(&group, d) {
-                        out.send.extend(o.send);
-                        out.events.extend(o.events);
-                    }
-                }
-                Ok(out)
+                Vec::new()
             };
-            if let Ok(out) = out
+            for c in chains
+                .iter()
+                .filter(|c| gone.iter().any(|d| c.state().removed.contains(d)))
+            {
+                let Ok(chain) = c.encode() else { continue };
+                for to in &tell {
+                    let wire = GroupWire::Revoked {
+                        group,
+                        chain: chain.clone(),
+                    };
+                    self.deliver(node, *to, wire, false, Tag::NONE);
+                }
+            }
+            if let Ok(out) = self.groups.enforce_revocations(&group)
                 && let Ok(u) = self.apply(node, out, true)
             {
                 updates.extend(u);
             }
         }
+        self.save_held();
         updates
     }
 
@@ -2028,7 +2067,7 @@ impl GroupNode {
             let Ok(roster) = self.groups.roster(&group) else {
                 continue;
             };
-            if roster.owners.contains(peer) {
+            if roster.owners.contains(peer) && !self.groups.is_revoked(peer) {
                 self.stamp_owner_seen(&group);
             }
             if roster.lead == *peer
@@ -2215,7 +2254,7 @@ impl GroupNode {
         origin: Option<PublicIdentity>,
     ) {
         // A device removed from its account gets nothing more, by any path.
-        if node.is_revoked(&to) {
+        if node.is_revoked(&to) || self.groups.is_revoked(&to) {
             return;
         }
         let Ok(bytes) = wire.encode() else { return };
@@ -2234,6 +2273,7 @@ impl GroupNode {
                 message,
                 proposals,
                 sync,
+                chain,
             },
         ) = (may_forward, &wire)
             && let Some(via) = self.forwarder(node, group, &to, avoid)
@@ -2246,6 +2286,7 @@ impl GroupNode {
                 reference: if t.relay_for.is_none() { t.local_id } else { 0 },
                 proposals: proposals.clone(),
                 sync: *sync,
+                chain: chain.clone(),
             };
             if let Ok(b) = fwd.encode()
                 && node.send(&via, AppMessage::Group(b)).is_ok()
@@ -2277,9 +2318,13 @@ impl GroupNode {
         let roster = self.groups.roster(group).ok()?;
         let me = node.identity();
         let live: Vec<PublicIdentity> = node.sessions().iter().map(|s| s.peer).collect();
-        let candidates = members
-            .into_iter()
-            .filter(|m| m != to && *m != me && live.contains(m) && !avoid.contains(m));
+        let candidates = members.into_iter().filter(|m| {
+            m != to
+                && *m != me
+                && live.contains(m)
+                && !avoid.contains(m)
+                && !self.groups.is_revoked(m)
+        });
         let mut candidates: Vec<_> = candidates.collect();
         candidates.sort_by_key(|m| (*m != lead, roster.role(m).to_wire()));
         candidates.into_iter().next()
@@ -2288,7 +2333,9 @@ impl GroupNode {
     /// The owner showed signs of life in `group` (`who` did something):
     /// the successor's clock starts over.
     fn seen_by(&mut self, group: &GroupId, who: Option<&PublicIdentity>) {
+        // A device removed from its account is no sign of its owner.
         if let Some(w) = who
+            && !self.groups.is_revoked(w)
             && self
                 .groups
                 .roster(group)

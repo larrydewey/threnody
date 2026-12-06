@@ -309,6 +309,19 @@ impl Node {
             || lock(&self.shared.accounts).is_revoked(device)
     }
 
+    /// The account chain (ours, or a peer's we hold) that removed
+    /// `device`: proof, which anyone can check, that it was revoked.
+    pub fn revoking_chain(&self, device: &PublicIdentity) -> Option<AccountChain> {
+        let own = self.account();
+        if own.state().removed.contains(device) {
+            return Some(own);
+        }
+        lock(&self.shared.accounts)
+            .iter()
+            .find(|c| c.state().removed.contains(device))
+            .cloned()
+    }
+
     /// Whether `peer` may see our account chain: the devices of our
     /// account and their names (a host name or phone model, often the
     /// owner's name). Our own devices and contacts we accepted may; a

@@ -4,7 +4,8 @@
 //! ```text
 //! GroupWire = { 0: kind uint, 1: group_id bstr, ? 2: payload bstr, ? 3: name tstr,
 //!               ? 4: member bstr .size 32, ? 5: reference uint, ? 6: owner bstr .size 32,
-//!               ? 7: [* bstr], ? 8: [epoch uint, term uint, auth bstr .size 8, lead bstr .size 8] }
+//!               ? 7: [* bstr], ? 8: [epoch uint, term uint, auth bstr .size 8, lead bstr .size 8],
+//!               ? 9: signature bstr .size 64, ? 10: account chain bstr }
 //! kind: 1 key-package request, 2 key package, 3 welcome, 4 MLS message,
 //!       5 forward (an MLS message for another member),
 //!       6 receipt (that member acknowledged a forwarded message),
@@ -12,9 +13,13 @@
 //!         2: its own Remove proposal, in groups with a roster),
 //!       8 add device (6: the group's owner, to the device itself),
 //!       9 pass welcome (coordinator -> proposer: 2 the Welcome for 4, 3 the name),
-//!       10 resync (8: the stale device's own hint; 4: that device, when relayed)
+//!       10 resync (8: the stale device's own hint; 4: that device, when relayed),
+//!       11 revoked (2: an account chain that removed a member's device)
 //! 7: the proposals a coordinator's commit references (kinds 4 and 5)
 //! 8: the sender's sync hint (kinds 4 and 5 in groups with a roster; 10)
+//! 9: a leaver's signed leave (7)
+//! 10: the account chain that lets a device take over from a coordinator
+//!     removed from its account (kinds 4 and 5, with that commit only)
 //! ```
 
 use const_cbor::Decoder;
@@ -26,6 +31,9 @@ use threnody_core::{Error, LinkPreview, Result};
 /// Proposals a commit may carry (the coordinator stores at most 32 an
 /// epoch).
 pub const MAX_ATTACHED: usize = 64;
+/// The largest account chain a group message carries (a chain has at
+/// most 1024 links of a few hundred bytes).
+pub const MAX_CHAIN: usize = 512 * 1024;
 
 /// Group ids are 16 random bytes.
 pub type GroupId = [u8; 16];
@@ -70,6 +78,10 @@ pub enum GroupWire {
         message: Vec<u8>,
         proposals: Vec<Vec<u8>>,
         sync: Option<SyncHint>,
+        /// With a takeover from a coordinator removed from its account:
+        /// the account chain (Appendix J) that shows it was, and that the
+        /// committer is a device of that account.
+        chain: Option<Vec<u8>>,
     },
     /// "Deliver this MLS message to member `to` for me": sent to a member
     /// the sender can reach when it can't reach `to` itself.
@@ -82,6 +94,7 @@ pub enum GroupWire {
         reference: u64,
         proposals: Vec<Vec<u8>>,
         sync: Option<SyncHint>,
+        chain: Option<Vec<u8>>,
     },
     /// From a forwarder: `member` acknowledged the message we forwarded
     /// with `reference`.
@@ -124,6 +137,9 @@ pub enum GroupWire {
         member: Option<[u8; 32]>,
         sync: SyncHint,
     },
+    /// "A device in this group was removed from its account": the account
+    /// chain that removed it, which anyone can check (Appendix J).
+    Revoked { group: GroupId, chain: Vec<u8> },
 }
 
 impl GroupWire {
@@ -134,6 +150,7 @@ impl GroupWire {
             message,
             proposals: Vec::new(),
             sync: None,
+            chain: None,
         }
     }
 
@@ -148,7 +165,8 @@ impl GroupWire {
             | Self::Leave { group, .. }
             | Self::AddDevice { group, .. }
             | Self::PassWelcome { group, .. }
-            | Self::Resync { group, .. } => group,
+            | Self::Resync { group, .. }
+            | Self::Revoked { group, .. } => group,
         }
     }
 
@@ -183,6 +201,7 @@ impl GroupWire {
                 ..
             } => (9, Some(welcome), Some(name), Some(member), 0),
             Self::Resync { member, .. } => (10, None, None, member.as_ref(), 0),
+            Self::Revoked { chain, .. } => (11, Some(chain), None, None, 0),
         };
         let owner = match self {
             Self::AddDevice { owner, .. } => owner.as_ref(),
@@ -190,6 +209,10 @@ impl GroupWire {
         };
         let signature = match self {
             Self::Leave { signature, .. } => signature.as_ref(),
+            _ => None,
+        };
+        let chain = match self {
+            Self::Message { chain, .. } | Self::Forward { chain, .. } => chain.as_deref(),
             _ => None,
         };
         let (proposals, sync): (&[Vec<u8>], Option<&SyncHint>) = match self {
@@ -205,6 +228,7 @@ impl GroupWire {
         let size = payload.map_or(0, <[u8]>::len)
             + name.map_or(0, str::len)
             + proposals.iter().map(|p| p.len() + 9).sum::<usize>()
+            + chain.map_or(0, <[u8]>::len)
             + 128;
         cbor::to_vec(size, |e| {
             e.map_len(
@@ -215,7 +239,8 @@ impl GroupWire {
                     + usize::from(owner.is_some())
                     + usize::from(signature.is_some())
                     + usize::from(!proposals.is_empty())
-                    + usize::from(sync.is_some()),
+                    + usize::from(sync.is_some())
+                    + usize::from(chain.is_some()),
             )?;
             e.u8(0)?.u8(kind)?;
             e.u8(1)?.bytes(self.group())?;
@@ -251,6 +276,9 @@ impl GroupWire {
             if let Some(s) = signature {
                 e.u8(9)?.bytes(s)?;
             }
+            if let Some(c) = chain {
+                e.u8(10)?.bytes(c)?;
+            }
             Ok(())
         })
     }
@@ -263,6 +291,7 @@ impl GroupWire {
         let mut proposals = Vec::new();
         let mut sync = None;
         let mut signature = None;
+        let mut chain = None;
         read_map(&mut dec, |k, d| {
             match k {
                 0 => kind = Some(d.u8()?),
@@ -293,6 +322,13 @@ impl GroupWire {
                     });
                 }
                 9 => signature = Some(cbor::fixed_bytes::<64>(d)?),
+                10 => {
+                    let c = d.bytes()?;
+                    if c.len() > MAX_CHAIN {
+                        return Err(Error::Malformed("account chain too large"));
+                    }
+                    chain = Some(c.to_vec());
+                }
                 _ => return Ok(false),
             }
             Ok(true)
@@ -318,6 +354,7 @@ impl GroupWire {
                 message: required(payload, "mls message")?,
                 proposals,
                 sync,
+                chain,
             },
             5 => Self::Forward {
                 group,
@@ -326,6 +363,7 @@ impl GroupWire {
                 reference,
                 proposals,
                 sync,
+                chain,
             },
             6 => Self::Receipt {
                 group,
@@ -353,6 +391,13 @@ impl GroupWire {
                 member: to,
                 sync: required(sync, "sync hint")?,
             },
+            11 => {
+                let chain = required(payload, "account chain")?;
+                if chain.len() > MAX_CHAIN {
+                    return Err(Error::Malformed("account chain too large"));
+                }
+                Self::Revoked { group, chain }
+            }
             other => return Err(Error::UnexpectedType(u64::from(other))),
         })
     }
@@ -956,6 +1001,7 @@ mod tests {
                 reference: 0,
                 proposals: Vec::new(),
                 sync: None,
+                chain: None,
             },
             GroupWire::Forward {
                 group: g,
@@ -964,6 +1010,7 @@ mod tests {
                 reference: u64::MAX,
                 proposals: Vec::new(),
                 sync: None,
+                chain: None,
             },
             GroupWire::Receipt {
                 group: g,
@@ -1010,12 +1057,14 @@ mod tests {
                 message: vec![4],
                 proposals: vec![vec![1, 2], vec![3]],
                 sync: Some(sync),
+                chain: None,
             },
             GroupWire::Message {
                 group: g,
                 message: vec![4],
                 proposals: Vec::new(),
                 sync: Some(sync),
+                chain: None,
             },
             GroupWire::Forward {
                 group: g,
@@ -1024,6 +1073,7 @@ mod tests {
                 reference: 5,
                 proposals: vec![vec![8]],
                 sync: Some(sync),
+                chain: None,
             },
             GroupWire::Leave {
                 group: g,
@@ -1056,9 +1106,35 @@ mod tests {
                 member: Some([4; 32]),
                 sync,
             },
+            GroupWire::Message {
+                group: g,
+                message: vec![4],
+                proposals: Vec::new(),
+                sync: None,
+                chain: Some(vec![9; 300]),
+            },
+            GroupWire::Forward {
+                group: g,
+                to: [9; 32],
+                message: vec![7],
+                reference: 0,
+                proposals: Vec::new(),
+                sync: Some(sync),
+                chain: Some(vec![1]),
+            },
+            GroupWire::Revoked {
+                group: g,
+                chain: vec![1, 2, 3],
+            },
         ] {
             assert_eq!(GroupWire::decode(&m.encode().unwrap()).unwrap(), m);
         }
+        // A chain past the limit is refused.
+        let huge = GroupWire::Revoked {
+            group: g,
+            chain: vec![0; MAX_CHAIN + 1],
+        };
+        assert!(GroupWire::decode(&huge.encode().unwrap()).is_err());
         // A resync needs its hint.
         let mut bare = GroupWire::message(g, vec![1]).encode().unwrap();
         bare[2] = 10;
