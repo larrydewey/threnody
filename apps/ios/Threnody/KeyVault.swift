@@ -68,6 +68,7 @@ enum KeyVault {
         SecItemDelete(key as CFDictionary)
         let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
         SecItemDelete(item as CFDictionary)
+        BiometricKey.forget()
     }
 
     private static var file: URL {

@@ -32,6 +32,10 @@ final class AppLock: ObservableObject {
     @Published var covered = false
     /// An entry is being checked: the next waits, so none goes uncounted.
     @Published private(set) var busy = false
+    /// Face ID can't stand in for the app PIN until the PIN is entered:
+    /// a face or finger was added since it was turned on (see
+    /// `BiometricKey`).
+    @Published private(set) var biometricStale = false
     private var clock: AppLockClock
     private var lastActivity: UInt64 = 0
 
@@ -136,6 +140,11 @@ final class AppLock: ObservableObject {
             let outcome = try await offMain { try unlockApp(home: AppLock.home, pepper: KeyVault.secret(), entered: text) }
             switch outcome {
             case .unlocked:
+                // The PIN itself (a duress PIN erases instead): Face ID may
+                // stand in again, for the faces and fingers there are now.
+                if biometricStale && settings?.biometric == true {
+                    biometricStale = !((try? await offMain { BiometricKey.enroll() }) ?? false)
+                }
                 unlocked()
             case let .wrong(retryAtMs):
                 status = "Wrong PIN"
@@ -152,18 +161,33 @@ final class AppLock: ObservableObject {
     }
 
     /// Face ID, Touch ID or the passcode. In device-lock mode the passcode
-    /// may stand in; with an app PIN only biometrics count, so the
-    /// passcode can't get around the app PIN or the duress PIN.
+    /// may stand in, by design. With an app PIN only the faces and fingers
+    /// enrolled when Face ID was turned on count (`BiometricKey`): the
+    /// passcode alone can't get around the app PIN or the duress PIN, and
+    /// neither can a face someone who knows the passcode adds.
     func authenticate() async {
         guard let s = settings, s.kind == nil || s.biometric else { return }
-        let device = s.kind == nil
-        if await Self.deviceAuth(biometricOnly: !device, reason: "Unlock Threnody") {
+        guard s.kind != nil else {
+            if await Self.deviceAuth(biometricOnly: false, reason: "Unlock Threnody") {
+                Task.detached { try? biometricUnlocked(home: AppLock.home, pepper: KeyVault.secret()) }
+                unlocked()
+            } else if !LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
+                // Only a passcode that is gone opens the app: removing it took the passcode.
+                unlocked()
+                status = "Your iPhone has no passcode any more; set an app PIN to keep Threnody locked."
+            }
+            return
+        }
+        guard !biometricStale else { return }
+        switch await BiometricKey.check(reason: "Unlock Threnody") {
+        case .passed:
             Task.detached { try? biometricUnlocked(home: AppLock.home, pepper: KeyVault.secret()) }
             unlocked()
-        } else if device && !LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
-            // Only a passcode that is gone opens the app: removing it took the passcode.
-            unlocked()
-            status = "Your iPhone has no passcode any more; set an app PIN to keep Threnody locked."
+        case .failed:
+            break
+        case .changed:
+            biometricStale = true
+            status = "Enter your \(noun(s.kind)) to use Face ID again. It stops whenever a face or fingerprint is added on this iPhone."
         }
     }
 
@@ -218,6 +242,68 @@ final class AppLock: ObservableObject {
     }
 }
 
+/// Face ID standing in for an app PIN, tied to the faces and fingers
+/// enrolled when it was turned on: a random Keychain item only they can
+/// read (`.biometryCurrentSet`, this device only, gone without a
+/// passcode). A bare `LAContext` success says only that *some* enrolled
+/// biometric matched, and anyone who knows the phone's passcode can enrol
+/// their own; that invalidates this item, so the PIN is needed again.
+enum BiometricKey {
+    private static let service = "org.threnody.applock.biometric"
+
+    enum Check { case passed, failed, changed }
+
+    /// Makes the item afresh: Face ID turned on, or the PIN entered after
+    /// the item stopped working. Whether it could. Call it off the main
+    /// thread.
+    static func enroll() -> Bool {
+        forget()
+        var error: Unmanaged<CFError>?
+        guard let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, &error
+        ) else { return false }
+        var token = Data(count: 32)
+        let random = token.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
+        guard random == errSecSuccess else { return false }
+        let item: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccessControl: access,
+            kSecValueData: token,
+        ]
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Deletes the item: Face ID turned off, app lock changed, or erased.
+    static func forget() {
+        let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
+        SecItemDelete(item as CFDictionary)
+    }
+
+    /// Asks for Face ID, then reads the item with that very
+    /// authentication. `changed` if the item can't be read (a face or
+    /// finger was added since it was made, or it was never made).
+    static func check(reason: String) async -> Check {
+        let ctx = LAContext()
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
+              (try? await ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)) == true
+        else { return .failed }
+        // No second prompt: the read uses what was just evaluated.
+        ctx.interactionNotAllowed = true
+        let status = await Task.detached { () -> OSStatus in
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecReturnData: true,
+                kSecUseAuthenticationContext: ctx,
+            ]
+            var out: CFTypeRef?
+            return SecItemCopyMatching(query as CFDictionary, &out)
+        }.value
+        return status == errSecSuccess ? .passed : .changed
+    }
+}
+
 /// The lock screen: the app's name, one PIN or passphrase field, and a
 /// Face ID button when that's on. Nothing else.
 struct LockView: View {
@@ -250,7 +336,7 @@ struct LockView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(waitLeft > 0 || text.isEmpty || lock.busy)
                 }
-                if s.kind == nil || s.biometric {
+                if s.kind == nil || (s.biometric && !lock.biometricStale) {
                     Button(s.kind == nil ? "Unlock with Face ID or passcode" : "Use Face ID") {
                         Task { await lock.authenticate() }
                     }
@@ -394,7 +480,7 @@ enum LockAsk: Identifiable {
 
 private func noun(_ kind: LockKind?) -> String { kind == .passphrase ? "passphrase" : "PIN" }
 
-private let duressHelp = "If someone makes you unlock Threnody, enter this instead of your PIN. Everything on this device is erased without warning, and Threnody opens as if newly installed. Your other devices and your contacts are not told. Face ID always opens your real data: if someone could force your face, turn it off."
+private let duressHelp = "If someone makes you unlock Threnody, enter this instead of your PIN. Everything on this device is erased without warning, and Threnody opens as if newly installed. Your other devices and your contacts are not told. Face ID always opens your real data: if someone could force your face, turn it off. Adding a face or fingerprint on this iPhone stops Face ID opening Threnody until your PIN is entered."
 
 private let awayChoices: [(String, UInt32)] = [
     ("Immediately", 0), ("After 1 minute", 60), ("After 5 minutes", 300), ("After 15 minutes", 900), ("After 1 hour", 3600),
@@ -454,6 +540,12 @@ struct AppLockSection: View {
         if let kind = s.kind {
             Toggle("Also unlock with Face ID", isOn: Binding(get: { s.biometric }, set: { on in
                 policy(s, looser: false) { h, p in
+                    // For the faces and fingers enrolled now (BiometricKey).
+                    if on {
+                        guard BiometricKey.enroll() else { throw AppError("Face ID isn't set up on this iPhone.") }
+                    } else {
+                        BiometricKey.forget()
+                    }
                     try setLockPolicy(home: h, pepper: p, biometric: on, awaySecs: s.awaySecs, idleSecs: s.idleSecs,
                                       eraseAfterFailures: s.eraseAfterFailures)
                 }
@@ -575,6 +667,7 @@ struct SecretSheet: View {
             run { h, p, cur, new in
                 try setAppLock(home: h, pepper: p, current: cur.isEmpty ? nil : cur, secret: new, kind: k, biometric: false,
                                awaySecs: away, idleSecs: idle, eraseAfterFailures: false)
+                BiometricKey.forget()
             }
         case .change:
             run { h, p, cur, new in
@@ -584,11 +677,15 @@ struct SecretSheet: View {
         case .duress:
             run { h, p, cur, new in try setDuressPin(home: h, pepper: p, current: cur, duress: new) }
         case .turnOff:
-            run { h, p, cur, _ in try clearAppLock(home: h, pepper: p, current: cur) }
+            run { h, p, cur, _ in
+                try clearAppLock(home: h, pepper: p, current: cur)
+                BiometricKey.forget()
+            }
         case .toDevice:
             run { h, p, cur, _ in
                 try setAppLock(home: h, pepper: p, current: cur, secret: nil, kind: nil, biometric: true,
                                awaySecs: away, idleSecs: idle, eraseAfterFailures: false)
+                BiometricKey.forget()
             }
         }
     }
