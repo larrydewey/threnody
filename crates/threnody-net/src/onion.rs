@@ -150,7 +150,7 @@ impl OnionMsg {
         })
     }
 
-    fn decode(b: &[u8]) -> threnody_core::Result<Self> {
+    pub(crate) fn decode(b: &[u8]) -> threnody_core::Result<Self> {
         let mut dec = Decoder::new(b);
         let (mut op, mut circ, mut e_pub, mut id, mut ct, mut sig, mut cell, mut token) =
             (None, None, None, None, None, None, None, None);
@@ -474,6 +474,12 @@ impl Node {
             return self.anon_send(to, AppMessage::Onion(b));
         }
         self.send(to, AppMessage::Onion(b)).is_ok()
+    }
+
+    /// Whether a relay token from network `net` may be checked now: CREATEs
+    /// and meeting-point `Listen`s share one budget per network.
+    pub(crate) fn token_check_allowed_from(&self, net: [u8; 16]) -> bool {
+        lock(&self.shared.onion).token_check_allowed(Carrier::Network(net))
     }
 
     pub(crate) fn on_onion(&self, from: PublicIdentity, payload: &[u8]) {

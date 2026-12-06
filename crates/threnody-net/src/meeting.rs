@@ -20,8 +20,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use threnody_core::crypto::random_bytes;
@@ -44,10 +44,65 @@ const LISTEN_WAIT: Duration = Duration::from_secs(15);
 /// How long a finder gives a meeting point to answer.
 pub(crate) const MEET_FOR: Duration = Duration::from_secs(30);
 
+/// Relay side: who listens for which cookie.
 #[derive(Default)]
+struct Listeners {
+    /// Cookie → the anonymous link registered for it, and its network.
+    by_cookie: HashMap<[u8; 16], (PublicIdentity, [u8; 16])>,
+    /// Each link's one cookie.
+    by_link: HashMap<PublicIdentity, [u8; 16]>,
+    /// Cookies per network, for [`MAX_LISTENERS_PER_NETWORK`].
+    per_net: HashMap<[u8; 16], usize>,
+}
+
+impl Listeners {
+    fn link(&self, cookie: &[u8; 16]) -> Option<PublicIdentity> {
+        self.by_cookie.get(cookie).map(|(l, _)| *l)
+    }
+
+    /// Whether `link`, at network `net`, may register a cookie: what it
+    /// holds now would be replaced, so it doesn't count.
+    fn room(&self, link: &PublicIdentity, net: &[u8; 16]) -> bool {
+        let old = self.by_link.get(link).and_then(|c| self.by_cookie.get(c));
+        let all = self.by_cookie.len() - usize::from(old.is_some());
+        let here = self.per_net.get(net).copied().unwrap_or(0)
+            - usize::from(old.is_some_and(|(_, n)| n == net));
+        all < MAX_LISTENERS && here < MAX_LISTENERS_PER_NETWORK
+    }
+
+    /// One cookie per link: a new one replaces the old.
+    fn insert(&mut self, cookie: [u8; 16], link: PublicIdentity, net: [u8; 16]) {
+        self.remove_link(&link);
+        self.by_cookie.insert(cookie, (link, net));
+        self.by_link.insert(link, cookie);
+        *self.per_net.entry(net).or_default() += 1;
+    }
+
+    fn remove_link(&mut self, link: &PublicIdentity) {
+        let Some(cookie) = self.by_link.remove(link) else {
+            return;
+        };
+        if let Some((_, net)) = self.by_cookie.remove(&cookie)
+            && let Some(n) = self.per_net.get_mut(&net)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.per_net.remove(&net);
+            }
+        }
+    }
+}
+
+/// Relay tokens a meeting relay checks at once, off the async workers:
+/// each costs pairings, and a burst of them mustn't stall every circuit,
+/// directory and meeting point it serves.
+const MAX_TOKEN_CHECKS_AT_ONCE: usize = 2;
+
 pub(crate) struct MeetingState {
     /// Relay side: cookie → the anonymous link registered for it.
-    listeners: Mutex<HashMap<[u8; 16], PublicIdentity>>,
+    listeners: Mutex<Listeners>,
+    /// Relay side: `Listen` tokens being checked.
+    checks: Arc<tokio::sync::Semaphore>,
     /// Our own meeting point and the link it rides on.
     own: Mutex<Option<(MeetingPoint, PublicIdentity)>>,
     /// `Listen`s waiting for their `Listening`.
@@ -57,6 +112,19 @@ pub(crate) struct MeetingState {
     forced: AtomicBool,
     /// Wakes the loop: something changed that may call for a meeting point.
     kick: tokio::sync::Notify,
+}
+
+impl Default for MeetingState {
+    fn default() -> Self {
+        Self {
+            listeners: Mutex::default(),
+            checks: Arc::new(tokio::sync::Semaphore::new(MAX_TOKEN_CHECKS_AT_ONCE)),
+            own: Mutex::default(),
+            waiting: Mutex::default(),
+            forced: AtomicBool::default(),
+            kick: tokio::sync::Notify::default(),
+        }
+    }
 }
 
 impl Node {
@@ -69,6 +137,14 @@ impl Node {
     /// A device on anonymous link `from` asks us to splice circuits that
     /// name `cookie` onto that link. Only volunteers listen. A new cookie
     /// takes a token (bound to the cookie); refreshing one is free.
+    ///
+    /// First come, first served: a cookie another link holds is never
+    /// taken over. Cookies are public (records, handles and invites carry
+    /// them), so anyone with a token could otherwise cut a device off from
+    /// its meeting point and watch for its finders. Everything that can
+    /// refuse a `Listen` is checked before the token, so a refused one
+    /// spends nothing, and token checks share the per-network budget of
+    /// paid CREATEs (each costs pairings).
     pub(crate) fn meeting_listen(
         &self,
         from: PublicIdentity,
@@ -78,26 +154,64 @@ impl Node {
         if !self.volunteering() {
             return;
         }
-        let known = lock(&self.meet_state().listeners).get(&cookie) == Some(&from);
-        if !known {
-            let Some(t) = token else { return };
-            if !self.accept_token(t, &cookie) {
+        let Some(net) = self
+            .anon_addr(&from)
+            .map(|a| crate::volunteer::network(a.ip()))
+        else {
+            return;
+        };
+        {
+            let l = lock(&self.meet_state().listeners);
+            match l.link(&cookie) {
+                Some(p) if p == from => {
+                    drop(l);
+                    return self.onion_reply_listening(from, cookie);
+                }
+                Some(_) => return,
+                None => {}
+            }
+            if !l.room(&from, &net) {
                 return;
             }
-            let net = self
-                .anon_addr(&from)
-                .map(|a| crate::volunteer::network(a.ip()));
+        }
+        let Some(t) = token else { return };
+        if !self.token_check_allowed_from(net) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            if self.accept_token(t, &cookie) {
+                self.meeting_register(from, cookie, net);
+            }
+            return;
+        };
+        let (node, t) = (self.clone(), t.to_vec());
+        rt.spawn(async move {
+            let Ok(_turn) = node.meet_state().checks.clone().acquire_owned().await else {
+                return;
+            };
+            let check = node.clone();
+            let paid = tokio::task::spawn_blocking(move || check.accept_token(&t, &cookie))
+                .await
+                .unwrap_or(false);
+            if paid {
+                node.meeting_register(from, cookie, net);
+            }
+        });
+    }
+
+    /// Registers `cookie` for link `from` (paid for), if it still may be.
+    fn meeting_register(&self, from: PublicIdentity, cookie: [u8; 16], net: [u8; 16]) {
+        {
             let mut l = lock(&self.meet_state().listeners);
-            // One cookie per link: a new one replaces the old.
-            l.retain(|_, p| *p != from);
-            let here = l
-                .values()
-                .filter(|p| self.anon_addr(p).map(|a| crate::volunteer::network(a.ip())) == net)
-                .count();
-            if l.len() >= MAX_LISTENERS || here >= MAX_LISTENERS_PER_NETWORK {
+            if l.link(&cookie).is_some_and(|p| p != from) || !l.room(&from, &net) {
                 return;
             }
-            l.insert(cookie, from);
+            l.insert(cookie, from, net);
+        }
+        // The link may have gone while its token was checked.
+        if self.anon_addr(&from).is_none() {
+            lock(&self.meet_state().listeners).remove_link(&from);
+            return;
         }
         self.onion_reply_listening(from, cookie);
     }
@@ -108,13 +222,13 @@ impl Node {
 
     /// The link registered for `cookie`, if any.
     pub(crate) fn meeting_link(&self, cookie: &[u8; 16]) -> Option<PublicIdentity> {
-        lock(&self.meet_state().listeners).get(cookie).copied()
+        lock(&self.meet_state().listeners).link(cookie)
     }
 
     /// An anonymous link ended: whatever listened on it stops, and our own
     /// meeting point goes if it rode on it.
     pub(crate) fn meeting_link_closed(&self, peer: &PublicIdentity) {
-        lock(&self.meet_state().listeners).retain(|_, p| p != peer);
+        lock(&self.meet_state().listeners).remove_link(peer);
         let lost = {
             let mut own = lock(&self.meet_state().own);
             let lost = own.as_ref().is_some_and(|(_, l)| l == peer);
@@ -135,8 +249,8 @@ impl Node {
             .as_ref()
             .is_some_and(|(_, l)| l == peer)
             || lock(&self.meet_state().listeners)
-                .values()
-                .any(|p| p == peer)
+                .by_link
+                .contains_key(peer)
     }
 
     // ----- Device side -----
@@ -380,5 +494,166 @@ impl Node {
             }
         }
         Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use threnody_core::AppMessage;
+    use threnody_core::credential::{self, Issuer, RELAY_SCHEMA, RelayToken, Request};
+
+    fn relay(dir: &tempfile::TempDir) -> Node {
+        let home = threnody_core::store::Home::new(dir.path().join("r"));
+        let identity = home.create_identity(None).unwrap();
+        let (r, _) = Node::new(crate::NodeConfig {
+            home,
+            identity,
+            policy: crate::AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        r.set_volunteer(Some(vec!["127.0.0.1:7450".into()]))
+            .unwrap();
+        r
+    }
+
+    /// Tokens for relay `r`, bound to a cookie, from a directory it trusts.
+    fn wallet(r: &Node) -> impl Fn(u16, &[u8; 16]) -> Vec<u8> {
+        let issuer = Issuer::new(&threnody_core::Identity::generate(), 0).unwrap();
+        r.trust_issuer(issuer.key().clone());
+        let today = credential::day(threnody_core::now_ms());
+        let req = Request::new().unwrap();
+        let issued = issuer
+            .issue(&req.commitment, RELAY_SCHEMA, &Vec::new(), today)
+            .unwrap();
+        let cred = req.finish(issuer.key(), &issued).unwrap();
+        let me = r.identity();
+        move |slot, cookie| {
+            RelayToken::new(&cred, &me, today, slot, cookie)
+                .unwrap()
+                .encode()
+                .unwrap()
+        }
+    }
+
+    fn listening(rx: &mut crate::budget::Receiver<AppMessage>) -> Option<[u8; 16]> {
+        while let Some(m) = rx.try_recv() {
+            if let AppMessage::Onion(b) = m
+                && let Ok(OnionMsg::Listening { cookie }) = OnionMsg::decode(&b)
+            {
+                return Some(cookie);
+            }
+        }
+        None
+    }
+
+    /// Lets a token check that wrongly went ahead finish.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// The relay's answer, once its token check is done.
+    async fn answered(rx: &mut crate::budget::Receiver<AppMessage>) -> Option<[u8; 16]> {
+        for _ in 0..100 {
+            if let Some(c) = listening(rx) {
+                return Some(c);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_cookie_is_never_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = relay(&dir);
+        let token = wallet(&r);
+        let cookie = [7u8; 16];
+        let owner = threnody_core::Identity::generate().public();
+        let mut ours = r.fake_anon_link(owner, "192.0.2.1:1".parse().unwrap());
+        r.meeting_listen(owner, cookie, Some(&token(0, &cookie)));
+        assert_eq!(answered(&mut ours).await, Some(cookie));
+        // Someone who read the cookie in a record, with a token of its
+        // own, from another link: refused, and its token isn't spent.
+        let thief = threnody_core::Identity::generate().public();
+        let mut theirs = r.fake_anon_link(thief, "198.51.100.1:1".parse().unwrap());
+        let stolen = token(1, &cookie);
+        r.meeting_listen(thief, cookie, Some(&stolen));
+        settle().await;
+        assert_eq!(listening(&mut theirs), None);
+        assert_eq!(r.meeting_link(&cookie), Some(owner));
+        assert!(!r.meeting_busy(&thief));
+        // The owner's free refresh is still answered.
+        r.meeting_listen(owner, cookie, None);
+        assert_eq!(listening(&mut ours), Some(cookie));
+        assert!(
+            r.accept_token(&stolen, &cookie),
+            "the refused token was spent"
+        );
+        // Once the owner's link goes, the cookie is free again.
+        r.meeting_link_closed(&owner);
+        assert_eq!(r.meeting_link(&cookie), None);
+        r.meeting_listen(thief, cookie, Some(&token(2, &cookie)));
+        assert_eq!(answered(&mut theirs).await, Some(cookie));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_relay_refuses_before_spending_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = relay(&dir);
+        let token = wallet(&r);
+        // One network's share of the relay is taken.
+        let net = crate::volunteer::network("192.0.2.1".parse().unwrap());
+        {
+            let mut l = lock(&r.meet_state().listeners);
+            for i in 0..MAX_LISTENERS_PER_NETWORK {
+                let link = threnody_core::Identity::generate().public();
+                l.insert([i as u8; 16], link, net);
+            }
+        }
+        let late = threnody_core::Identity::generate().public();
+        let mut rx = r.fake_anon_link(late, "192.0.2.200:1".parse().unwrap());
+        let cookie = [200u8; 16];
+        let t = token(0, &cookie);
+        r.meeting_listen(late, cookie, Some(&t));
+        settle().await;
+        assert_eq!(listening(&mut rx), None);
+        assert!(
+            r.accept_token(&t, &cookie),
+            "a refused Listen spent its token"
+        );
+        // Another network still has room.
+        let other = threnody_core::Identity::generate().public();
+        let mut rx = r.fake_anon_link(other, "198.51.100.1:1".parse().unwrap());
+        r.meeting_listen(other, cookie, Some(&token(1, &cookie)));
+        assert_eq!(answered(&mut rx).await, Some(cookie));
+        // A link replacing its own cookie needs no more room.
+        let fresh = [201u8; 16];
+        r.meeting_listen(other, fresh, Some(&token(2, &fresh)));
+        assert_eq!(answered(&mut rx).await, Some(fresh));
+        assert_eq!(r.meeting_link(&cookie), None);
+        let l = lock(&r.meet_state().listeners);
+        assert_eq!(l.by_cookie.len(), MAX_LISTENERS_PER_NETWORK + 1);
+        assert_eq!(l.per_net.values().sum::<usize>(), l.by_cookie.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listen_tokens_share_the_networks_check_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = relay(&dir);
+        let net = crate::volunteer::network("192.0.2.1".parse().unwrap());
+        // Paid CREATEs from that network used up this minute's checks.
+        while r.token_check_allowed_from(net) {}
+        let token = wallet(&r);
+        let link = threnody_core::Identity::generate().public();
+        let mut rx = r.fake_anon_link(link, "192.0.2.9:1".parse().unwrap());
+        let cookie = [3u8; 16];
+        let t = token(0, &cookie);
+        r.meeting_listen(link, cookie, Some(&t));
+        settle().await;
+        assert_eq!(listening(&mut rx), None);
+        assert!(r.accept_token(&t, &cookie), "checked past the budget");
     }
 }

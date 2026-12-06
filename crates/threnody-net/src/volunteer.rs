@@ -613,6 +613,20 @@ impl Node {
         });
     }
 
+    /// Tests only: takes tokens from credentials `key` issued, as if we
+    /// subscribed to its directory.
+    #[cfg(test)]
+    pub(crate) fn trust_issuer(&self, key: IssuerKey) {
+        lock(&self.vol().subs).push(Subscription {
+            link: DirectoryLink {
+                issuer: key.id(),
+                addr: "192.0.2.1:7450".into(),
+            },
+            key,
+            doc: None,
+        });
+    }
+
     // ----- Client: tokens for circuits -----
 
     /// A token for one circuit through volunteer `relay`, bound to the
