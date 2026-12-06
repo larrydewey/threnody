@@ -1646,6 +1646,14 @@ impl App {
                 self.toast("This device was removed from your account.");
                 (None, None)
             }
+            NodeEvent::AccountFork {
+                device,
+                account,
+                own,
+            } => {
+                self.account_fork(persona.as_deref(), device, account, *own);
+                (None, None)
+            }
             // Linked here, or (seen as a new device of our own account)
             // through another of our devices.
             NodeEvent::DeviceLinked { .. } => {
@@ -1755,6 +1763,37 @@ impl App {
 
     /// A scheduled message to `about` (a contact's device, or a group)
     /// wasn't sent: say why, unless that chat is on screen (its bar does).
+    /// A device presented a history of an account that conflicts with
+    /// the one we hold (Appendix J): one of that account's device keys is
+    /// in someone else's hands. The node refused it; this says so, in a
+    /// dialog since it matters. With the app locked, only a toast naming
+    /// no one (the node raises it again within the hour if it recurs).
+    fn account_fork(&self, persona: Option<&str>, device: &str, account: &str, own: bool) {
+        if self.lock.is_locked() {
+            self.toast("Safety alert: a device may be compromised. Unlock Threnody for details.");
+            return;
+        }
+        let body = if own {
+            format!(
+                "Device {} presented a history of your account that conflicts with the one \
+                 this computer holds. Only someone with one of your devices' keys can make \
+                 one, so one of them may be in someone else's hands. It was refused. Check \
+                 Devices and remove any device you don't recognise.",
+                core::short(device)
+            )
+        } else {
+            format!(
+                "A device of {} ({}) presented a history of their account that conflicts \
+                 with the one this computer holds, so one of their devices may be \
+                 compromised. It was refused. Compare safety numbers with them before \
+                 trusting their new devices.",
+                self.title_of(persona, account),
+                core::short(device)
+            )
+        };
+        ui::alert("Safety alert", &body, &[("ok", "OK")]).present(Some(&self.window));
+    }
+
     fn notify_scheduled_failed(
         &self,
         persona: Option<&str>,

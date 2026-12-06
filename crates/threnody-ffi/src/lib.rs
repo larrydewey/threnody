@@ -1180,6 +1180,17 @@ pub enum NodeEvent {
     Other {
         description: String,
     },
+    /// A device presented a history of `account` that forks the one we
+    /// hold (Appendix J): only someone holding a device key of that
+    /// account can make one, so a device of it may be compromised. The
+    /// node refused it; apps warn. `own`: it is our own account, so one of
+    /// our devices' keys is in someone else's hands. Raised at most once
+    /// an hour for each device and account.
+    AccountFork {
+        device: String,
+        account: String,
+        own: bool,
+    },
 }
 
 /// Where the app keeps files, for fetching them between our own devices
@@ -1276,7 +1287,19 @@ pub struct ThrenodyNode {
     /// Bluetooth LE and Wi-Fi Direct (see `radio`).
     #[cfg(all(feature = "radio", target_os = "linux"))]
     radio: radio::Radio,
+    /// Account forks warned of lately (`AccountFork`), by device and
+    /// account, so a device replaying one can't flood the app.
+    forks_warned: Mutex<ForksWarned>,
 }
+
+/// When each (device, account) fork was last raised.
+type ForksWarned = std::collections::HashMap<([u8; 32], [u8; 32]), std::time::Instant>;
+
+/// How often an account fork by the same device is raised again.
+const FORK_WARNING_EVERY: Duration = Duration::from_secs(3600);
+/// Most account forks remembered at once (each needs a device key in a
+/// valid chain); past it, new ones wait until old ones expire.
+const MAX_FORKS_WARNED: usize = 64;
 
 /// Radio state holds D-Bus objects that must go while the runtime (the
 /// first field, so dropped first) still exists.
@@ -1950,6 +1973,7 @@ impl ThrenodyNode {
             tunnel_device: Mutex::new(None),
             #[cfg(all(feature = "radio", target_os = "linux"))]
             radio: radio::Radio::new(scratch, &me),
+            forks_warned: Mutex::new(std::collections::HashMap::new()),
         });
         this.queue_group_updates(resumed);
         Ok(this)
@@ -3351,6 +3375,31 @@ impl ThrenodyNode {
         e
     }
 
+    /// The app's warning of an account fork, unless one for that device
+    /// and account was raised within [`FORK_WARNING_EVERY`].
+    fn account_fork(
+        &self,
+        device: &PublicIdentity,
+        account: &threnody_core::account::AccountId,
+    ) -> Option<NodeEvent> {
+        let now = std::time::Instant::now();
+        let key = (*device.as_bytes(), account.0);
+        let mut warned = self
+            .forks_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        warned.retain(|_, at| now.duration_since(*at) < FORK_WARNING_EVERY);
+        if warned.contains_key(&key) || warned.len() >= MAX_FORKS_WARNED {
+            return None;
+        }
+        warned.insert(key, now);
+        Some(NodeEvent::AccountFork {
+            device: fp(device),
+            account: account.fingerprint().to_string(),
+            own: *account == self.node.account().id(),
+        })
+    }
+
     fn next_event_raw(&self, timeout_ms: u32) -> Option<NodeEvent> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
@@ -3401,6 +3450,11 @@ impl ThrenodyNode {
                 Event::GroupCallLinks { call } => {
                     let _guard = self.rt.enter();
                     let _ = self.group_node().announce_call_links(&self.node, call);
+                }
+                Event::AccountFork { device, account } => {
+                    if let Some(e) = self.account_fork(&device, &account) {
+                        return Some(e);
+                    }
                 }
                 other => {
                     match &other {
@@ -3506,6 +3560,43 @@ mod tests {
             node.set_tunnel_port(None).unwrap();
             assert!(!file.exists(), "port {port:?}");
         }
+    }
+
+    /// An account fork reaches the app once an hour for each device and
+    /// account, saying whether the account is ours, and a device can't
+    /// grow what is remembered without bound.
+    #[test]
+    fn account_forks_are_raised_once_per_device_and_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let node =
+            ThrenodyNode::open(dir.path().join("me").display().to_string(), None, None).unwrap();
+        let own = node.node.account().id();
+        let other = threnody_core::account::AccountId([7; 32]);
+        let device = || threnody_core::Identity::generate().public();
+        let d = device();
+        let Some(NodeEvent::AccountFork {
+            device: dev,
+            account,
+            own: true,
+        }) = node.account_fork(&d, &own)
+        else {
+            panic!("no warning about our own account");
+        };
+        assert_eq!((dev, account), (fp(&d), own.fingerprint().to_string()));
+        assert!(node.account_fork(&d, &own).is_none());
+        assert!(matches!(
+            node.account_fork(&d, &other),
+            Some(NodeEvent::AccountFork { own: false, .. })
+        ));
+        assert!(node.account_fork(&device(), &own).is_some());
+        while node.account_fork(&device(), &other).is_some() {}
+        assert_eq!(
+            node.forks_warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            MAX_FORKS_WARNED
+        );
     }
 
     /// The first event matching `pred` within 20 s (earlier ones are dropped).

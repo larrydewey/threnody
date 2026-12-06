@@ -26,6 +26,13 @@ struct ChatListView: View {
                         Label("This device was removed from your account.", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange).font(.footnote)
                     }
+                    if let warning = store.forkWarning {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(warning, systemImage: "exclamationmark.shield")
+                                .foregroundStyle(.red).font(.footnote)
+                            Button("Dismiss") { store.forkWarning = nil }.font(.footnote)
+                        }
+                    }
                     ForEach(rows) { row in
                         NavigationLink(value: row.ref) {
                             ChatRowView(row: row, typing: !store.typing.isDisjoint(with: row.devices))

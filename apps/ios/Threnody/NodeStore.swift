@@ -137,6 +137,9 @@ final class NodeStore: ObservableObject {
     @Published var joinCode: String?
     /// Another device removed this one from the account.
     @Published private(set) var deviceRemoved = false
+    /// A device presented a conflicting history of an account (see
+    /// `accountFork`), until dismissed.
+    @Published var forkWarning: String?
     /// Anonymous identities' labels by id, and whether they're all open.
     @Published private(set) var personaLabels: [String: String] = [:]
     @Published private(set) var personasReady = false
@@ -395,6 +398,8 @@ final class NodeStore: ObservableObject {
             notifyContact(peer, persona: persona, node: n, body: "Scheduled message not sent: \(Self.reasonText(reason))", quiet: false)
         case let .accountChanged(account, added, _):
             accountChanged(account, added: added, persona: persona, node: n)
+        case let .accountFork(device, account, own):
+            accountFork(device: device, account: account, own: own, persona: persona)
         case .thisDeviceRemoved:
             if persona == nil {
                 deviceRemoved = true
@@ -409,6 +414,24 @@ final class NodeStore: ObservableObject {
         }
         events.send(StoreEvent(persona: persona, event: e))
         refresh()
+    }
+
+    /// A device presented a history of an account that conflicts with the
+    /// one we hold (Appendix J): only someone holding one of its device
+    /// keys can make one. The node refused it; this says so, in a
+    /// notification naming no one and at the top of the chat list until
+    /// dismissed. The node raises it at most hourly per device.
+    private func accountFork(device: String, account: String, own: Bool, persona: String?) {
+        if own {
+            forkWarning = "Device \(Self.short(device)) presented a history of your account that conflicts with this iPhone's, so one of your devices' keys may be in someone else's hands. It was refused. Check Settings → Devices and remove any device you don't recognise."
+        } else {
+            let name = conversation(account, persona: persona)?.title ?? Self.short(account)
+            forkWarning = "A device of \(name) (\(Self.short(device))) presented a conflicting history of their account, so one of their devices may be compromised. It was refused. Compare safety numbers with them before trusting their new devices."
+        }
+        notify(nil, title: "Safety alert",
+               body: own ? "One of your devices' keys may be in someone else's hands. Open Threnody for details."
+                   : "A contact's device may be compromised. Open Threnody for details.",
+               quiet: false, disappears: false)
     }
 
     /// A device joined an account: ours (say so), or a verified contact's,
@@ -804,6 +827,7 @@ final class NodeStore: ObservableObject {
         pendingJoin = false
         joinCode = nil
         deviceRemoved = false
+        forkWarning = nil
         personaLabels = [:]
         personasReady = false
         visibleChat = nil

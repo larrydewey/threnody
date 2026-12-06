@@ -911,6 +911,21 @@ object Threnody {
                             "Proved who they are. Open the chat to add them.", persona)
                     }
                 }
+                is NodeEvent.AccountFork -> {
+                    // Appendix J: only someone holding one of that account's
+                    // device keys can fork its history. The node refused it.
+                    say("! WARNING: ${short(e.device)} presented a conflicting history of account " +
+                        "${short(e.account)}: possible compromise; refused")
+                    ThrenodyService.notifyAccount(ctx, if (e.own) {
+                        "Safety alert: a device presented a history of your account that conflicts " +
+                            "with this phone's, so one of your devices' keys may be in someone else's " +
+                            "hands. It was refused. Check Devices and remove any device you don't recognise."
+                    } else {
+                        "Safety alert: a contact's device presented a conflicting history of their " +
+                            "account, so one of their devices may be compromised. It was refused. " +
+                            "Compare safety numbers before trusting their new devices."
+                    })
+                }
                 is NodeEvent.ThisDeviceRemoved -> {
                     say("! this device was removed from its account")
                     ThrenodyService.notifyAccount(ctx, "This device was removed from your account. " +
