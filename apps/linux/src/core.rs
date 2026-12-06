@@ -117,12 +117,13 @@ pub fn open_main(
             })
         });
     }
-    match keyring::get(home) {
-        Some(pw) => {
-            ThrenodyNode::open(dir, Some(pw.0.clone()), None).map_err(|_| OpenError::NeedPassphrase)
+    // The main entry's key, or one a re-seal cut short left staged.
+    for pw in keyring::candidates(home) {
+        if let Ok(node) = ThrenodyNode::open(dir.clone(), Some(pw.0.clone()), None) {
+            return Ok(node);
         }
-        None => Err(OpenError::NeedPassphrase),
     }
+    Err(OpenError::NeedPassphrase)
 }
 
 /// A conversation: a contact's account (all its devices) or a group.

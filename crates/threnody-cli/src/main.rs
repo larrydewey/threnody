@@ -340,15 +340,15 @@ pub fn load_identity(home: &Home) -> Result<Identity> {
     if !home.identity_is_sealed()? {
         return home.load_identity(None).context("loading identity");
     }
-    if let Some(pw) = keyring::get(home) {
+    let keys = keyring::candidates(home);
+    for pw in &keys {
         match home.load_identity(Some(pw.as_bytes())) {
-            Err(threnody_core::Error::Decrypt) => {
-                eprintln!(
-                    "The keyring's key no longer opens this identity; asking for the passphrase."
-                );
-            }
+            Err(threnody_core::Error::Decrypt) => {}
             r => return r.context("loading identity"),
         }
+    }
+    if !keys.is_empty() {
+        eprintln!("The keyring's key no longer opens this identity; asking for the passphrase.");
     }
     let pw = read_passphrase("Passphrase: ")?;
     match home.load_identity(Some(pw.as_bytes())) {
@@ -360,15 +360,72 @@ pub fn load_identity(home: &Home) -> Result<Identity> {
 /// The passphrase the identity is sealed with now: the keyring's if it
 /// opens it, else asked for. `None` if the identity isn't sealed.
 fn current_passphrase(home: &Home) -> Result<Option<zeroize_string::Secret>> {
+    current_with(home, &keyring::System, &|| {
+        read_passphrase("Current passphrase: ")
+    })
+}
+
+fn current_with(
+    home: &Home,
+    keys: &dyn keyring::Keys,
+    ask: &dyn Fn() -> Result<zeroize_string::Secret>,
+) -> Result<Option<zeroize_string::Secret>> {
     if !home.identity_is_sealed()? {
         return Ok(None);
     }
-    if let Some(pw) = keyring::get(home)
-        && home.load_identity(Some(pw.as_bytes())).is_ok()
-    {
+    if let Some(pw) = keyring_key(home, keys) {
         return Ok(Some(pw));
     }
-    Ok(Some(read_passphrase("Current passphrase: ")?))
+    Ok(Some(ask()?))
+}
+
+/// The key in the keyring that opens `home`'s sealed identity, if any
+/// (the main entry's, or one a cut-short re-seal left staged).
+fn keyring_key(home: &Home, keys: &dyn keyring::Keys) -> Option<zeroize_string::Secret> {
+    keys.candidates(home)
+        .into_iter()
+        .find(|pw| home.load_identity(Some(pw.as_bytes())).is_ok())
+}
+
+/// `threnody keyring on`: seals the identity with a new random key kept
+/// in the keyring; false if it already was. The new key is in the keyring
+/// (staged) before the identity is sealed with it, and the key that opens
+/// the identity now stays until the identity on disk is sealed with the
+/// new one: stopped or failing at any point, one of them opens it. Before
+/// 2.0.0 the entry was replaced first, so an interruption, or an error
+/// while writing, left the identity sealed under a key no one had.
+fn keyring_on(
+    home: &Home,
+    keys: &dyn keyring::Keys,
+    ask: &dyn Fn() -> Result<zeroize_string::Secret>,
+) -> Result<bool> {
+    if home.identity_is_sealed()?
+        && let Some(pw) = keyring_key(home, keys)
+    {
+        // A re-seal cut short after the identity was written: finish it.
+        // Otherwise there is nothing to do.
+        if keys.get(home).is_none_or(|k| k.as_bytes() != pw.as_bytes()) {
+            keys.promote(home, &pw)?;
+        }
+        return Ok(false);
+    }
+    let current = current_with(home, keys, ask)?;
+    let new = keyring::random();
+    keys.stage(home, &new)?;
+    let changed =
+        home.change_passphrase(current.as_ref().map(|p| p.as_bytes()), Some(new.as_bytes()));
+    if let Err(e) = changed {
+        keys.unstage(home);
+        return Err(match e {
+            threnody_core::Error::Decrypt => anyhow::anyhow!("wrong passphrase"),
+            e => e.into(),
+        });
+    }
+    keys.promote(home, &new).context(
+        "the identity is sealed with a new key, kept in the keyring under a \
+         temporary entry; run `threnody keyring on` again to finish",
+    )?;
+    Ok(true)
 }
 
 fn keyring_command(home: &Home, action: KeyringAction) -> Result<()> {
@@ -389,13 +446,13 @@ fn keyring_command(home: &Home, action: KeyringAction) -> Result<()> {
         };
     match action {
         KeyringAction::On => {
-            let current = current_passphrase(home)?;
-            let new = keyring::create(home)?;
-            if let Err(e) = change(current, Some(&new)) {
-                keyring::delete(home);
-                return Err(e);
+            if keyring_on(home, &keyring::System, &|| {
+                read_passphrase("Current passphrase: ")
+            })? {
+                println!("The identity is now sealed with a key kept in the system keyring.");
+            } else {
+                println!("The identity is already sealed with a key kept in the system keyring.");
             }
-            println!("The identity is now sealed with a key kept in the system keyring.");
         }
         KeyringAction::Off => {
             let current = current_passphrase(home)?;
@@ -406,8 +463,7 @@ fn keyring_command(home: &Home, action: KeyringAction) -> Result<()> {
         }
         KeyringAction::Status => {
             let sealed = home.identity_is_sealed()?;
-            let opens = keyring::get(home)
-                .is_some_and(|pw| home.load_identity(Some(pw.as_bytes())).is_ok());
+            let opens = keyring_key(home, &keyring::System).is_some();
             println!(
                 "{}",
                 match (sealed, opens) {
@@ -451,26 +507,60 @@ fn passphrase_file() -> Option<PathBuf> {
     Some(creds.join("threnody-passphrase")).filter(|p| p.exists())
 }
 
+/// Once an identity sealed as [`identity_seal`] chose has been written
+/// (`written`), makes its keyring key the main entry; if it wasn't,
+/// forgets the staged key, leaving the entry that opens what is on disk.
+fn seal_done(home: &Home, seal: &Seal, written: bool) -> Result<()> {
+    let Seal::Keyring(pw) = seal else {
+        return Ok(());
+    };
+    if !written {
+        keyring::unstage(home);
+        return Ok(());
+    }
+    keyring::promote(home, pw).context(
+        "the identity is sealed with a key kept in the keyring under a temporary \
+         entry; run `threnody keyring on` to finish",
+    )?;
+    println!("The identity key is sealed with a key kept in the system keyring.");
+    Ok(())
+}
+
+/// What a new or restored identity is sealed with.
+enum Seal {
+    /// Nothing: stored unprotected.
+    None,
+    /// A passphrase the user chose.
+    Passphrase(zeroize_string::Secret),
+    /// A random key, [`keyring::stage`]d.
+    Keyring(zeroize_string::Secret),
+}
+
+impl Seal {
+    fn key(&self) -> Option<&[u8]> {
+        match self {
+            Seal::None => None,
+            Seal::Passphrase(p) | Seal::Keyring(p) => Some(p.as_bytes()),
+        }
+    }
+}
+
 /// How a new or restored identity is sealed: by default with a key in
-/// the system keyring. Without one it is refused, unless `--no-keyring`
+/// the system keyring (staged: [`seal_done`] keeps it). Without one it is refused, unless `--no-keyring`
 /// says unprotected is what the user wants: before 1.1.0 it was stored
 /// unprotected with only a line on stderr, easy to miss on a server.
-fn identity_seal(
-    home: &Home,
-    passphrase: bool,
-    no_keyring: bool,
-) -> Result<Option<zeroize_string::Secret>> {
+fn identity_seal(home: &Home, passphrase: bool, no_keyring: bool) -> Result<Seal> {
     if passphrase {
-        return Ok(Some(new_passphrase()?));
+        return Ok(Seal::Passphrase(new_passphrase()?));
     }
     if no_keyring {
-        return Ok(None);
+        return Ok(Seal::None);
     }
-    match keyring::create(home) {
-        Ok(pw) => {
-            println!("The identity key is sealed with a key kept in the system keyring.");
-            Ok(Some(pw))
-        }
+    // Staged, not stored: the key that opens an identity there now stays
+    // until the new one is written ([`seal_done`]).
+    let pw = keyring::random();
+    match keyring::stage(home, &pw) {
+        Ok(()) => Ok(Seal::Keyring(pw)),
         Err(e) => bail!(
             "no system keyring ({e:#}) to seal the identity key with. \
              Use --passphrase (or THRENODY_PASSPHRASE, or a systemd credential) to seal it \
@@ -657,11 +747,15 @@ fn main() -> Result<()> {
                 );
             }
             let _lock = no_node_running(&home)?;
+            // Chosen first: with no keyring, the old identity stays.
+            let seal = identity_seal(&home, passphrase, no_keyring)?;
             // What the old identity kept is sealed under its seed and
             // names its contacts: none of it belongs to the new one.
-            home.remove_identity_files()?;
-            let pw = identity_seal(&home, passphrase, no_keyring)?;
-            let id = home.create_identity(pw.as_ref().map(|p| p.as_bytes()))?;
+            let created = home
+                .remove_identity_files()
+                .and_then(|_| home.create_identity(seal.key()));
+            seal_done(&home, &seal, created.is_ok())?;
+            let id = created?;
             println!("Created identity in {}", home.dir().display());
             println!("Fingerprint: {}", id.public().fingerprint());
         }
@@ -721,13 +815,16 @@ fn main() -> Result<()> {
                 r => r?,
             };
             let seal = identity_seal(&home, passphrase, no_keyring)?;
-            let restored =
-                match home.restore_backup(&backup, &pw.0, seal.as_ref().map(|p| p.as_bytes())) {
-                    Err(threnody_core::Error::Decrypt) => {
-                        bail!("wrong passphrase, or the backup is damaged")
-                    }
-                    r => r?,
-                };
+            // The keyring's key for the identity there now is replaced
+            // only once the restored one is written.
+            let restored = home.restore_backup(&backup, &pw.0, seal.key());
+            seal_done(&home, &seal, restored.is_ok())?;
+            let restored = match restored {
+                Err(threnody_core::Error::Decrypt) => {
+                    bail!("wrong passphrase, or the backup is damaged")
+                }
+                r => r?,
+            };
             println!(
                 "Restored {} from a backup made {}.",
                 restored.identity.public().fingerprint(),
@@ -1363,6 +1460,98 @@ fn edit_contact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An in-memory keyring that can be told to fail a step.
+    #[derive(Default)]
+    struct FakeKeys {
+        main: std::cell::RefCell<Option<String>>,
+        pending: std::cell::RefCell<Option<String>>,
+        fail_stage: std::cell::Cell<bool>,
+        fail_promote: std::cell::Cell<bool>,
+    }
+
+    impl keyring::Keys for FakeKeys {
+        fn get(&self, _: &Home) -> Option<zeroize_string::Secret> {
+            self.main.borrow().clone().map(zeroize_string::Secret)
+        }
+        fn candidates(&self, h: &Home) -> Vec<zeroize_string::Secret> {
+            let pending = self.pending.borrow().clone().map(zeroize_string::Secret);
+            self.get(h).into_iter().chain(pending).collect()
+        }
+        fn stage(&self, _: &Home, pw: &zeroize_string::Secret) -> Result<()> {
+            if self.fail_stage.get() {
+                bail!("no keyring");
+            }
+            *self.pending.borrow_mut() = Some(pw.0.clone());
+            Ok(())
+        }
+        fn promote(&self, _: &Home, pw: &zeroize_string::Secret) -> Result<()> {
+            if self.fail_promote.get() {
+                bail!("the keyring is locked");
+            }
+            *self.main.borrow_mut() = Some(pw.0.clone());
+            *self.pending.borrow_mut() = None;
+            Ok(())
+        }
+        fn unstage(&self, _: &Home) {
+            *self.pending.borrow_mut() = None;
+        }
+    }
+
+    fn opens(home: &Home, keys: &FakeKeys) -> bool {
+        keyring_key(home, keys).is_some()
+    }
+
+    /// Whatever step of `keyring on` fails, the identity on disk still
+    /// opens with a key the keyring holds (or the passphrase it had), and
+    /// running it again finishes the job.
+    #[test]
+    fn keyring_on_never_strands_the_identity() {
+        let never = || -> Result<zeroize_string::Secret> { panic!("asked for a passphrase") };
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.create_identity(None).unwrap();
+        let keys = FakeKeys::default();
+        assert!(keyring_on(&home, &keys, &never).unwrap());
+        assert!(home.identity_is_sealed().unwrap() && opens(&home, &keys));
+        assert!(keys.pending.borrow().is_none());
+        // Again: nothing changes (before, the entry was replaced first).
+        let (before, sealed) = (
+            keys.main.borrow().clone(),
+            std::fs::read(dir.path().join("identity.cbor")).ok(),
+        );
+        assert!(!keyring_on(&home, &keys, &never).unwrap());
+        assert_eq!(*keys.main.borrow(), before);
+        assert_eq!(std::fs::read(dir.path().join("identity.cbor")).ok(), sealed);
+
+        // From a passphrase, with the keyring failing to take the new key
+        // as the main entry after the identity was sealed with it: it
+        // still opens (the staged key), and running it again finishes.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.create_identity(Some(b"correct horse")).unwrap();
+        let keys = FakeKeys::default();
+        let ask = || Ok(zeroize_string::Secret("correct horse".into()));
+        keys.fail_promote.set(true);
+        assert!(keyring_on(&home, &keys, &ask).is_err());
+        assert!(opens(&home, &keys), "stranded by a failed promote");
+        keys.fail_promote.set(false);
+        assert!(!keyring_on(&home, &keys, &never).unwrap());
+        assert!(keys.pending.borrow().is_none() && opens(&home, &keys));
+
+        // A wrong passphrase, or no keyring: nothing changes.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        home.create_identity(Some(b"correct horse")).unwrap();
+        let keys = FakeKeys::default();
+        let wrong = || Ok(zeroize_string::Secret("wrong".into()));
+        assert!(keyring_on(&home, &keys, &wrong).is_err());
+        assert!(keys.main.borrow().is_none() && keys.pending.borrow().is_none());
+        assert!(home.load_identity(Some(b"correct horse")).is_ok());
+        keys.fail_stage.set(true);
+        assert!(keyring_on(&home, &keys, &ask).is_err());
+        assert!(home.load_identity(Some(b"correct horse")).is_ok());
+    }
 
     #[test]
     fn a_backup_age_is_how_long_ago_it_was_made() {

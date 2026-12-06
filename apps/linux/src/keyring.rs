@@ -28,6 +28,18 @@ pub fn get(home: &Path) -> Option<Secret> {
     entry(home).ok()?.get_password().ok().map(Secret)
 }
 
+/// The keys the keyring holds for `home` that may open its identity: the
+/// main entry's, then one a `threnody keyring on` (or a restore) that was
+/// cut short left staged under "<dir> pending", as the CLI names it.
+pub fn candidates(home: &Path) -> Vec<Secret> {
+    let pending = std::path::absolute(home)
+        .ok()
+        .and_then(|dir| keyring::Entry::new(SERVICE, &format!("{} pending", dir.display())).ok())
+        .and_then(|e| e.get_password().ok())
+        .map(Secret);
+    get(home).into_iter().chain(pending).collect()
+}
+
 /// Makes a random passphrase for `home` and stores it, replacing any old one.
 pub fn create(home: &Path) -> Result<Secret, String> {
     let pw = random();
@@ -92,6 +104,11 @@ pub fn delete_lock_pepper(home: &Path) {
 /// Forgets the keyring entry for `home` (no error if there is none).
 pub fn delete(home: &Path) {
     if let Ok(e) = entry(home) {
+        let _ = e.delete_credential();
+    }
+    if let Ok(dir) = std::path::absolute(home)
+        && let Ok(e) = keyring::Entry::new(SERVICE, &format!("{} pending", dir.display()))
+    {
         let _ = e.delete_credential();
     }
 }
