@@ -123,6 +123,7 @@ struct ChatView: View {
     @State private var previewURL: URL?
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var lock = AppLock.shared
 
     private var node: ThrenodyNode? { store.node(for: ref.persona) }
     private var convo: Conversation? {
@@ -359,6 +360,10 @@ struct ChatView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await load() } }
+        }
+        // What came while locked is read once it can be seen.
+        .onChange(of: lock.locked) { _, locked in
+            if !locked { Task { await load() } }
         }
         .onChange(of: text) { _, t in
             sendTyping(focused && !t.isEmpty)
@@ -724,7 +729,9 @@ struct ChatView: View {
         look = (try? await offMain { try t.theme() }) ?? nil
         ownLook = (try? await offMain { t.ownLook() }) ?? false
         mayTheme = (try? await offMain { t.mayTheme() }) ?? true
-        guard scenePhase == .active else { return }
+        // Behind the lock screen the chat stays mounted and the scene
+        // active, but nobody sees it: nothing is read yet.
+        guard scenePhase == .active, !lock.locked else { return }
         _ = try? await offMain { t.markSeen() }
         // Incoming messages now on screen are read: reported to contacts
         // we accepted, unless read receipts are off.

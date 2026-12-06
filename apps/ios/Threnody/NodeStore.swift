@@ -468,6 +468,10 @@ final class NodeStore: ObservableObject {
         }
     }
 
+    /// Whether the open chat is seen: the app in front and not behind its
+    /// lock screen (which leaves the chat mounted and the scene active).
+    private var shown: Bool { active && !AppLock.shared.locked }
+
     /// Private notifications, on unless turned off in Settings: a
     /// notification says only "New message", not who wrote or what.
     static var privateNotifications: Bool {
@@ -475,7 +479,7 @@ final class NodeStore: ObservableObject {
     }
 
     private func notifyContact(_ peer: String, persona: String?, node n: ThrenodyNode, body: String, quiet: Bool) {
-        if active && visibleChat?.persona == persona && visibleDevices.contains(peer) { return }
+        if shown && visibleChat?.persona == persona && visibleDevices.contains(peer) { return }
         let c = conversation(peer, persona: persona)
         // A disappearing message's text would outlive it in the notification.
         // If it can't be told, it is taken to disappear.
@@ -499,7 +503,7 @@ final class NodeStore: ObservableObject {
     private func notify(_ ref: ChatRef?, title: String?, body: String, quiet: Bool, anonymous: Bool = false,
                         disappears: Bool, safety: Bool = false) {
         guard !quiet else { return }
-        if let ref, active, visibleChat == ref { return }
+        if let ref, shown, visibleChat == ref { return }
         let content = UNMutableNotificationContent()
         content.sound = .default
         content.categoryIdentifier = Paths.messageCategory
