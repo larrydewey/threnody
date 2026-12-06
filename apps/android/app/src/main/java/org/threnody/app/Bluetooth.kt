@@ -40,7 +40,7 @@ object Bluetooth {
     const val SERVICE = "7e9f0e1c-3b5a-4c7e-9d2a-5f1e8b6c4a01"
     private val uuid = ParcelUuid(UUID.fromString(SERVICE))
     private const val REFRESH_MS = 60_000L
-    /** Must match `threnody-cli`'s `ble::MAX_SDU`. */
+    /** Must match `threnody_radio::ble::MAX_SDU` (crates/threnody-radio/src/ble.rs). */
     private const val MAX_SDU = 4096
 
     private val main = Handler(Looper.getMainLooper())
