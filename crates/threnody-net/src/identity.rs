@@ -113,7 +113,9 @@ impl Node {
             .verify(&self.identity())
             .map_err(|_| NetError::NotAllowed("the proof doesn't name this identity".into()))?;
         if !self.supports(peer, FEATURE_IDENTITY) {
-            return Err(NetError::NotAllowed("%s".into()));
+            return Err(NetError::NotAllowed(
+                "their app can't be shown who you are yet".into(),
+            ));
         }
         let b = IdentityMsg::Reveal {
             proof: Box::new(proof),
@@ -178,7 +180,9 @@ impl Node {
 
     fn main_only(&self) -> Result<()> {
         if self.shared.persona {
-            return Err(NetError::NotAllowed("%s".into()));
+            return Err(NetError::NotAllowed(
+                "only your main identity can do that".into(),
+            ));
         }
         Ok(())
     }
