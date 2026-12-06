@@ -453,6 +453,11 @@ async fn power_cycle(adapter: &bluer::Adapter) {
     tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
+/// How often one device's adverts are looked at.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// Devices remembered before those not heard for [`LOOK_EVERY`] go.
+const MAX_HEARD: usize = 512;
+
 /// How long one discovery run lasts before we restart it to hear
 /// everything again (well inside the 45 s dialing fallback).
 const RESCAN: Duration = Duration::from_secs(30);
@@ -479,7 +484,9 @@ async fn auto_dial(
         })
         .await
         .ok();
-    // Look at each device at most every few seconds.
+    // Look at each device at most every few seconds. Anyone nearby can
+    // advertise from a new random address as often as it likes, so what
+    // is older than that is forgotten as the map grows.
     let mut last: HashMap<Address, std::time::Instant> = HashMap::new();
     loop {
         let events = adapter.discover_devices_with_changes().await?;
@@ -500,10 +507,7 @@ async fn auto_dial(
             let AdapterEvent::DeviceAdded(addr) = ev else {
                 continue;
             };
-            if last
-                .get(&addr)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            {
+            if last.get(&addr).is_some_and(|t| t.elapsed() < LOOK_EVERY) {
                 continue;
             }
             let Ok(dev) = adapter.device(addr) else {
@@ -515,6 +519,9 @@ async fn auto_dial(
             let Some(adv) = data.remove(&uuid) else {
                 continue;
             };
+            if last.len() >= MAX_HEARD {
+                last.retain(|_, t| t.elapsed() < LOOK_EVERY);
+            }
             last.insert(addr, std::time::Instant::now());
             let Some((peer, psm)) = node.ble_heard(&adv) else {
                 continue;
