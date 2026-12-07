@@ -1,0 +1,2 @@
+- Fixes out-of-bounds reads in the BLAKE3 hashing code on processors with AVX2 or AVX-512, which could crash the app.
+- Updated TLS library for the QUIC transport.

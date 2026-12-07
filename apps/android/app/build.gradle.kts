@@ -17,8 +17,8 @@ android {
         // the workspace version in Cargo.toml (checked below; the code is
         // major * 1000000 + minor * 1000 + patch, so a build from the laptop
         // installs over a release); each release's "prepare" commit bumps both.
-        versionCode = 2000000
-        versionName = "2.0.0"
+        versionCode = 2000001
+        versionName = "2.0.1"
         val workspace = workspaceVersion()
         check(versionName == workspace && versionCode == codeOf(workspace)) {
             "app/build.gradle.kts has $versionName ($versionCode) but Cargo.toml has $workspace " +
