@@ -227,7 +227,7 @@ So DHT rendezvous is the bridge to a relay network, and afterwards a fallback. T
 
 ## Dependencies
 
-- `quinn` (QUIC), with `rustls` on the `ring` backend.
+- `quinn` (QUIC), with `rustls` on the `ring` backend. Its TLS key exchange is classical, which rustls warns about since 0.23.48. That is enough here: the certificate is never checked, and the Threnody handshake inside every connection is post-quantum (Appendix A).
 - `rcgen`, for the throwaway certificate.
 - `mainline`, for the DHT client and BEP 44 storage.
 - `port-control-client`, for section 0 (UPnP IGD, PCP, NAT-PMP).

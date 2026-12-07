@@ -262,6 +262,13 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 
 fn configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig)> {
+    // rustls 0.23.48 deprecates the ring provider because it has no
+    // post-quantum key exchange. Here TLS only carries the session: its
+    // certificate is a throwaway and is never checked (`AnyCertificate`),
+    // and every connection runs Threnody's own handshake inside it, with
+    // X-Wing (ML-KEM-768 and X25519) keys (Appendix A). So ring stays,
+    // rather than aws-lc-rs and the C build it needs on every platform.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert =
         rcgen::generate_simple_self_signed(vec!["threnody".to_owned()]).map_err(tls_error)?;
