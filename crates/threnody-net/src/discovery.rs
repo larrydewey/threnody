@@ -17,6 +17,66 @@ use crate::error::Result;
 use crate::node::{Event, Node};
 use crate::relay::Hidden;
 
+/// How long the device's interface prefixes are kept before reading them
+/// again: networks come and go, but not per connection.
+const PREFIXES_FOR: Duration = Duration::from_secs(5);
+
+/// This device's own interface prefixes (address, prefix length), loopback
+/// left out. `None` where the interfaces can't be read.
+fn own_prefixes() -> Option<Vec<(IpAddr, u8)>> {
+    type Prefixes = Option<Vec<(IpAddr, u8)>>;
+    static CACHE: std::sync::Mutex<Option<(Instant, Prefixes)>> = std::sync::Mutex::new(None);
+    let mut cache = crate::node::lock(&CACHE);
+    if let Some((at, p)) = cache.as_ref()
+        && at.elapsed() < PREFIXES_FOR
+    {
+        return p.clone();
+    }
+    let read = if_addrs::get_if_addrs().ok().map(|ifs| {
+        ifs.iter()
+            .filter(|i| !i.is_loopback())
+            // A whole-space prefix (some tunnels) is no link.
+            .map(|i| match &i.addr {
+                if_addrs::IfAddr::V4(a) => (IpAddr::V4(a.ip), a.prefixlen),
+                if_addrs::IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen),
+            })
+            .filter(|&(_, len)| len > 0)
+            .collect::<Vec<_>>()
+    });
+    *cache = Some((Instant::now(), read.clone()));
+    read
+}
+
+/// Whether `ip` lies inside one of `prefixes`.
+pub(crate) fn in_prefixes(ip: IpAddr, prefixes: &[(IpAddr, u8)]) -> bool {
+    let ip = ip.to_canonical();
+    prefixes
+        .iter()
+        .any(|&(net, len)| match (ip, net.to_canonical()) {
+            (IpAddr::V4(a), IpAddr::V4(n)) => {
+                let len = u32::from(len.min(32));
+                let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+                u32::from(a) & mask == u32::from(n) & mask
+            }
+            (IpAddr::V6(a), IpAddr::V6(n)) => {
+                let len = u32::from(len.min(128));
+                let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+                u128::from(a) & mask == u128::from(n) & mask
+            }
+            _ => false,
+        })
+}
+
+/// Whether `ip` is on one of this device's links (see [`Node::is_local`]).
+/// An address in a private range but behind a router (a carrier's
+/// network, say) is not; a global address on the same link is.
+fn on_link(ip: IpAddr) -> bool {
+    match own_prefixes() {
+        Some(p) if !p.is_empty() => in_prefixes(ip, &p),
+        _ => is_local_address(ip),
+    }
+}
+
 /// Bluetooth LE service UUID for Threnody. Devices advertise service data
 /// under it: a beacon ([`Node::ble_beacon`]) whose port field is the L2CAP
 /// PSM they listen on.
@@ -192,10 +252,13 @@ impl Node {
         self.discoverable() || self.link_code_out() || self.admission_legacy()
     }
 
-    /// Whether connections from `ip` count as local for admission (see
+    /// Whether connections from `ip` count as local for admission: it is
+    /// inside one of this device's own interface prefixes (on the same
+    /// link, whatever its address range), or, where those can't be read,
+    /// a private or link-local address (see
     /// `threnody_core::discovery::is_local_address`).
     pub(crate) fn is_local(&self, ip: std::net::IpAddr) -> bool {
-        is_local_address(ip)
+        on_link(ip)
             || (ip.to_canonical().is_loopback()
                 && self
                     .shared
@@ -433,6 +496,32 @@ mod tests {
     use super::*;
     use crate::node::lock;
     use crate::{AcceptPolicy, NodeConfig};
+
+    #[test]
+    fn local_means_inside_one_of_our_prefixes() {
+        let ours: Vec<(IpAddr, u8)> = vec![
+            ("2001:db8:1:2::10".parse().unwrap(), 64),
+            ("203.0.113.7".parse().unwrap(), 24),
+            ("fe80::1".parse().unwrap(), 64),
+        ];
+        // Global addresses on the same link are local.
+        assert!(in_prefixes("2001:db8:1:2::99".parse().unwrap(), &ours));
+        assert!(in_prefixes("203.0.113.200".parse().unwrap(), &ours));
+        assert!(in_prefixes("::ffff:203.0.113.9".parse().unwrap(), &ours));
+        assert!(in_prefixes("fe80::abcd".parse().unwrap(), &ours));
+        // Elsewhere, private ranges included, they are not.
+        assert!(!in_prefixes("2001:db8:1:3::99".parse().unwrap(), &ours));
+        assert!(!in_prefixes("203.0.114.1".parse().unwrap(), &ours));
+        assert!(!in_prefixes("10.1.2.3".parse().unwrap(), &ours));
+        assert!(in_prefixes(
+            "10.1.2.3".parse().unwrap(),
+            &[("10.0.0.1".parse().unwrap(), 8)]
+        ));
+        assert!(in_prefixes(
+            "192.0.2.1".parse().unwrap(),
+            &[("192.0.2.1".parse().unwrap(), 32)]
+        ));
+    }
 
     #[test]
     fn contacts_on_older_versions_keep_the_radio_listener_open() {
