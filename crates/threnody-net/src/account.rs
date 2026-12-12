@@ -41,7 +41,7 @@ use crate::node::{Event, Node, lock};
 pub const LINK_CODE_TTL: Duration = Duration::from_secs(600);
 /// How long link codes stay good after the app stops showing them (see
 /// [`Node::close_link_codes`]).
-pub const LINK_CLOSE_GRACE: Duration = Duration::from_secs(120);
+pub const LINK_CLOSE_GRACE: Duration = Duration::from_secs(60);
 const LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg_attr(test, derive(Debug, PartialEq))]

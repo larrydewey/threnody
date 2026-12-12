@@ -3178,7 +3178,7 @@ PersistentKeepalive = 25\n",
     }
 
     /// The app stopped showing its link code (its dialog closed): codes go
-    /// within two minutes.
+    /// within a minute.
     pub fn close_link_codes(&self) {
         self.node.close_link_codes();
     }
