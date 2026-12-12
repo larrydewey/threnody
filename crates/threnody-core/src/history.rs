@@ -947,8 +947,12 @@ impl History {
         self.prune(now_ms);
     }
 
-    /// Drops expired entries and enforces [`MAX_ENTRIES`]. Returns true if
-    /// anything was removed.
+    /// Drops expired entries and enforces [`MAX_ENTRIES`] and
+    /// [`MAX_STORED_BYTES`] (for every kind of conversation, groups and
+    /// notes included). Entries hold where a file is, never its contents:
+    /// a file an entry dropped here pointed to is deleted by the app only
+    /// once no entry anywhere names it (see `Home::file_locations`).
+    /// Returns true if anything was removed or cut.
     pub fn prune(&mut self, now_ms: u64) -> bool {
         let before = self.entries.len();
         let expired: Vec<Entry> = self
