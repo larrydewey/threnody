@@ -46,20 +46,21 @@ fn node(dir: &std::path::Path, name: &str) -> (Node, UnboundedReceiver<Event>) {
 }
 
 fn dir_bytes(p: &std::path::Path) -> u64 {
-    let mut n = 0;
+    // Files saved meanwhile come and go (written aside, then renamed):
+    // one gone between listing and looking counts as nothing.
     let Ok(rd) = std::fs::read_dir(p) else {
         return 0;
     };
-    for e in rd {
-        let e = e.unwrap();
-        let m = e.metadata().unwrap();
-        n += if m.is_dir() {
-            dir_bytes(&e.path())
-        } else {
-            m.len()
-        };
-    }
-    n
+    rd.flatten()
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        .map(|(path, m)| {
+            if m.is_dir() {
+                dir_bytes(&path)
+            } else {
+                m.len()
+            }
+        })
+        .sum()
 }
 
 /// Waits a while for what `brx` brings; how many requests came.
