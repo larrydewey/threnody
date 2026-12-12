@@ -1624,13 +1624,26 @@ impl Home {
     ) -> Result<History> {
         let _lock = history_lock();
         let mut h = self.load_history(identity, c, now_ms)?;
+        self.append_loaded(identity, c, &mut h, e, now_ms)?;
+        Ok(h)
+    }
+
+    /// [`Home::append_history`] to `h`, `c`'s history as just loaded
+    /// (under [`history_lock`]), saving it.
+    pub fn append_loaded(
+        &self,
+        identity: &Identity,
+        c: ConversationId,
+        h: &mut History,
+        e: Entry,
+        now_ms: u64,
+    ) -> Result<()> {
         // Start counting unread messages: what came before is read.
         if h.seen_ms == 0 {
             h.seen_ms = h.entries.last().map_or(1, |l| l.at_ms.max(1));
         }
         h.push(e, now_ms);
-        self.save_history(identity, c, &h)?;
-        Ok(h)
+        self.save_history(identity, c, h)
     }
 
     /// Records that `device` acknowledged the outgoing entry `local_id`.

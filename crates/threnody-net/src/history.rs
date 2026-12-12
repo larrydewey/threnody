@@ -71,6 +71,58 @@ pub struct Extras {
     pub card: Option<threnody_core::card::Card>,
 }
 
+/// An entry recorded at `now`; `timer` is the message's own expiry in
+/// seconds.
+#[allow(clippy::too_many_arguments)]
+fn new_entry(
+    now: u64,
+    device: [u8; 32],
+    outgoing: bool,
+    text: &str,
+    offline: bool,
+    timer: Option<u32>,
+    remote_id: u64,
+    extras: Extras,
+) -> Entry {
+    // A card with a time of its own goes then, or with the chat's
+    // timer if that comes first.
+    let card_expiry = extras
+        .card
+        .as_ref()
+        .filter(|c| c.expires_in_s != 0)
+        .map(|c| now + u64::from(c.expires_in_s) * 1000);
+    let expires_at_ms = match (timer.map(|s| now + u64::from(s) * 1000), card_expiry) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Entry {
+        at_ms: now,
+        outgoing,
+        device,
+        text: text.to_owned(),
+        offline,
+        expires_at_ms,
+        file: None,
+        local_id: 0,
+        delivered: false,
+        recipients: 0,
+        delivered_to: Vec::new(),
+        remote_id,
+        edited_ms: 0,
+        read_ms: 0,
+        reactions: Vec::new(),
+        quote: extras.quote,
+        mentions: extras.mentions,
+        poll: None,
+        forwarded: extras.forwarded,
+        list: None,
+        ticked_ms: 0,
+        preview: extras.preview,
+        card: extras.card,
+        notice: None,
+    }
+}
+
 /// A fresh album id for files sent together.
 pub fn album_id() -> u64 {
     local_id()
@@ -85,6 +137,74 @@ pub(crate) enum Recorded {
     Duplicate,
     /// It couldn't be stored (a full disk, no file descriptors left).
     Failed,
+    /// A message request past what one request keeps (see
+    /// [`REQUEST_ENTRIES`]): taken, but neither stored nor shown.
+    Dropped,
+    /// A message request while requests arrive faster than they are
+    /// stored (see [`REQUESTS_PER_SECOND`]): not taken now.
+    Later,
+}
+
+/// Of a message request (from someone not accepted), at most this much
+/// text is kept: requests are read before anyone accepts them, and a
+/// sender who wants to say more can once accepted. Longer texts are cut,
+/// with an ellipsis.
+pub const REQUEST_TEXT: usize = 2048;
+/// At most this many messages of one request are kept, and at most
+/// [`REQUEST_BYTES`] of their text; later ones are taken (so they aren't
+/// sent again) but neither stored nor shown until the request is accepted.
+pub const REQUEST_ENTRIES: usize = 20;
+pub const REQUEST_BYTES: usize = 16 * 1024;
+/// Message requests stored per second at most, across every sender, with
+/// bursts of [`REQUEST_BURST`]: storing them never crowds out contacts'
+/// messages. Those beyond wait with their senders.
+pub const REQUESTS_PER_SECOND: f64 = 10.0;
+pub const REQUEST_BURST: f64 = 20.0;
+
+/// The pace at which message requests are stored (see
+/// [`REQUESTS_PER_SECOND`]).
+#[derive(Debug)]
+pub(crate) struct RequestPace {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl Default for RequestPace {
+    fn default() -> Self {
+        Self {
+            tokens: REQUEST_BURST,
+            at: std::time::Instant::now(),
+        }
+    }
+}
+
+impl RequestPace {
+    /// Takes one request's place, if there is one now.
+    pub(crate) fn take(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let earned = now.duration_since(self.at).as_secs_f64() * REQUESTS_PER_SECOND;
+        self.tokens = (self.tokens + earned).min(REQUEST_BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// `text` cut to at most [`REQUEST_TEXT`] bytes (on a character
+/// boundary), with an ellipsis if anything was cut.
+pub(crate) fn bounded_request_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= REQUEST_TEXT {
+        return text.into();
+    }
+    let mut end = REQUEST_TEXT - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end]).into()
 }
 
 impl Node {
@@ -1653,43 +1773,9 @@ impl Node {
             self.unarchive(conv);
         }
         let now = now_ms();
-        // A card with a time of its own goes then, or with the chat's
-        // timer if that comes first.
-        let card_expiry = extras
-            .card
-            .as_ref()
-            .filter(|c| c.expires_in_s != 0)
-            .map(|c| now + u64::from(c.expires_in_s) * 1000);
-        let expires_at_ms = match (timer.map(|s| now + u64::from(s) * 1000), card_expiry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let entry = Entry {
-            at_ms: now,
-            outgoing,
-            device,
-            text: text.to_owned(),
-            offline,
-            expires_at_ms,
-            file: None,
-            local_id: 0,
-            delivered: false,
-            recipients: 0,
-            delivered_to: Vec::new(),
-            remote_id,
-            edited_ms: 0,
-            read_ms: 0,
-            reactions: Vec::new(),
-            quote: extras.quote,
-            mentions: extras.mentions,
-            poll: None,
-            forwarded: extras.forwarded,
-            list: None,
-            ticked_ms: 0,
-            preview: extras.preview,
-            card: extras.card,
-            notice: None,
-        };
+        let entry = new_entry(
+            now, device, outgoing, text, offline, timer, remote_id, extras,
+        );
         if let Err(e) = self
             .shared
             .home
@@ -1847,17 +1933,52 @@ impl Node {
             return Recorded::New;
         };
         let conv = self.conversation_for(from);
+        // A message request is kept short, and stored at a pace, so that
+        // strangers can't make the history (and the lock every
+        // conversation shares) slow for contacts.
+        let request = !self.is_accepted(from);
+        if request && !lock(&self.shared.request_pace).take() {
+            return Recorded::Later;
+        }
+        let now = now_ms();
         // Held until it is recorded, so two copies can't both pass.
         let lock = threnody_core::history::history_lock();
+        // Loaded once, for every check below and the append.
+        let mut h = match self
+            .shared
+            .home
+            .load_history(self.identity_ref(), conv, now)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("threnody: failed to load history: {e}");
+                return Recorded::Failed;
+            }
+        };
         if *id != 0
-            && self.history(conv).is_ok_and(|h| {
-                h.entries()
-                    .iter()
-                    .any(|e| !e.outgoing && e.device == *from.as_bytes() && e.remote_id == *id)
-            })
+            && h.entries()
+                .iter()
+                .any(|e| !e.outgoing && e.device == *from.as_bytes() && e.remote_id == *id)
         {
             return Recorded::Duplicate;
         }
+        if request {
+            let (count, bytes) = h
+                .entries()
+                .iter()
+                .filter(|e| !e.outgoing)
+                .fold((0, 0), |(n, b), e| (n + 1, b + e.text.len()));
+            if count >= REQUEST_ENTRIES || bytes >= REQUEST_BYTES {
+                return Recorded::Dropped;
+            }
+        }
+        // The conversation's own setting, else the default (as
+        // `effective_timer`, without loading it again).
+        let current = match h.timer_s {
+            Some(0) => None,
+            Some(t) => Some(t),
+            None => self.default_timer(),
+        };
         // `Some(0)`: turned off on purpose. No timer at all from a peer that
         // would have said so means it never chose one: ours stands, and
         // it adopts ours from our next message. From an older peer it may
@@ -1868,15 +1989,11 @@ impl Node {
         let expiry = if chosen {
             expires_in_s.filter(|&s| s > 0)
         } else {
-            self.effective_timer(conv)
+            current
         };
         let mut timer_note = None;
-        if chosen
-            && self.effective_timer(conv) != expiry
-            && let Ok(mut h) = self.history(conv)
-        {
+        if chosen && current != expiry {
             h.timer_s = Some(expiry.unwrap_or(0));
-            let _ = self.shared.home.save_history(self.identity_ref(), conv, &h);
             self.emit(Event::TimerChanged {
                 peer: *from,
                 secs: expiry,
@@ -1884,22 +2001,42 @@ impl Node {
             // Noted once the lock below lets go.
             timer_note = Some(expiry.unwrap_or(0));
         }
-        let stored = self.record_with_id(
-            conv,
+        let text = if request {
+            bounded_request_text(body)
+        } else {
+            body.as_str().into()
+        };
+        let entry = new_entry(
+            now,
             *from.as_bytes(),
             false,
-            body,
+            &text,
             offline,
             expiry,
             *id,
             Extras {
                 quote: quote.clone(),
                 forwarded: *forwarded,
-                preview: preview.as_deref().cloned(),
+                // A request's link card, picture and all, waits for
+                // acceptance: the sender can send it again then.
+                preview: (!request).then(|| preview.as_deref().cloned()).flatten(),
                 card: card.as_deref().cloned(),
                 ..Extras::default()
             },
         );
+        self.unarchive(conv);
+        let stored =
+            match self
+                .shared
+                .home
+                .append_loaded(self.identity_ref(), conv, &mut h, entry, now)
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("threnody: failed to save history: {e}");
+                    false
+                }
+            };
         drop(lock);
         if let Some(secs) = timer_note {
             self.add_notice(conv, false, *from.as_bytes(), Notice::Timer { secs });

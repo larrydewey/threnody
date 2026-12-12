@@ -601,6 +601,8 @@ pub(crate) struct Shared {
     pub(crate) pace_messages: std::sync::atomic::AtomicBool,
     /// Disappearing timer (s) for conversations without one; 0 = off.
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
+    /// The pace at which message requests are stored.
+    pub(crate) request_pace: Mutex<crate::history::RequestPace>,
     /// Our tunnel port and WireGuard public key, while tunnels are on.
     pub(crate) tunnel: Mutex<Option<(u16, [u8; 32])>>,
     /// WireGuard peers offered us, for config and live apply.
@@ -1049,6 +1051,7 @@ impl Node {
             keep_sent_secrets: std::sync::atomic::AtomicBool::new(false),
             pace_messages: std::sync::atomic::AtomicBool::new(false),
             default_timer: std::sync::atomic::AtomicU32::new(0),
+            request_pace: Mutex::default(),
             tunnel: Mutex::new(tunnel),
             tunnel_peers: Mutex::new(HashMap::new()),
             tunnel_io: Mutex::new(()),
@@ -3023,19 +3026,21 @@ where
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
                             let recorded = node.record_incoming(&peer, &msg, false);
-                            if recorded == Recorded::Failed
+                            if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
                                 // Not stored (a full disk, no file descriptors
-                                // left): unacknowledged, it stays with the
-                                // sender, who sends it again.
+                                // left, or requests arriving too fast):
+                                // unacknowledged, it stays with the sender,
+                                // who sends it again.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
                                 continue;
                             }
                             // A text already here (through a mailbox too)
-                            // doesn't show again.
-                            if recorded != Recorded::Duplicate {
+                            // doesn't show again, nor does one past what a
+                            // request keeps.
+                            if matches!(recorded, Recorded::New | Recorded::Failed) {
                                 if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
