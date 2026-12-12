@@ -423,6 +423,7 @@ object Threnody {
     private const val ACTIVE_MS = 10 * 60_000L
 
     /** A message came or went: keep the standby path warm for a while. */
+    /** The main identity was active (an anonymous identity's activity isn't counted). */
     fun touch() {
         lastActivity = System.currentTimeMillis()
         updateStandby()
@@ -439,8 +440,10 @@ object Threnody {
         // A standby on Wi-Fi (just joined, not default yet) costs nothing
         // to keep warm; one on mobile data costs radio time.
         val standbyWifi = standbyNet?.let { nets[it] } == true
+        // Only the main identity's calls count (see touch).
+        val mainCall = Calls.current.let { it != null && it.persona == null }
         val warm = forceWarm ?: (standbyWifi || (onWifi && (visible > 0 || wifiWeak ||
-            Calls.current != null || System.currentTimeMillis() - lastActivity < ACTIVE_MS)))
+            mainCall || System.currentTimeMillis() - lastActivity < ACTIVE_MS)))
         n.setStandbyWarm(warm)
     }
 
@@ -904,7 +907,10 @@ object Threnody {
                         if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
                     }
                     is NodeEvent.Message -> {
-                        touch()
+                        // Only the main identity's chats keep it warm: an
+                        // anonymous identity's activity mustn't show in
+                        // the main identity's traffic.
+                        if (persona == null) touch()
                         // The log is for transports, not content.
                         say("* message from ${short(e.peer)} (${e.text.length} chars)")
                         val contacts = node.contacts()

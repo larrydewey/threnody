@@ -712,7 +712,7 @@ class ChatActivity : Activity() {
      * files; the plain recording is deleted either way.
      */
     private fun sendClip(file: java.io.File, measured: Long, video: Boolean) {
-        Threnody.touch()
+        if (persona == null) Threnody.touch()
         Threading.background {
             var location: String? = null
             // The file's own length when it says, else as timed.
@@ -2713,7 +2713,7 @@ class ChatActivity : Activity() {
         replyingTo(null)
         typingHandler.removeCallbacks(stopTyping)
         compose.setText("") // also says we stopped typing
-        Threnody.touch()
+        if (persona == null) Threnody.touch()
         synchronized(pending) { pending.add(item) }
         refreshSoon()
         Threading.background {
