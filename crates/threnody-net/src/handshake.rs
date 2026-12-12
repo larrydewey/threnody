@@ -29,8 +29,26 @@ pub async fn initiate<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    initiate_admitted(s, identity, expect, None::<fn(&[u8]) -> Vec<u8>>).await
+}
+
+/// [`initiate`], sending first the admission frame `admit` makes from
+/// HS1, if any (radio links, see `threnody_core::discovery::admission`).
+pub async fn initiate_admitted<S, F>(
+    s: &mut S,
+    identity: &Identity,
+    expect: Option<Fingerprint>,
+    admit: Option<F>,
+) -> Result<SecureChannel>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> Vec<u8>,
+{
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let (ini, hs1) = Initiator::start(identity)?;
+        if let Some(admit) = admit {
+            write_frame(s, &admit(&hs1)).await?;
+        }
         write_frame(s, &hs1).await?;
         let hs2 = next(s).await?;
         let auth = ini.authenticate(&hs2)?;

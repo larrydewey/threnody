@@ -86,18 +86,27 @@ async fn idle_tcp_connections_are_capped_per_source() {
 
 #[tokio::test]
 async fn radio_links_share_one_allowance_for_handshakes() {
+    use threnody_core::handshake::Initiator;
+    use threnody_net::frame::write_frame;
     let dir = tempfile::tempdir().unwrap();
     let (bob, _brx) = node(&dir, "bob");
-    // Sixteen links whose far end never speaks.
+    // Answering anyone, as when connecting to someone new by hand.
+    bob.set_discoverable(Some(Duration::from_secs(60)));
+    // Sixteen links whose far end sends its first handshake message and
+    // then never finishes.
     let mut ends = Vec::new();
     for _ in 0..16 {
-        let (x, y) = tokio::io::duplex(1 << 16);
+        let (mut x, y) = tokio::io::duplex(1 << 16);
+        let (_ini, hs1) = Initiator::start(&threnody_core::Identity::generate()).unwrap();
+        write_frame(&mut x, &hs1).await.unwrap();
         ends.push(x);
         let b = bob.clone();
-        tokio::spawn(async move { b.accept_stream(y, "ble", "silent".into()).await });
+        tokio::spawn(async move { b.accept_stream(y, "ble", "stalled".into()).await });
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let (_x, y) = tokio::io::duplex(1 << 16);
+    let (mut x, y) = tokio::io::duplex(1 << 16);
+    let (_ini, hs1) = Initiator::start(&threnody_core::Identity::generate()).unwrap();
+    write_frame(&mut x, &hs1).await.unwrap();
     let r = timeout(
         Duration::from_secs(1),
         bob.accept_stream(y, "ble", "one more".into()),
@@ -136,6 +145,8 @@ async fn internet_load_leaves_radio_links_their_own_allowance() {
     assert!(closed(&mut extra).await, "TCP is full");
 
     let (alice, _arx) = node(&dir, "alice");
+    // Alice is new to bob: he answers her while discoverable.
+    bob.set_discoverable(Some(Duration::from_secs(60)));
     let (x, y) = tokio::io::duplex(1 << 16);
     let b = bob.clone();
     let accepted = tokio::spawn(async move { b.accept_stream(y, "ble", "alice".into()).await });

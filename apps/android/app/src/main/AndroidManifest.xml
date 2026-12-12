@@ -77,7 +77,8 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Invites and device-link codes, from QR scans and tapped links. -->
+            <!-- Invites and directories, from QR scans and tapped links. A tapped
+                 device-link code only says where to scan or paste it. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

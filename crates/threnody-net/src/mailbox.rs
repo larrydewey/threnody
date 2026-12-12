@@ -959,9 +959,12 @@ impl Node {
             return;
         };
         let owner = bundle.owner;
+        let mutual = self.shared.mutual(&from);
         let mut book = lock(&self.shared.bundles);
         let stored = if owner == from {
-            book.insert(&from, bundle, now_ms()).is_ok()
+            // Bundles go only to mutually approved peers (`prekeys_for`):
+            // one from anyone else isn't kept.
+            mutual && book.insert(&from, bundle, now_ms()).is_ok()
         } else {
             // Forwarded by a sibling: `from` must be mutually approved and in
             // the same account as the owner, and the owner not revoked.
@@ -969,7 +972,7 @@ impl Node {
                 .account_of(&from)
                 .is_some_and(|a| a.state().has(&from) && a.state().has(&owner));
             same_account
-                && self.shared.mutual(&from)
+                && mutual
                 && !self.is_revoked(&owner)
                 && book
                     .offer_forwarded(&owner, bundle, now_ms())

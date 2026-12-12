@@ -3273,6 +3273,21 @@ PersistentKeepalive = 25\n",
         self.node.ble_beacon(psm)
     }
 
+    /// For `seconds` (0 stops it), the Bluetooth listener answers anyone,
+    /// not only mutually approved contacts that show who they are first:
+    /// for connecting to someone new by hand. Whoever connects meanwhile
+    /// learns who this device is.
+    pub fn set_discoverable(&self, seconds: u32) {
+        self.node.set_discoverable(
+            (seconds > 0).then(|| std::time::Duration::from_secs(u64::from(seconds))),
+        );
+    }
+
+    /// Whether the Bluetooth listener answers anyone right now.
+    pub fn discoverable(&self) -> bool {
+        self.node.discoverable()
+    }
+
     /// The PSM in any Threnody advert (readable without being a contact).
     pub fn ble_advert_psm(&self, data: Vec<u8>) -> Option<u16> {
         threnody_core::discovery::beacon_port(&data)
@@ -4528,6 +4543,8 @@ mod tests {
             Arc::new(Pipe(Mutex::new(None))),
             Arc::new(Pipe(Mutex::new(None))),
         );
+        // Not contacts yet: bob answers anyone over the radio for now.
+        bob.set_discoverable(600);
         let ha = alice
             .attach_link(
                 to_bob.clone(),
@@ -5492,6 +5509,7 @@ mod tests {
             ThrenodyNode::open(dir.path().join("b").display().to_string(), None, None).unwrap();
         let (a_tx, a_rx) = sync_channel::<Vec<u8>>(16);
         let (b_tx, b_rx) = sync_channel::<Vec<u8>>(16);
+        bob.set_discoverable(600);
         let ha = alice
             .attach_link(Arc::new(Radio(a_tx)), true, "ble".into(), "b".into(), None)
             .unwrap();
@@ -5592,6 +5610,7 @@ mod tests {
                 release: Mutex::new(rb),
             }),
         );
+        bob.set_discoverable(600);
         let ha = alice
             .attach_link(to_bob.clone(), true, "ble".into(), "b".into(), None)
             .unwrap();

@@ -571,6 +571,17 @@ async fn quiet(rx: &mut UnboundedReceiver<Event>, pred: impl Fn(&Event) -> bool)
 }
 
 #[tokio::test]
+async fn withdrawing_approval_drops_the_peers_prekeys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = (spawn(&dir, "a").await, spawn(&dir, "b").await);
+    link(&mut a, &mut b).await;
+    let bid = b.node.identity();
+    wait_for(|| a.node.can_send_offline(&bid)).await;
+    a.node.set_approval(&bid, false).unwrap();
+    assert!(!a.node.can_send_offline(&bid));
+}
+
+#[tokio::test]
 async fn a_blocked_contact_cannot_write_through_a_mailbox() {
     let dir = tempfile::tempdir().unwrap();
     let (mut a, mut b, mut r) = (

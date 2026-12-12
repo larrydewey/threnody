@@ -5,7 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use threnody_core::discovery::{BLE_TAGS, beacon, beacon_with, looks_like_beacon, recognise};
+use threnody_core::discovery::{
+    BLE_TAGS, admission, admitted, beacon, beacon_nonce, beacon_with, is_local_address,
+    lan_admission, lan_admitted, looks_like_beacon, recognise,
+};
+use threnody_core::message::FEATURE_ADMIT;
 use threnody_core::{PublicIdentity, now_ms};
 use tokio::net::UdpSocket;
 
@@ -37,7 +41,21 @@ pub(crate) struct BleState {
     /// Since when, and when last, we have heard each peer while not
     /// connected to it. A gap of [`BLE_SILENCE`] restarts the clock.
     heard_since: HashMap<PublicIdentity, (Instant, Instant)>,
+    /// Nonces of our recent Bluetooth beacons, for admission (newest last).
+    pub(crate) own_nonces: Vec<([u8; 16], Instant)>,
+    /// The latest beacon heard from each contact: its nonce and the key we
+    /// recognised it under, for the admission frame when we dial.
+    pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant)>,
+    /// Until when our radio listener answers anyone (see
+    /// [`Node::set_discoverable`]).
+    pub(crate) discoverable_until: Option<Instant>,
 }
+
+/// How long a beacon's nonce stays good for admission: well over the
+/// longest an advert stays up before it is refreshed.
+pub(crate) const ADMIT_NONCE_FOR: Duration = Duration::from_secs(10 * 60);
+/// At most this many recent beacon nonces are kept.
+const ADMIT_NONCES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
@@ -132,12 +150,148 @@ impl Node {
     /// fits one extended advertising PDU. Refresh it at least once per
     /// discovery epoch.
     pub fn ble_beacon(&self, psm: u16) -> Vec<u8> {
-        beacon_with(
+        let b = beacon_with(
             &self.identity(),
             &self.discovery_keys(),
             psm,
             now_ms() / 1000,
             BLE_TAGS,
+        );
+        if let Some(n) = beacon_nonce(&b) {
+            let now = Instant::now();
+            let mut st = crate::node::lock(&self.shared.ble);
+            st.own_nonces
+                .retain(|(_, t)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
+            st.own_nonces.push((n, now));
+            let over = st.own_nonces.len().saturating_sub(ADMIT_NONCES);
+            st.own_nonces.drain(..over);
+        }
+        b
+    }
+
+    /// For `duration` (`None`: stop now), the Bluetooth listener answers
+    /// anyone, not only mutually approved contacts that show who they are
+    /// first: for connecting to someone new by hand (Appendix K, *Manual*).
+    pub fn set_discoverable(&self, duration: Option<Duration>) {
+        crate::node::lock(&self.shared.ble).discoverable_until =
+            duration.map(|d| Instant::now() + d);
+    }
+
+    /// Whether the Bluetooth listener, and the listener for connections
+    /// from local addresses, answer anyone right now.
+    pub fn discoverable(&self) -> bool {
+        crate::node::lock(&self.shared.ble)
+            .discoverable_until
+            .is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Whether a connection without an admission frame gets an answer:
+    /// while discoverable, while a link code for a new device of ours is
+    /// out, or while a contact may still dial without one.
+    pub(crate) fn answers_unadmitted(&self) -> bool {
+        self.discoverable() || self.link_code_out() || self.admission_legacy()
+    }
+
+    /// Whether connections from `ip` count as local for admission (see
+    /// `threnody_core::discovery::is_local_address`).
+    pub(crate) fn is_local(&self, ip: std::net::IpAddr) -> bool {
+        is_local_address(ip)
+            || (ip.to_canonical().is_loopback()
+                && self
+                    .shared
+                    .loopback_local
+                    .load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Tests only: count loopback addresses as local for admission.
+    #[doc(hidden)]
+    pub fn treat_loopback_as_local(&self, on: bool) {
+        self.shared
+            .loopback_local
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The admission frame maker for dialing `peer`, a contact that takes
+    /// one, at the local address `addr`.
+    pub(crate) fn lan_admission_for(
+        &self,
+        addr: std::net::SocketAddr,
+        expect: Option<threnody_core::Fingerprint>,
+    ) -> Option<impl FnOnce(&[u8]) -> Vec<u8> + use<>> {
+        if !self.is_local(addr.ip()) {
+            return None;
+        }
+        let fp = expect?;
+        let (peer, key) = self
+            .contacts()
+            .iter()
+            .find(|c| c.mutually_approved() && c.key.fingerprint() == fp)
+            .and_then(|c| Some((c.key, c.discovery_key?)))?;
+        if !self.known_to_support(&peer, FEATURE_ADMIT) {
+            return None;
+        }
+        Some(move |hs1: &[u8]| lan_admission(&key, &peer, now_ms() / 1000, hs1))
+    }
+
+    /// Checks a listener admission frame for `hs1` against our contacts'
+    /// keys: the contact it shows the initiator to be.
+    pub(crate) fn lan_admitted(&self, frame: &[u8], hs1: &[u8]) -> Option<PublicIdentity> {
+        let keys = self.mutual_recognition_keys();
+        lan_admitted(
+            frame,
+            hs1,
+            &self.identity(),
+            now_ms() / 1000,
+            keys.iter().map(|(p, k)| (p, k)),
+        )
+    }
+
+    /// Whether some mutually approved contact isn't known to send an
+    /// admission frame (an older version): the radio listener, and the
+    /// listener for local addresses, then also answer connections without
+    /// one, as before.
+    pub(crate) fn admission_legacy(&self) -> bool {
+        self.contacts()
+            .iter()
+            .filter(|c| c.mutually_approved() && !c.blocked)
+            .any(|c| c.features & FEATURE_ADMIT == 0)
+    }
+
+    /// The admission frame maker for a radio dial to `peer`, if it takes
+    /// one and we heard its beacon lately.
+    pub(crate) fn radio_admission(
+        &self,
+        peer: &PublicIdentity,
+    ) -> Option<impl FnOnce(&[u8]) -> Vec<u8> + use<>> {
+        if !self.known_to_support(peer, FEATURE_ADMIT) {
+            return None;
+        }
+        let (nonce, key, at) = *crate::node::lock(&self.shared.ble).heard.get(peer)?;
+        if at.elapsed() >= ADMIT_NONCE_FOR {
+            return None;
+        }
+        let peer = *peer;
+        Some(move |hs1: &[u8]| admission(&key, &peer, &nonce, hs1))
+    }
+
+    /// Checks an admission frame for `hs1` against our recent beacons and
+    /// our contacts' keys: the contact it shows the initiator to be.
+    pub(crate) fn radio_admitted(&self, frame: &[u8], hs1: &[u8]) -> Option<PublicIdentity> {
+        let nonces: Vec<[u8; 16]> = {
+            let st = crate::node::lock(&self.shared.ble);
+            st.own_nonces
+                .iter()
+                .filter(|(_, t)| t.elapsed() < ADMIT_NONCE_FOR)
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        let keys = self.mutual_recognition_keys();
+        admitted(
+            frame,
+            hs1,
+            &self.identity(),
+            &nonces,
+            keys.iter().map(|(p, k)| (p, k)),
         )
     }
 
@@ -155,12 +309,30 @@ impl Node {
             return None;
         }
         let keys = self.mutual_recognition_keys();
-        let found = recognise(data, keys.iter().map(|(p, k)| (p, k)), now_ms() / 1000);
+        let now_s = now_ms() / 1000;
+        let found = recognise(data, keys.iter().map(|(p, k)| (p, k)), now_s);
         let sessions = self.sessions();
         let mut st = crate::node::lock(&self.shared.ble);
+        // Remember the nonce and the key it matched, for admission.
+        if let Some(nonce) = beacon_nonce(data) {
+            for (peer, _) in &found {
+                let key = keys
+                    .iter()
+                    .filter(|(p, _)| p == peer)
+                    .find(|(p, k)| !recognise(data, [(p, k)], now_s).is_empty())
+                    .map(|(_, k)| *k);
+                if let Some(key) = key {
+                    st.heard.insert(*peer, (nonce, key, now));
+                }
+            }
+            st.heard
+                .retain(|_, (_, _, t)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
+        }
         st.heard_since
             .retain(|p, _| !sessions.iter().any(|s| s.peer == *p));
-        let BleState { dials, heard_since } = &mut *st;
+        let BleState {
+            dials, heard_since, ..
+        } = &mut *st;
         found.into_iter().find(|(peer, _)| {
             let (since, last) = heard_since.entry(*peer).or_insert((now, now));
             if now.saturating_duration_since(*last) > BLE_SILENCE {
@@ -251,5 +423,45 @@ impl Node {
             }
         });
         Ok(local)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use threnody_core::store::Home;
+
+    use super::*;
+    use crate::node::lock;
+    use crate::{AcceptPolicy, NodeConfig};
+
+    #[test]
+    fn contacts_on_older_versions_keep_the_radio_listener_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().join("n"));
+        let identity = home.create_identity(None).unwrap();
+        let (node, _rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        assert!(!node.admission_legacy());
+        let peer = threnody_core::Identity::generate().public();
+        let set = |features: u64| {
+            let mut contacts = lock(&node.shared.contacts);
+            contacts.observe(peer, None, now_ms());
+            let c = contacts.get_mut(&peer).unwrap();
+            c.local_approved = true;
+            c.remote_approved = true;
+            c.features = features;
+        };
+        // A contact that said it sends admission frames.
+        set(threnody_core::message::FEATURES);
+        assert!(!node.admission_legacy());
+        // One on an older version (or never heard from since).
+        set(threnody_core::message::FEATURES & !FEATURE_ADMIT);
+        assert!(node.admission_legacy());
     }
 }

@@ -1,0 +1,135 @@
+theory Threnody_Radio_Admission
+begin
+
+/*
+ * Symbolic model of admission on Bluetooth links (docs/appendix-k-bluetooth.md,
+ * *Admission*) and on the listener for local addresses: a responder
+ * answers, and so reveals who it is, only an initiator that shows it holds
+ * a discovery key the two share.
+ *
+ * - A device's identity is a fresh name `id`, never sent in the clear. In
+ *   the code it is the long-term key that HS2 carries encrypted; here HS2
+ *   is abstracted to that identity encrypted under a key from a
+ *   Diffie-Hellman exchange with the initiator's ephemeral key, which is
+ *   what keeps it from anyone but the initiator (the handshake itself is
+ *   proved in handshake.spthy). Signatures and HS3 are left out.
+ * - Mutually approved devices share a discovery key `d`, which can leak.
+ *   A device's identity can also be made public (an invite link, say).
+ * - The responder's beacons carry fresh public nonces. The admission tag
+ *   is h(d, responder id, nonce, h(HS1)); HS1 is the initiator's
+ *   ephemeral public key. Nonce lifetimes (10 minutes) are not modelled:
+ *   a responder takes any nonce it ever sent.
+ * - The listener's admission for connections from local addresses
+ *   (docs/appendix-e-discovery.md, *Admission on the listener*) is the
+ *   same with a public time epoch in place of the beacon nonce and its own
+ *   label. The epoch window (current and previous) is not modelled: the
+ *   responder takes any epoch, which only gives the attacker more.
+ * - A responder that is discoverable, or keeps answering plain HS1 for
+ *   contacts on older versions, answers anyone (`Open`).
+ */
+
+builtins: diffie-hellman, hashing, symmetric-encryption
+
+rule Device:
+  [ Fr(~id) ] --[ HasId($R, ~id) ]-> [ !Id($R, ~id) ]
+
+rule Leak_Id:
+  [ !Id(R, id) ] --[ IdLeaked(R) ]-> [ Out(id) ]
+
+// Mutual approval: both sides get the pair's discovery key.
+rule Pair:
+  [ !Id(A, ia), !Id(B, ib), Fr(~d) ]
+  --[ Paired(A, B) ]->
+  [ !D(A, B, ~d), !D(B, A, ~d) ]
+
+rule Leak_D:
+  [ !D(A, B, d) ] --[ DLeaked(A, B), DLeaked(B, A) ]-> [ Out(d) ]
+
+rule Beacon:
+  [ !Id(R, id), Fr(~n) ] --[ Beacon(R, ~n) ]-> [ !Nonce(R, ~n), Out(~n) ]
+
+// A contact that heard a beacon dials with an admission tag and HS1.
+rule Initiate:
+  let X = 'g'^~e
+  in
+  [ !D(I, R, d), !Id(R, iR), In(n), Fr(~e) ]
+  --[ Admit(I, R, n, X) ]->
+  [ Out(<h(<'admit', d, iR, n, h(X)>), X>), Wait(I, R, iR, ~e) ]
+
+// The responder answers a tag that checks out under some contact's key
+// and one of its beacon nonces.
+rule Respond_Admitted:
+  let Y = 'g'^~y
+  in
+  [ !Id(R, iR), !Nonce(R, n), !D(R, I, d), In(<h(<'admit', d, iR, n, h(X)>), X>), Fr(~y) ]
+  --[ Answer(R, X), AnswerTo(R, I, X) ]->
+  [ Out(<Y, senc(<'hs2', iR>, h(X^~y))>) ]
+
+// A contact dialing a local address: the tag binds a time epoch.
+rule Initiate_Lan:
+  let X = 'g'^~e
+  in
+  [ !D(I, R, d), !Id(R, iR), Fr(~e) ]
+  --[ Admit(I, R, $epoch, X) ]->
+  [ Out(<h(<'lan', d, iR, $epoch, h(X)>), X>), Wait(I, R, iR, ~e) ]
+
+rule Respond_Lan_Admitted:
+  let Y = 'g'^~y
+  in
+  [ !Id(R, iR), !D(R, I, d), In(<h(<'lan', d, iR, $epoch, h(X)>), X>), Fr(~y) ]
+  --[ Answer(R, X), AnswerTo(R, I, X) ]->
+  [ Out(<Y, senc(<'hs2', iR>, h(X^~y))>) ]
+
+// Discoverable (or with contacts on older versions): any HS1.
+rule Respond_Open:
+  let Y = 'g'^~y
+  in
+  [ !Id(R, iR), In(X), Fr(~y) ]
+  --[ Answer(R, X), Open(R) ]->
+  [ Out(<Y, senc(<'hs2', iR>, h(X^~y))>) ]
+
+rule Initiator_Finish:
+  [ Wait(I, R, iR, e), In(<Y, senc(<'hs2', iR>, h(Y^e))>) ]
+  --[ Finished(I, R) ]->
+  [ ]
+
+// A contact dialing a local address gets an answer too.
+lemma lan_admission_executable:
+  exists-trace
+  "Ex I R ep X #i #j. Admit(I, R, ep, X) @ #i & AnswerTo(R, I, X) @ #j
+     & not (Ex n #k. Beacon(R, n) @ #k)
+     & not (Ex #r. Open(R) @ #r)
+     & not (Ex A B #r. DLeaked(A, B) @ #r)"
+
+lemma admission_executable:
+  exists-trace
+  "Ex I R #i. Finished(I, R) @ #i
+     & not (Ex #r. Open(R) @ #r)
+     & not (Ex A B #r. DLeaked(A, B) @ #r)
+     & not (Ex #r. IdLeaked(R) @ #r)"
+
+// A responder that isn't open answers only initiators that hold a key it
+// shares with them: an admission tag can't be forged, and a replayed one
+// is answered only for the HS1 it came with.
+lemma radio_answers_only_contacts:
+  "All R I X #i. AnswerTo(R, I, X) @ #i ==>
+     (Ex n #j. Admit(I, R, n, X) @ #j & #j < #i)
+     | (Ex #r. DLeaked(R, I) @ #r)"
+
+// Who a device is stays hidden from everyone who isn't its contact: the
+// attacker learns the identity only from an open responder, a leaked
+// discovery key or an identity made public some other way.
+lemma radio_identity_hidden:
+  "All R iR #i #j. HasId(R, iR) @ #i & K(iR) @ #j ==>
+     (Ex #r. Open(R) @ #r)
+     | (Ex A #r. DLeaked(R, A) @ #r)
+     | (Ex #r. IdLeaked(R) @ #r)"
+
+// Sanity: an open responder does tell anyone who it is.
+lemma sanity_open_responder_reveals_identity:
+  exists-trace
+  "Ex R iR #i #j. HasId(R, iR) @ #i & K(iR) @ #j
+     & not (Ex A #r. DLeaked(R, A) @ #r)
+     & not (Ex #r. IdLeaked(R) @ #r)"
+
+end

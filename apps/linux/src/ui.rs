@@ -210,6 +210,18 @@ pub fn show_code(
     caption: &str,
     secret: bool,
 ) {
+    show_code_dialog(parent, heading, body, text, caption, secret);
+}
+
+/// [`show_code`], returning the dialog (to act when it closes).
+pub fn show_code_dialog(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    body: &str,
+    text: &str,
+    caption: &str,
+    secret: bool,
+) -> adw::AlertDialog {
     let d = alert(heading, body, &[("close", "Done")]);
     let b = gtk::Box::new(gtk::Orientation::Vertical, 12);
     if let Some(t) = qr_texture(text, 6) {
@@ -257,6 +269,7 @@ pub fn show_code(
     glib::idle_add_local_once(move || {
         copy.grab_focus();
     });
+    d
 }
 
 /// Opens a file in the app the desktop picks for it; `on_fail` runs if

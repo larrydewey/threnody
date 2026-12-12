@@ -13,7 +13,7 @@ use threnody_core::crypto::aead::Suite;
 use threnody_core::discovery::DISCOVERY_CONTEXT;
 use threnody_core::message::{
     FEATURE_ACKS, FEATURE_OBSERVED, FEATURE_PATHS, FEATURE_PUSH, FEATURE_TIMED_PROBES, FEATURES,
-    MAX_ACK_IDS, PAD_LINK,
+    MAX_ACK_IDS, PAD_CIRCUIT, PAD_LINK,
 };
 use threnody_core::prekey::{BundleBook, PrekeyBundle, PrekeyStore};
 use threnody_core::store::{Contacts, Home};
@@ -645,6 +645,11 @@ pub(crate) struct Shared {
     pub(crate) delivery: Mutex<Delivery>,
     /// What each peer's latest `Hello` said it supports.
     pub(crate) peer_features: Mutex<HashMap<PublicIdentity, u64>>,
+    /// When a session on a link last handed each peer our prekeys
+    /// (circuit sessions then leave them out, see `run_session`).
+    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, std::time::Instant>>,
+    /// Tests only: loopback counts as local for admission.
+    pub(crate) loopback_local: std::sync::atomic::AtomicBool,
     /// Delivery and read receipts waiting for their devices, and the
     /// read-receipt switch (see `receipts`).
     pub(crate) receipts: Mutex<crate::receipts::Outbox>,
@@ -855,6 +860,14 @@ impl Shared {
         self.save_state("bundles", b.encode());
     }
 
+    /// Forgets `peer`'s prekey bundle, if we kept one.
+    pub(crate) fn drop_bundle(&self, peer: &PublicIdentity) {
+        let mut book = lock(&self.bundles);
+        if book.remove(peer) {
+            self.persist_bundles(&book);
+        }
+    }
+
     pub(crate) fn persist_mailbox(&self, m: &MailboxStore) {
         self.save_state("mailbox", m.encode());
     }
@@ -879,10 +892,12 @@ impl Node {
             Some(b) => PrekeyStore::decode(&b)?,
             None => PrekeyStore::new(now),
         };
-        let bundles = match cfg.home.load_state(&cfg.identity, "bundles")? {
+        let mut bundles = match cfg.home.load_state(&cfg.identity, "bundles")? {
             Some(b) => BundleBook::decode(&b)?,
             None => BundleBook::default(),
         };
+        // Saved again with the next bundle that arrives.
+        bundles.sweep(now);
         let persona = threnody_core::persona::is_persona(&cfg.home);
         let profile = cfg
             .home
@@ -1069,6 +1084,8 @@ impl Node {
             lists: Mutex::new(lists),
             schedule: crate::schedule::ScheduleState::new(schedule),
             peer_features: Mutex::new(HashMap::new()),
+            prekeys_given: Mutex::new(HashMap::new()),
+            loopback_local: std::sync::atomic::AtomicBool::new(false),
             receipts: Mutex::new(receipts),
             receipt_delay: Mutex::new((
                 crate::receipts::MIN_DELAY_MS,
@@ -1169,7 +1186,13 @@ impl Node {
     /// Sets the cover-traffic interval (`None` = off). Running sessions
     /// switch to it at once.
     pub fn set_constant_rate(&self, rate: Option<Duration>) {
-        self.shared.constant_rate.send_replace(rate);
+        // Sessions hear only of a real change: the apps apply the rate
+        // again on many events, and a session acts on each change.
+        self.shared.constant_rate.send_if_modified(|r| {
+            let changed = *r != rate;
+            *r = rate;
+            changed
+        });
     }
 
     /// Whether contacts are reached through onion circuits first, when two
@@ -1433,12 +1456,51 @@ impl Node {
                 .map_err(|_| NetError::Timeout)??;
         // An anonymous link (Appendix P) announces itself before the handshake.
         if first == crate::anon::MAGIC {
+            // From a local address only while we answer anyone, or relay
+            // for strangers anyway.
+            if self.is_local(addr.ip()) && !self.discoverable() && !self.volunteering() {
+                return Err(NetError::Refused("not admitted".into()));
+            }
             return self.accept_anon(stream, addr).await;
         }
-        let chan = handshake::accept_first(&mut stream, &self.shared.identity, &first).await?;
+        let (hs1, claimed) = self.listener_admission(&mut stream, addr, first).await?;
+        let chan = handshake::accept_first(&mut stream, &self.shared.identity, &hs1).await?;
+        if claimed.is_some_and(|c| c != *chan.peer()) {
+            return Err(NetError::Refused("not the contact admitted".into()));
+        }
         let pass = self.admit(chan.peer(), Source::ip(addr.ip()))?;
         self.start_session(stream, chan, addr, false, Route::Direct(None), pass);
         Ok(())
+    }
+
+    /// On the listener, from a local address nothing that reveals who we
+    /// are goes out before the initiator has shown it is a mutually
+    /// approved contact (a listener admission frame, Appendix E), unless
+    /// we answer anyone right now (see `answers_unadmitted`). From other
+    /// addresses a plain HS1 is answered as ever. `first` is the first
+    /// frame read; returns HS1 and the contact an admission frame named.
+    pub(crate) async fn listener_admission<S>(
+        &self,
+        stream: &mut S,
+        addr: SocketAddr,
+        first: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<PublicIdentity>)>
+    where
+        S: AsyncRead + Unpin,
+    {
+        if threnody_core::discovery::is_admission(&first) {
+            let hs1 = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(stream))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            let who = self
+                .lan_admitted(&first, &hs1)
+                .ok_or_else(|| NetError::Refused("not admitted".into()))?;
+            return Ok((hs1, Some(who)));
+        }
+        if self.is_local(addr.ip()) && !self.answers_unadmitted() {
+            return Err(NetError::Refused("not admitted".into()));
+        }
+        Ok((first, None))
     }
 
     /// Dials `addr`, authenticates, and starts a session. With `expect`, the
@@ -1483,7 +1545,10 @@ impl Node {
     ) -> Result<PublicIdentity> {
         tune_tcp(&stream);
         let peer_addr = stream.peer_addr()?;
-        let chan = handshake::initiate(&mut stream, &self.shared.identity, expect).await?;
+        // A contact at a local address gets our admission frame first.
+        let admit = self.lan_admission_for(peer_addr, expect);
+        let chan =
+            handshake::initiate_admitted(&mut stream, &self.shared.identity, expect, admit).await?;
         let peer = *chan.peer();
         self.spawn_session(
             stream,
@@ -1508,7 +1573,14 @@ impl Node {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let chan = handshake::initiate(&mut stream, &self.shared.identity, expect).await?;
+        // On a radio link, a contact that takes one gets our admission
+        // frame first, made from the beacon of its we heard.
+        let admit = (transport == RADIO)
+            .then(|| expect.and_then(|fp| self.contact_by_fingerprint(&fp)))
+            .flatten()
+            .and_then(|peer| self.radio_admission(&peer));
+        let chan =
+            handshake::initiate_admitted(&mut stream, &self.shared.identity, expect, admit).await?;
         let peer = *chan.peer();
         self.spawn_session(
             stream,
@@ -1518,6 +1590,14 @@ impl Node {
             Route::Link { transport, remote },
         );
         Ok(peer)
+    }
+
+    /// The mutually approved contact with fingerprint `fp`, if any.
+    fn contact_by_fingerprint(&self, fp: &Fingerprint) -> Option<PublicIdentity> {
+        lock(&self.shared.contacts)
+            .iter()
+            .find(|c| c.mutually_approved() && c.key.fingerprint() == *fp)
+            .map(|c| c.key)
     }
 
     /// Accepts a session over an already-connected byte stream (responder),
@@ -1531,12 +1611,46 @@ impl Node {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // On a radio link nothing that reveals who we are goes out before
+        // the initiator has shown it is a mutually approved contact (an
+        // admission frame, see `threnody_core::discovery`), unless we are
+        // discoverable or a contact on an older version may still dial
+        // without one. Otherwise the link closes without a word, before
+        // it takes a handshake place.
+        let mut claimed = None;
+        let hs1 = if transport == RADIO {
+            let first = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(&mut stream))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            if threnody_core::discovery::is_admission(&first) {
+                let hs1 = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(&mut stream))
+                    .await
+                    .map_err(|_| NetError::Timeout)??;
+                claimed = Some(
+                    self.radio_admitted(&first, &hs1)
+                        .ok_or_else(|| NetError::Refused("not admitted".into()))?,
+                );
+                Some(hs1)
+            } else if self.answers_unadmitted() {
+                Some(first)
+            } else {
+                return Err(NetError::Refused("not admitted".into()));
+            }
+        } else {
+            None
+        };
         let _pass = self
             .shared
             .link_inbound
             .enter(Source::Link)
             .ok_or_else(|| NetError::Refused("too many links in their handshake".into()))?;
-        let chan = handshake::accept(&mut stream, &self.shared.identity).await?;
+        let chan = match hs1 {
+            Some(hs1) => handshake::accept_first(&mut stream, &self.shared.identity, &hs1).await?,
+            None => handshake::accept(&mut stream, &self.shared.identity).await?,
+        };
+        if claimed.is_some_and(|c| c != *chan.peer()) {
+            return Err(NetError::Refused("not the contact admitted".into()));
+        }
         let pass = self.admit(chan.peer(), Source::Link)?;
         let peer = *chan.peer();
         self.start_session(
@@ -1850,6 +1964,8 @@ impl Node {
     /// drops what we kept for it.
     pub(crate) fn forget_peer(&self, peer: &PublicIdentity) {
         self.shared.delivery(|d| d.forget_peer(peer));
+        self.shared.drop_bundle(peer);
+        lock(&self.shared.peer_features).remove(peer);
         self.forget_push(peer);
         self.forget_held(peer);
     }
@@ -1979,8 +2095,10 @@ impl Node {
             self.send_chain(&[*peer]);
         } else {
             self.shared.tunnel_down(peer);
-            // No longer mutual: its wake-up endpoint goes (Appendix R).
+            // No longer mutual: its wake-up endpoint goes (Appendix R),
+            // and so does its prekey bundle.
             self.forget_push(peer);
+            self.shared.drop_bundle(peer);
         }
         let _ = self.send(peer, AppMessage::Approval { approved });
         if !approved {
@@ -2001,8 +2119,10 @@ impl Node {
         // It knew our deposit key: a new one for those still approved.
         self.rotate_deposit_key();
         lock(&self.shared.deposit_keys).remove(peer);
-        // No longer mutual: its wake-up endpoint goes (Appendix R).
+        // No longer mutual: its wake-up endpoint goes (Appendix R), and so
+        // does its prekey bundle.
         self.forget_push(peer);
+        self.shared.drop_bundle(peer);
         let _ = self.send(peer, AppMessage::Approval { approved: false });
     }
 
@@ -2293,6 +2413,11 @@ impl Node {
             // A replaced session (e.g. Bluetooth upgraded to Wi-Fi Direct)
             // is not a disconnection: the peer is still connected.
             if current {
+                // What a stranger said it supports is kept only while its
+                // session lasts (contacts keep theirs with the contact).
+                if !node.is_accepted(&peer) && !node.shared.mutual(&peer) {
+                    lock(&node.shared.peer_features).remove(&peer);
+                }
                 node.shared.emit(Event::Disconnected { peer, reason });
                 if via.is_none() && failed {
                     node.on_session_lost(peer);
@@ -2373,10 +2498,14 @@ where
     // first message. Until then, tracked messages wait.
     let mut peer_acks: Option<bool> = None;
 
-    let make_ticker = |rate: Option<Duration>| {
+    // `now`: the first tick at once (a new session); otherwise one period
+    // from now, so a change of rate doesn't send anything off the grid.
+    let make_ticker = |rate: Option<Duration>, now: bool| {
         rate.map(|d| {
             // No slower than the longest heartbeat a lease allows.
-            let mut t = tokio::time::interval(d.min(crate::recover::MAX_BEAT));
+            let d = d.min(crate::recover::MAX_BEAT);
+            let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { d };
+            let mut t = tokio::time::interval_at(start, d);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t
         })
@@ -2388,7 +2517,7 @@ where
     // without end. For the same reason its heartbeat is slow (see
     // `inner_beat_for`).
     let inner = via.is_some();
-    let mut ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner));
+    let mut ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner), true);
 
     let mut offered = false;
     // Whether we took an offer of theirs this session (see TunnelOffer).
@@ -2418,14 +2547,18 @@ where
         .is_some_and(|p| p.linking)
         .then(|| *lock(&shared.link_grace));
     let mut last_app = last_rx;
-    let make_heartbeat = || {
-        let mut t = tokio::time::interval(node.beat_for(inner));
+    let make_heartbeat = |beat: Duration, now: bool| {
+        let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { beat };
+        let mut t = tokio::time::interval_at(start, beat);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     };
-    let mut heartbeat = make_heartbeat();
+    let mut beat = node.beat_for(inner);
+    let mut heartbeat = make_heartbeat(beat, true);
     let mut discovery_keyed = false;
     let mut prekeys_sent = false;
+    // When a circuit session hands over its prekeys (see below).
+    let mut prekeys_at: Option<tokio::time::Instant> = None;
     let mut push_sent = false;
     // Our account chain (and, for own devices, our contacts), then anything
     // mailboxes held for this peer.
@@ -2498,10 +2631,23 @@ where
                 }
                 paths_sent = true;
             }
-            // Hand a mutually approved peer fresh prekeys once per session.
+            // Hand a mutually approved peer fresh prekeys once per session:
+            // on a link at once. Inside a circuit, whose frames are all one
+            // size, the bundles (larger than that) don't go at the start,
+            // and not at all if a link handed them over lately; otherwise
+            // at a random time a few minutes in.
             if !prekeys_sent && shared.mutual(&peer) {
-                pending.extend(node.prekeys_for(&peer));
                 prekeys_sent = true;
+                if !inner {
+                    pending.extend(node.prekeys_for(&peer));
+                    lock(&shared.prekeys_given).insert(peer, std::time::Instant::now());
+                } else if !lock(&shared.prekeys_given)
+                    .get(&peer)
+                    .is_some_and(|t| t.elapsed() < PREKEYS_GIVEN_FOR)
+                {
+                    let wait = 60 + u64::from_le_bytes(threnody_core::crypto::random_bytes::<8>()) % 540;
+                    prekeys_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait));
+                }
             }
             // Where to wake us, once per session (Appendix R).
             if !push_sent
@@ -2549,7 +2695,7 @@ where
                     )
                 ) {
                     if let Some(m) = pending.pop_front() {
-                        write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                     }
                 }
             }
@@ -2564,7 +2710,7 @@ where
                 let mut waiting = VecDeque::new();
                 while let Some(m) = pending.pop_front() {
                     match ready(node, &peer, m, peer_acks) {
-                        Ok(Some(m)) => write_frame(&mut wr, &seal_link(&mut chan, &m, unpaced)?).await?,
+                        Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, unpaced)?).await?,
                         Ok(None) => {}
                         Err(m) => waiting.push_back(m),
                     }
@@ -2604,10 +2750,21 @@ where
                         "lease expired (peer silent)",
                     )));
                 }
+                () = async {
+                    match prekeys_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    prekeys_at = None;
+                    if shared.mutual(&peer) {
+                        pending.extend(node.prekeys_for(&peer));
+                    }
+                }
                 _ = heartbeat.tick(), if ticker.is_none() && paths_sent => {
                     // No cover traffic: an empty frame keeps the peer's lease.
                     if chan.can_send() && pending.is_empty() {
-                        write_frame(&mut wr, &chan.seal(&AppMessage::Cover)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &AppMessage::Cover, false)?).await?;
                     }
                 }
                 frame = inbox.recv() => {
@@ -2649,7 +2806,7 @@ where
                             && !shared.pace_messages.load(Ordering::Relaxed)
                         {
                             while let Some(m) = next_personal(node, &peer, &mut pending, peer_acks) {
-                                write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                             }
                         }
                         // Receipts waiting for it, by what it says it takes
@@ -2758,6 +2915,7 @@ where
                                     took_offer = false;
                                     discovery_keyed = false;
                                     prekeys_sent = false;
+                                    prekeys_at = None;
                                     push_sent = false;
                                     node.forget_push(&peer);
                                     let mut contacts = lock(&shared.contacts);
@@ -2914,7 +3072,7 @@ where
                     // shows anyway), and a call can't wait for ticks.
                     Some(m) if ticker.is_some() && chan.can_send() && urgent(&m) => {
                         match ready(node, &peer, m, peer_acks) {
-                            Ok(Some(m)) => write_frame(&mut wr, &chan.seal(&m)?).await?,
+                            Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, false)?).await?,
                             Ok(None) => {}
                             Err(m) => pending.push_back(m),
                         }
@@ -2930,7 +3088,7 @@ where
                             && !pending.iter().any(personal) =>
                     {
                         match ready(node, &peer, m, peer_acks) {
-                            Ok(Some(m)) => write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?,
+                            Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?,
                             Ok(None) => {}
                             Err(m) => pending.push_back(m),
                         }
@@ -2945,7 +3103,7 @@ where
                         let revoked = !lock(&shared.contacts).get(&peer).is_some_and(|c| c.local_approved);
                         if revoked && chan.can_send() {
                             for m in pending.iter().filter(|m| matches!(m, AppMessage::Approval { approved: false })) {
-                                let sealed = seal_link(&mut chan, m, ticker.is_some())?;
+                                let sealed = seal_frame(inner, &mut chan, m, ticker.is_some())?;
                                 let _ = tokio::time::timeout(LAST_WORDS, write_frame(&mut wr, &sealed)).await;
                             }
                             // Close gently, reading until the peer closes too:
@@ -2963,23 +3121,37 @@ where
                     }
                 }
                 Ok(()) = rate.changed() => {
+                    let new_beat = node.beat_for(inner);
                     // The peer's lease follows the heartbeat our `Paths`
-                    // announced: announce the new one at once, before
+                    // announced: announce a new one at once, before
                     // sending less often, or a slower rate would outlast
                     // the old lease and the peer would end the session.
-                    if paths_sent && shared.mutual(&peer) && node.supports(&peer, FEATURE_PATHS) {
+                    if new_beat != beat
+                        && paths_sent
+                        && shared.mutual(&peer)
+                        && node.supports(&peer, FEATURE_PATHS)
+                    {
                         if chan.can_send() {
                             if let Some(m) = node.paths_message(inner) {
                                 // Padded if either rate paces the link.
                                 let paced = ticker.is_some() || rate.borrow().is_some_and(|_| !inner);
-                                write_frame(&mut wr, &seal_link(&mut chan, &m, paced)?).await?;
+                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
                             }
                         } else {
                             paths_sent = false;
                         }
                     }
-                    ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner));
-                    heartbeat = make_heartbeat();
+                    // The new rate takes over from a period from now, and
+                    // an unchanged heartbeat keeps its grid.
+                    let new_rate = rate.borrow_and_update().filter(|_| !inner);
+                    let new_period = new_rate.map(|d| d.min(crate::recover::MAX_BEAT));
+                    if new_period != ticker.as_ref().map(tokio::time::Interval::period) {
+                        ticker = make_ticker(new_rate, false);
+                    }
+                    if new_beat != beat {
+                        beat = new_beat;
+                        heartbeat = make_heartbeat(beat, false);
+                    }
                 }
                 () = tick(&mut ticker) => {
                     if chan.can_send() {
@@ -3002,7 +3174,7 @@ where
                                 Err(w) => pending.push_back(w),
                             }
                         }
-                        write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                     }
                 }
             }
@@ -3036,6 +3208,32 @@ fn unack(pending: &mut VecDeque<AppMessage>, id: u64) {
 /// onion cell's, so ticks carrying cells, messages or cover look the same
 /// (Appendix C, *Padding*). Urgent messages (calls, tunnel packets) are
 /// sealed plainly: they skip the ticks, so their size hides nothing.
+/// The transport label of Bluetooth LE links (`connect_stream`,
+/// `accept_stream`), where admission applies.
+const RADIO: &str = "ble";
+/// How long a radio link may take to send its first frames.
+const RADIO_FIRST_FRAME: Duration = Duration::from_secs(5);
+
+/// How long prekeys handed over on a link spare circuit sessions with
+/// the same peer from sending them: a signed prekey's rotation period.
+const PREKEYS_GIVEN_FOR: Duration = Duration::from_millis(threnody_core::prekey::SPK_ROTATE_MS);
+
+/// Seals `m` for a session: inside a relay or onion circuit (`inner`)
+/// every frame but call media and other urgent traffic pads to
+/// [`PAD_CIRCUIT`]; on a link as [`seal_link`] does.
+pub(crate) fn seal_frame(
+    inner: bool,
+    chan: &mut SecureChannel,
+    m: &AppMessage,
+    paced: bool,
+) -> Result<Vec<u8>> {
+    if inner && !urgent(m) {
+        Ok(chan.seal_padded(m, PAD_CIRCUIT)?)
+    } else {
+        seal_link(chan, m, paced)
+    }
+}
+
 pub(crate) fn seal_link(chan: &mut SecureChannel, m: &AppMessage, paced: bool) -> Result<Vec<u8>> {
     Ok(if paced {
         chan.seal_padded(m, PAD_LINK)?

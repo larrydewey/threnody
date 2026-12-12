@@ -786,8 +786,10 @@ impl Node {
     }
 
     /// Leaves a knock with our addresses in a random slot of `spot`, whose
-    /// owner's record is `rec`: sealed to the owner when the record asks
-    /// for that, so others holding the handle can't see who knocks.
+    /// owner's record is `rec`: sealed to the identity the record names, so
+    /// others holding the handle can't see who knocks. Only a record the
+    /// owner itself signed can ask for the older, readable form: anyone
+    /// holding the handle can write an unsigned one.
     async fn knock(&self, spot: &impl Meeting, rec: &HandleRecord) -> Result<()> {
         let dht = self.ready_dht().await?;
         // Just after start (or a network change) our addresses may not be
@@ -810,13 +812,17 @@ impl Node {
             id: self.identity(),
             candidates,
         };
-        let value = if rec.sealed_knocks {
-            knock.seal_to(&rk, &rec.id)
-        } else {
+        let readable = !rec.sealed_knocks && rec.sig.is_some();
+        let value = if readable {
             knock.seal(&rk)
+        } else {
+            knock.seal_to(&rk, &rec.id)
         }
         .map_err(|e| NetError::NotAllowed(e.to_string()))?;
-        put(&dht, &rk, &value, now_ms())
+        // Knock slots are shared by finders of every version, whose
+        // sequence numbers are millisecond times.
+        let seq = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        put(&dht, &rk, &value, seq)
             .await
             .map_err(|e| NetError::NoRoute(format!("knocking failed: {e}")))
     }
@@ -892,7 +898,8 @@ impl Node {
             return;
         }
         let Ok(value) = record.seal(&rk) else { return };
-        let note = match put(dht, &rk, &value, record.candidates.issued_ms).await {
+        let seq = threnody_core::rendezvous::dht_seq(record.candidates.issued_ms / 1000, ep);
+        let note = match put(dht, &rk, &value, seq).await {
             Ok(()) => {
                 if let Some(o) = lock(slot).as_mut()
                     && o.spot == spot
@@ -1008,10 +1015,9 @@ async fn put(
     dht: &AsyncDht,
     rk: &RecordKeys,
     value: &[u8],
-    seq_ms: u64,
+    seq: i64,
 ) -> std::result::Result<(), String> {
     let signer = SigningKey::from_bytes(&rk.signing_seed);
-    let seq = i64::try_from(seq_ms).unwrap_or(i64::MAX);
     let item = MutableItem::new(signer, value, seq, Some(&rk.salt));
     dht.put_mutable(item, None)
         .await

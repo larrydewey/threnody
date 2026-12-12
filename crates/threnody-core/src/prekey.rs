@@ -531,8 +531,21 @@ pub struct BundleBook {
     bundles: HashMap<[u8; 32], PrekeyBundle>,
 }
 
+/// How far past an SPK's lifetime a bundle's expiry may lie, for clocks
+/// that run ahead of ours.
+const EXPIRY_SKEW_MS: u64 = DAY_MS;
+
+/// Whether a bundle expiring at `expiry_ms` is still worth keeping: not
+/// expired, and not further out than a signed prekey lives (honest owners
+/// sign `created + SPK_LIFETIME_MS`).
+fn keepable(expiry_ms: u64, now_ms: u64) -> bool {
+    expiry_ms > now_ms && expiry_ms <= now_ms.saturating_add(SPK_LIFETIME_MS + EXPIRY_SKEW_MS)
+}
+
 impl BundleBook {
     /// Stores a bundle received in an authenticated session with `from`.
+    /// A bundle whose expiry lies further out than a signed prekey's
+    /// lifetime is refused.
     pub fn insert(
         &mut self,
         from: &PublicIdentity,
@@ -540,8 +553,20 @@ impl BundleBook {
         now_ms: u64,
     ) -> Result<()> {
         bundle.verify(from, now_ms)?;
+        if !keepable(bundle.expiry_ms, now_ms) {
+            return Err(Error::Malformed("prekey bundle expires too far ahead"));
+        }
+        self.sweep(now_ms);
         self.bundles.insert(*from.as_bytes(), bundle);
         Ok(())
+    }
+
+    /// Drops expired bundles, and any whose expiry lies further out than a
+    /// signed prekey's lifetime. Returns true if any went.
+    pub fn sweep(&mut self, now_ms: u64) -> bool {
+        let before = self.bundles.len();
+        self.bundles.retain(|_, b| keepable(b.expiry_ms, now_ms));
+        self.bundles.len() != before
     }
 
     /// Stores a bundle a sibling of `owner` forwarded. It never replaces a
@@ -554,6 +579,10 @@ impl BundleBook {
         now_ms: u64,
     ) -> Result<bool> {
         bundle.verify(owner, now_ms)?;
+        if !keepable(bundle.expiry_ms, now_ms) {
+            return Ok(false);
+        }
+        self.sweep(now_ms);
         let keep_existing = self.bundles.get(owner.as_bytes()).is_some_and(|b| {
             b.expiry_ms > now_ms && (!b.opks.is_empty() || b.expiry_ms >= bundle.expiry_ms)
         });
@@ -577,8 +606,9 @@ impl BundleBook {
             .map_or(0, |b| b.opks.len())
     }
 
-    /// Forgets `peer`'s bundle (a device removed from its account).
-    /// Returns true if there was one.
+    /// Forgets `peer`'s bundle (a device removed from its account, a peer
+    /// forgotten or no longer mutually approved). Returns true if there
+    /// was one.
     pub fn remove(&mut self, peer: &PublicIdentity) -> bool {
         self.bundles.remove(peer.as_bytes()).is_some()
     }
@@ -799,6 +829,33 @@ mod tests {
 
     fn known(a: &Identity) -> impl Fn(&[u8; 32]) -> Option<PublicIdentity> + '_ {
         move |k| (k == a.public().as_bytes()).then(|| a.public())
+    }
+
+    #[test]
+    fn bundles_far_ahead_are_refused_and_expired_ones_swept() {
+        let (alice, bob) = (Identity::generate(), Identity::generate());
+        // Signed by a clock a year ahead: expires long after an SPK lives.
+        let ahead = PrekeyStore::new(NOW + 365 * DAY_MS).bundle_for(&bob, &alice.public(), NOW);
+        let mut book = BundleBook::default();
+        assert!(book.insert(&bob.public(), ahead.clone(), NOW).is_err());
+        assert!(!book.offer_forwarded(&bob.public(), ahead, NOW).unwrap());
+        assert!(!book.has(&bob.public(), NOW));
+        // A day ahead is still within the allowance.
+        let skewed = PrekeyStore::new(NOW + DAY_MS / 2).bundle_for(&bob, &alice.public(), NOW);
+        book.insert(&bob.public(), skewed, NOW).unwrap();
+        assert!(book.has(&bob.public(), NOW));
+        // Swept once expired, at load or with the next insert.
+        let later = NOW + SPK_LIFETIME_MS + DAY_MS;
+        assert!(book.sweep(later));
+        assert!(!book.has(&bob.public(), later));
+        assert_eq!(
+            book.encode().unwrap(),
+            BundleBook::default().encode().unwrap()
+        );
+        // And removed outright.
+        let (_, bob2, _, mut book) = setup();
+        assert!(book.remove(&bob2.public()));
+        assert!(!book.has(&bob2.public(), NOW));
     }
 
     #[test]

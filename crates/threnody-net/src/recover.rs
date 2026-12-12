@@ -700,7 +700,7 @@ impl Node {
                     let rk = slot_key(&slot, &me);
                     let value = rendezvous::seal_record(&rk, &record).ok()?;
                     let signer = SigningKey::from_bytes(&rk.signing_seed);
-                    let seq = i64::try_from(record.issued_ms).unwrap_or(i64::MAX);
+                    let seq = rendezvous::steady_dht_seq(record.issued_ms / 1000);
                     let item = MutableItem::new(signer, &value, seq, Some(&rk.salt));
                     Some((peer, dht.put_mutable(item, None).await.is_ok()))
                 });
@@ -1280,5 +1280,153 @@ mod tests {
         assert_eq!((pp.updated_ms, pp.slot), (42, Some([7; 32])));
         assert_eq!(pp.theirs, peers[&peer].theirs);
         assert!(decode_peers(&[0, 5, 1, 2]).is_empty());
+    }
+
+    /// Two nodes `a` and `c` with a session between them, every frame
+    /// passing a tap that records when `a` sent it. `inner` puts the session
+    /// inside a relay circuit, else on a direct link.
+    async fn tapped_session(
+        dir: &tempfile::TempDir,
+        rate: Option<Duration>,
+        inner: bool,
+    ) -> (
+        Node,
+        Node,
+        Arc<Mutex<Vec<tokio::time::Instant>>>,
+        Events,
+        Events,
+    ) {
+        use crate::frame::{read_frame, write_frame};
+        let (a, mut arx) = test_node(dir, "a");
+        let (c, mut crx) = test_node(dir, "c");
+        a.set_constant_rate(rate);
+        c.set_constant_rate(rate);
+        let (x, xt) = tokio::io::duplex(1 << 20);
+        let (y, yt) = tokio::io::duplex(1 << 20);
+        let sent: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+        let (mut xr, mut xw) = tokio::io::split(xt);
+        let (mut yr, mut yw) = tokio::io::split(yt);
+        let log = sent.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(f)) = read_frame(&mut xr).await {
+                lock(&log).push(tokio::time::Instant::now());
+                if write_frame(&mut yw, &f).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok(Some(f)) = read_frame(&mut yr).await {
+                if write_frame(&mut xw, &f).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let ((x, ax), (y, cy)) = tokio::join!(
+            async {
+                let mut x = x;
+                let ch = crate::handshake::initiate(&mut x, a.identity_ref(), None).await;
+                (x, ch.unwrap())
+            },
+            async {
+                let mut y = y;
+                let ch = crate::handshake::accept(&mut y, c.identity_ref()).await;
+                (y, ch.unwrap())
+            },
+        );
+        if inner {
+            let relay = threnody_core::Identity::generate().public();
+            a.spawn_relayed_session(x, ax, relay, true, None);
+            c.spawn_relayed_session(y, cy, relay, false, None);
+        } else {
+            let addr: SocketAddr = "192.0.2.1:7450".parse().unwrap();
+            a.spawn_session(x, ax, addr, true, crate::node::Route::Direct(None));
+            c.spawn_session(y, cy, addr, false, crate::node::Route::Direct(None));
+        }
+        a.set_approval(&c.identity(), true).unwrap();
+        c.set_approval(&a.identity(), true).unwrap();
+        for rx in [&mut arx, &mut crx] {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !matches!(
+                    rx.recv().await,
+                    Some(Event::ApprovalChanged { mutual: true, .. }) | None
+                ) {}
+            })
+            .await
+            .unwrap();
+        }
+        (a, c, sent, arx, crx)
+    }
+
+    /// Frames `a` sent in the window `[from, from + len)`.
+    fn sent_in(
+        sent: &Mutex<Vec<tokio::time::Instant>>,
+        from: tokio::time::Instant,
+        len: Duration,
+    ) -> usize {
+        lock(sent)
+            .iter()
+            .filter(|t| **t >= from && **t < from + len)
+            .count()
+    }
+
+    // Applying the same cover rate again, as the apps do for every identity
+    // on screen, call and settings changes, sends nothing off schedule.
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_rate_sends_nothing_in_a_circuit() {
+        let dir = tempfile::tempdir().unwrap();
+        // 2 s cover on the links, so a 32 s heartbeat in circuits.
+        let (a, _c, sent, _arx, _crx) =
+            tapped_session(&dir, Some(Duration::from_secs(2)), true).await;
+        // Let setup finish, then wait for a heartbeat and go mid-interval.
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        let last = *lock(&sent).last().unwrap();
+        tokio::time::sleep_until(last + Duration::from_secs(10)).await;
+        let quiet = sent_in(&sent, tokio::time::Instant::now(), Duration::from_secs(10));
+        assert_eq!(quiet, 0, "baseline: nothing due for another ~20 s");
+        let at = tokio::time::Instant::now();
+        a.set_constant_rate(Some(Duration::from_secs(2)));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let n = sent_in(&sent, at, Duration::from_secs(5));
+        assert_eq!(n, 0, "{n} frame(s) sent at once on an unchanged rate");
+    }
+
+    // The same on a direct link with cover traffic: an unchanged rate
+    // sends no extra `Paths` and keeps the ticker's grid.
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_rate_keeps_a_links_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let rate = Duration::from_secs(30);
+        let (a, _c, sent, _arx, _crx) = tapped_session(&dir, Some(rate), false).await;
+        tokio::time::sleep(Duration::from_secs(95)).await;
+        let last = *lock(&sent).last().unwrap();
+        tokio::time::sleep_until(last + Duration::from_secs(10)).await;
+        let at = tokio::time::Instant::now();
+        a.set_constant_rate(Some(rate));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let n = sent_in(&sent, at, Duration::from_secs(5));
+        assert_eq!(n, 0, "{n} frame(s) off the 30 s grid on an unchanged rate");
+    }
+
+    // A real change of rate inside a circuit, whose heartbeat it doesn't
+    // change, sends nothing at once either: the heartbeat keeps its grid.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_change_keeps_a_circuits_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        // 30 s and 60 s cover both give the longest inner heartbeat.
+        let (a, _c, sent, _arx, _crx) =
+            tapped_session(&dir, Some(Duration::from_secs(30)), true).await;
+        assert_eq!(
+            inner_beat_for(Some(Duration::from_secs(30))),
+            inner_beat_for(Some(Duration::from_secs(60)))
+        );
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        let last = *lock(&sent).last().unwrap();
+        tokio::time::sleep_until(last + Duration::from_secs(10)).await;
+        let at = tokio::time::Instant::now();
+        a.set_constant_rate(Some(Duration::from_secs(60)));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let n = sent_in(&sent, at, Duration::from_secs(5));
+        assert_eq!(n, 0, "{n} frame(s) sent at once on a rate change");
     }
 }
