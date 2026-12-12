@@ -99,6 +99,9 @@ pub struct Card {
     /// randomness on every exchange.
     seed: Option<Zeroizing<[u8; 64]>>,
     state: CardState,
+    /// The link has been encapsulated for a reader. From then on the card
+    /// serves only that reply: it gives its link once per arming.
+    served: bool,
 }
 
 enum CardState {
@@ -140,6 +143,7 @@ impl Card {
             own_fp: own.fingerprint,
             seed,
             state: CardState::Idle,
+            served: false,
         })
     }
 
@@ -151,15 +155,27 @@ impl Card {
         }
     }
 
+    /// The card has handed its link to a reader that has not (or not
+    /// validly) given its fingerprint back. It answers nothing more until
+    /// it is armed again with a new [`Card`].
+    pub fn spent(&self) -> bool {
+        self.served && !matches!(self.state, CardState::Reply { .. } | CardState::Done(_))
+    }
+
     /// One command APDU in, one response APDU (with status word) out.
     /// Never panics; any response is 2 to 243 bytes.
     pub fn process(&mut self, apdu: &[u8]) -> Vec<u8> {
-        if matches!(self.state, CardState::Done(_)) {
+        if matches!(self.state, CardState::Done(_)) || self.spent() {
             return SW_STATE.to_vec();
         }
         let Some(cmd) = parse(apdu) else {
             return self.fail(SW_DATA);
         };
+        // Once the reply exists, only FETCH and GIVE continue it: a new
+        // SELECT ends the arming instead of starting another exchange.
+        if self.served && (cmd.cla, cmd.ins) == (CLA_ISO, INS_SELECT) {
+            return self.fail(SW_STATE);
+        }
         match (cmd.cla, cmd.ins) {
             (CLA_ISO, INS_SELECT) => self.select(&cmd),
             (CLA_PROPRIETARY, INS_OFFER) => self.offer(&cmd),
@@ -227,6 +243,7 @@ impl Card {
         match self.encapsulate(ver, &ek) {
             Some(state) => {
                 self.state = state;
+                self.served = true;
                 SW_OK.to_vec()
             }
             None => self.fail(SW_DATA),
