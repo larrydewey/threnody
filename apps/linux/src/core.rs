@@ -216,6 +216,14 @@ pub struct Core {
     log: Mutex<String>,
     ui: async_channel::Sender<UiEvent>,
     metered: AtomicBool,
+    /// Whether the network's meteredness has been read once.
+    metered_known: AtomicBool,
+    /// Each identity's meteredness as its cover rate follows it (None for
+    /// the main identity), while a change hasn't reached it yet; absent,
+    /// it follows `metered`.
+    cover_metered: Mutex<HashMap<Option<String>, bool>>,
+    /// Each identity's latest pending cover switch, by number.
+    cover_switch: Mutex<HashMap<Option<String>, u64>>,
     /// The window is shown (not hidden by "Keep running when closed").
     visible: AtomicBool,
     /// The system's power saver is on.
@@ -292,6 +300,9 @@ impl Core {
             log: Mutex::new(String::new()),
             ui,
             metered: AtomicBool::new(false),
+            metered_known: AtomicBool::new(false),
+            cover_metered: Mutex::new(HashMap::new()),
+            cover_switch: Mutex::new(HashMap::new()),
             visible: AtomicBool::new(true),
             power_saver: AtomicBool::new(false),
             foreground: AtomicBool::new(true),
@@ -315,7 +326,7 @@ impl Core {
                 "port {PORT} is taken (is the CLI running?); listening on port {port}"
             ));
         }
-        core.apply_privacy_to(&core.main, false);
+        core.apply_privacy_to(&core.main, None);
         // Only the main identity: personas are never linked to other devices.
         core.main.set_file_store(Arc::new(LinuxFiles {
             dir: core.media_dir(None),
@@ -413,13 +424,39 @@ impl Core {
 
     // ----- Privacy -----
 
-    pub fn set_metered(&self, metered: bool) {
-        if self.metered.swap(metered, Ordering::Relaxed) != metered {
+    pub fn set_metered(self: &Arc<Self>, metered: bool) {
+        // The first reading applies at once, to every identity.
+        let first = !self.metered_known.swap(true, Ordering::Relaxed);
+        let was = self.metered.load(Ordering::Relaxed);
+        if was != metered {
+            // Later ones reach each identity's cover rate after a delay of
+            // its own (see `switch_cover_later`); until then each keeps
+            // the rate it has.
+            let ids: Vec<Option<String>> = std::iter::once(None)
+                .chain(self.persona_ids().into_iter().map(Some))
+                .collect();
+            if !first {
+                let mut held = lock(&self.cover_metered);
+                for id in &ids {
+                    held.entry(id.clone()).or_insert(was);
+                }
+            }
+            self.metered.store(metered, Ordering::Relaxed);
             self.apply_privacy();
+            if !first {
+                for id in ids {
+                    self.switch_cover_later(id, metered);
+                }
+            }
             self.say(format!(
-                "* {} network: cover traffic every {}",
+                "* {} network: cover traffic every {}{}",
                 if metered { "metered" } else { "unmetered" },
-                self.cover_ms().map_or("—".into(), |ms| format!("{ms} ms"))
+                if metered {
+                    format!("{} ms", settings::COVER_METERED_MS)
+                } else {
+                    format!("{} ms", settings::COVER_UNMETERED_MS)
+                },
+                if first { "" } else { " within 10 minutes" }
             ));
         }
         self.update_foreground();
@@ -715,23 +752,62 @@ impl Core {
         ));
     }
 
-    fn cover_ms(&self) -> Option<u32> {
-        self.settings().flag(settings::COVER).then(|| {
-            if self.metered.load(Ordering::Relaxed) {
-                settings::COVER_METERED_MS
-            } else {
-                settings::COVER_UNMETERED_MS
-            }
+    /// The cover interval for the main identity (`id` None) or an
+    /// anonymous one: each follows a metered change after a delay of its
+    /// own (see [`Core::set_metered`]).
+    fn cover_ms_for(&self, id: Option<&str>) -> Option<u32> {
+        let metered = lock(&self.cover_metered)
+            .get(&id.map(str::to_owned))
+            .copied()
+            .unwrap_or_else(|| self.metered.load(Ordering::Relaxed));
+        self.settings().flag(settings::COVER).then_some(if metered {
+            settings::COVER_METERED_MS
+        } else {
+            settings::COVER_UNMETERED_MS
         })
+    }
+
+    /// Moves one identity (`id`, None for the main one) to the cover rate
+    /// for `metered` after a random 1 to 10 minutes, unless a later change
+    /// comes first. Until then it keeps the rate it has, so identities
+    /// don't change rate together.
+    fn switch_cover_later(self: &Arc<Self>, id: Option<String>, metered: bool) {
+        let generation = {
+            let mut g = lock(&self.cover_switch);
+            let n = g.entry(id.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let r = u64::from_le_bytes(threnody_core::crypto::random_bytes::<8>());
+        let delay = Duration::from_secs(60 + r % (9 * 60 + 1));
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let Some(core) = weak.upgrade() else { return };
+            // A later change has its own switch.
+            if lock(&core.cover_switch).get(&id) != Some(&generation)
+                || core.metered.load(Ordering::Relaxed) != metered
+            {
+                return;
+            }
+            lock(&core.cover_metered).insert(id.clone(), metered);
+            let node = match &id {
+                None => Some(core.main.clone()),
+                Some(p) => lock(&core.personas).get(p).map(|p| p.node.clone()),
+            };
+            if let Some(node) = node {
+                node.set_cover_traffic(core.cover_ms_for(id.as_deref()));
+            }
+        });
     }
 
     /// Applies the privacy settings (all on unless turned off) to every node.
     pub fn apply_privacy(&self) {
-        self.apply_privacy_to(&self.main, false);
+        self.apply_privacy_to(&self.main, None);
         self.apply_anchor();
         self.apply_tunnels();
-        for p in lock(&self.personas).values() {
-            self.apply_privacy_to(&p.node, true);
+        for (id, p) in lock(&self.personas).iter() {
+            self.apply_privacy_to(&p.node, Some(id));
         }
     }
 
@@ -810,7 +886,9 @@ impl Core {
         }
     }
 
-    fn apply_privacy_to(&self, node: &Node, persona: bool) {
+    /// `id`: the anonymous identity's, or None for the main identity.
+    fn apply_privacy_to(&self, node: &Node, id: Option<&str>) {
+        let persona = id.is_some();
         let (onion, strip, reach, timer, volunteers, read, fetch) = {
             let s = self.settings();
             (
@@ -827,7 +905,7 @@ impl Core {
         node.set_auto_fetch_files(fetch && !persona && !self.metered.load(Ordering::Relaxed));
         node.set_use_volunteers(volunteers);
         node.set_meeting_point(self.settings().opted_in(settings::MEETING));
-        node.set_cover_traffic(self.cover_ms());
+        node.set_cover_traffic(self.cover_ms_for(id));
         node.set_pace_messages(self.settings().flag(settings::PACE));
         node.set_onion_first(onion);
         node.set_strip_metadata(strip);
@@ -1110,7 +1188,7 @@ impl Core {
             None
         };
         let node = ThrenodyNode::open(rec.home.clone(), pw, None).map_err(|e| e.to_string())?;
-        self.apply_privacy_to(&node, true);
+        self.apply_privacy_to(&node, Some(&rec.id));
         node.set_foreground(self.foreground.load(Ordering::Relaxed));
         // No listener: on this computer's addresses anyone who reached
         // them could learn its fingerprint and tie it to the main identity
