@@ -2030,7 +2030,11 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** `threnody://` invites, `threnody-link://` codes and `threnody-dir://` directories, from a tapped link. */
+    /**
+     * `threnody://` invites and `threnody-dir://` directories, from a tapped
+     * link. Device-link codes come only from an in-app scan or paste, so a
+     * tapped `threnody-link://` code only says where to enter it.
+     */
     private fun handleLink(intent: Intent?) {
         val uri = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
         // Handle each link once, not again after rotation.
@@ -2039,7 +2043,11 @@ class MainActivity : Activity() {
             ?: return Toast.makeText(this, "That isn't a Threnody link", Toast.LENGTH_LONG).show()
         when (info.kind) {
             LinkKind.INVITE -> addContact(info.link)
-            LinkKind.DEVICE_LINK -> joinAccount(info.link)
+            LinkKind.DEVICE_LINK -> failed(
+                "A link code can't be opened from a link. To join that account, open Settings, " +
+                    "“Join another device's account”, and scan or paste the code from " +
+                    "“Link a new device” on the other device."
+            )
             LinkKind.DIRECTORY -> DirectoryUi.add(this, info.link)
         }
     }
