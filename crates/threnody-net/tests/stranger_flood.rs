@@ -40,8 +40,12 @@ fn text(id: u64, body: String) -> AppMessage {
 }
 
 /// The worst latency of a contact's messages, and whether a new contact
-/// connected, with `senders` peers not accepted sending meanwhile.
-fn busy(senders: usize) -> (Duration, bool) {
+/// connected, with `senders` peers not accepted sending meanwhile, each
+/// first sending a text of `first` bytes. Together those first texts stay
+/// within what frames from peers not accepted may hold at once (four
+/// maximal frames): past it their sessions are refused, by design, and
+/// their senders try again only minutes later.
+fn busy(senders: usize, first: usize) -> (Duration, bool) {
     let dir = tempfile::tempdir().unwrap();
     let dirp = dir.path().to_path_buf();
     let bob_rt: Arc<Runtime> = Arc::new(
@@ -99,7 +103,7 @@ fn busy(senders: usize) -> (Duration, bool) {
                 )
                 .await
                 .unwrap();
-            m.send(&id, text(1, "A".repeat(15 * 1024 * 1024))).unwrap();
+            m.send(&id, text(1, "A".repeat(first))).unwrap();
             others.push((m, id));
         }
         let mut first = 0;
@@ -152,7 +156,7 @@ fn busy(senders: usize) -> (Duration, bool) {
 
 #[test]
 fn contacts_go_on_while_four_from_one_source_send() {
-    let (worst, connected) = busy(4);
+    let (worst, connected) = busy(4, 15 * 1024 * 1024);
     assert!(connected, "a new contact couldn't connect");
     assert!(
         worst < Duration::from_secs(1),
@@ -162,7 +166,7 @@ fn contacts_go_on_while_four_from_one_source_send() {
 
 #[test]
 fn contacts_go_on_while_sixteen_send() {
-    let (worst, connected) = busy(16);
+    let (worst, connected) = busy(16, 2 * 1024 * 1024);
     assert!(connected, "a new contact couldn't connect");
     assert!(
         worst < Duration::from_secs(1),

@@ -188,3 +188,31 @@ async fn an_unknown_initiator_on_the_same_network_learns_nothing_whatever_its_ra
         "an unknown initiator on the same network ({on_link}) learned who the device is"
     );
 }
+
+/// A private source outside every one of the device's prefixes (another
+/// subnet of a routed private network) counts as local too. Runs where
+/// 10.99.99.99 is a local address without an interface address (as root:
+/// `ip route add local 10.99.99.99/32 dev lo table local`); skips otherwise.
+#[tokio::test]
+async fn an_unknown_initiator_from_a_routed_private_address_learns_nothing() {
+    let src: std::net::IpAddr = "10.99.99.99".parse().unwrap();
+    if std::net::UdpSocket::bind((src, 0)).is_err() {
+        eprintln!("skipped: 10.99.99.99 isn't a local address here");
+        return;
+    }
+    let u = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    if u.connect("198.51.100.1:9").is_err() {
+        eprintln!("skipped: no route");
+        return;
+    }
+    let dst_ip = u.local_addr().unwrap().ip();
+    let dir = tempfile::tempdir().unwrap();
+    let (n, _rx) = node(dir.path(), "n");
+    let bound = n.listen("0.0.0.0:0").await.unwrap();
+    let dst = std::net::SocketAddr::new(dst_ip, bound.port());
+    assert_eq!(
+        tcp_probe_from(src, dst).await,
+        None,
+        "an unknown initiator from a private address outside our prefixes learned who the device is"
+    );
+}

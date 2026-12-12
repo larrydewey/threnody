@@ -93,12 +93,12 @@ fn a_busy_contact_doesnt_hold_up_another() {
             tokio::spawn(async move {
                 let mut k = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let m = if k % 2 == 0 {
+                    let m = if k.is_multiple_of(2) {
                         AppMessage::React {
                             conversation: Vec::new(),
                             id: 1,
                             emoji: "👍".into(),
-                            add: k % 4 == 0,
+                            add: k.is_multiple_of(4),
                         }
                     } else {
                         AppMessage::Edit {
