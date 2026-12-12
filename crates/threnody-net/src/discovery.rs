@@ -23,10 +23,16 @@ const PREFIXES_FOR: Duration = Duration::from_secs(5);
 
 /// This device's own interface prefixes (address, prefix length), loopback
 /// left out. `None` where the interfaces can't be read.
-fn own_prefixes() -> Option<Vec<(IpAddr, u8)>> {
-    type Prefixes = Option<Vec<(IpAddr, u8)>>;
-    static CACHE: std::sync::Mutex<Option<(Instant, Prefixes)>> = std::sync::Mutex::new(None);
-    let mut cache = crate::node::lock(&CACHE);
+type Prefixes = Option<Vec<(IpAddr, u8)>>;
+static PREFIXES: std::sync::Mutex<Option<(Instant, Prefixes)>> = std::sync::Mutex::new(None);
+
+/// The network changed: the interface prefixes are read afresh next time.
+pub(crate) fn forget_prefixes() {
+    *crate::node::lock(&PREFIXES) = None;
+}
+
+fn own_prefixes() -> Prefixes {
+    let mut cache = crate::node::lock(&PREFIXES);
     if let Some((at, p)) = cache.as_ref()
         && at.elapsed() < PREFIXES_FOR
     {
@@ -35,11 +41,13 @@ fn own_prefixes() -> Option<Vec<(IpAddr, u8)>> {
     let read = if_addrs::get_if_addrs().ok().map(|ifs| {
         ifs.iter()
             .filter(|i| !i.is_loopback())
-            // A whole-space prefix (some tunnels) is no link.
             .map(|i| match &i.addr {
                 if_addrs::IfAddr::V4(a) => (IpAddr::V4(a.ip), a.prefixlen),
-                if_addrs::IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen),
+                // An IPv6 address given alone (DHCPv6 hands out /128s) sits
+                // on its link's /64 all the same.
+                if_addrs::IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen.min(64)),
             })
+            // A whole-space prefix (some tunnels) is no link.
             .filter(|&(_, len)| len > 0)
             .collect::<Vec<_>>()
     });
@@ -67,12 +75,12 @@ pub(crate) fn in_prefixes(ip: IpAddr, prefixes: &[(IpAddr, u8)]) -> bool {
         })
 }
 
-/// Whether `ip` is on one of this device's links (see [`Node::is_local`]).
-/// An address in a private range but behind a router (a carrier's
-/// network, say) is not; a global address on the same link is.
+/// Whether `ip` counts as local (see [`Node::is_local`]): on one of this
+/// device's links, whatever its range, or in a private or link-local range
+/// anywhere.
 fn on_link(ip: IpAddr) -> bool {
     match own_prefixes() {
-        Some(p) if !p.is_empty() => in_prefixes(ip, &p),
+        Some(p) if !p.is_empty() => in_prefixes(ip, &p) || is_local_address(ip),
         _ => is_local_address(ip),
     }
 }
@@ -279,9 +287,8 @@ impl Node {
 
     /// Whether connections from `ip` count as local for admission: it is
     /// inside one of this device's own interface prefixes (on the same
-    /// link, whatever its address range), or, where those can't be read,
-    /// a private or link-local address (see
-    /// `threnody_core::discovery::is_local_address`).
+    /// link, whatever its address range), or a private or link-local
+    /// address (see `threnody_core::discovery::is_local_address`).
     pub(crate) fn is_local(&self, ip: std::net::IpAddr) -> bool {
         on_link(ip)
             || (ip.to_canonical().is_loopback()
