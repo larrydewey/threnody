@@ -1378,8 +1378,10 @@ mod tests {
         // 2 s cover on the links, so a 32 s heartbeat in circuits.
         let (a, _c, sent, _arx, _crx) =
             tapped_session(&dir, Some(Duration::from_secs(2)), true).await;
-        // Let setup finish, then wait for a heartbeat and go mid-interval.
-        tokio::time::sleep(Duration::from_secs(70)).await;
+        // Let setup and the circuit's one prekey hand-off (at a random
+        // time up to 10 minutes in) finish, then wait for a heartbeat and
+        // go mid-interval.
+        tokio::time::sleep(Duration::from_secs(660)).await;
         let last = *lock(&sent).last().unwrap();
         tokio::time::sleep_until(last + Duration::from_secs(10)).await;
         let quiet = sent_in(&sent, tokio::time::Instant::now(), Duration::from_secs(10));
@@ -1420,7 +1422,10 @@ mod tests {
             inner_beat_for(Some(Duration::from_secs(30))),
             inner_beat_for(Some(Duration::from_secs(60)))
         );
-        tokio::time::sleep(Duration::from_secs(150)).await;
+        // Past the circuit's one prekey hand-off, which goes at a random
+        // time up to 10 minutes in (see `run_session`): only the heartbeat
+        // is left after that.
+        tokio::time::sleep(Duration::from_secs(660)).await;
         let last = *lock(&sent).last().unwrap();
         tokio::time::sleep_until(last + Duration::from_secs(10)).await;
         let at = tokio::time::Instant::now();
