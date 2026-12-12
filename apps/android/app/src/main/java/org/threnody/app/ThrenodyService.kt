@@ -160,6 +160,9 @@ class ThrenodyService : Service() {
             } else if (on) {
                 ctx.startForegroundService(Intent(ctx, ThrenodyService::class.java).setAction(ACTION_CALL))
             }
+            // A call that ended with the app in the background (woken by
+            // a push, say): sleep again after the usual grace.
+            if (!on && Threnody.visible == 0) Push.backgrounded(ctx.applicationContext)
         }
 
         /**
