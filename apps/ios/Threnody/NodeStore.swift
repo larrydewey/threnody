@@ -256,15 +256,17 @@ final class NodeStore: ObservableObject {
         }
         startSweeper()
         path.start { network, typeChanged in
-            // Cover traffic slows down on expensive and Low Data networks.
-            Privacy.metered = network.metered
+            // Cover traffic slows down on expensive and Low Data networks,
+            // each identity after a delay of its own (see meteredChanged).
             Task { @MainActor in
                 let store = NodeStore.shared
-                guard let main = store.node else { return }
+                guard let main = store.node else {
+                    Privacy.metered = network.metered
+                    return
+                }
                 let nodes = [main] + store.personaNodes
                 Task.detached {
-                    let cover = Privacy.coverMs
-                    for n in nodes { n.setCoverTraffic(intervalMs: cover) }
+                    Privacy.meteredChanged(network.metered, nodes: nodes)
                     if typeChanged {
                         main.networkChanged(toStandby: false, mobile: network.cellular)
                         main.reconnect()
