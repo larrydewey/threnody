@@ -603,6 +603,8 @@ pub(crate) struct Shared {
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
     /// The pace at which message requests are stored.
     pub(crate) request_pace: Mutex<crate::history::RequestPace>,
+    /// Admission frames already used, and when (see `first_admission`).
+    pub(crate) admissions_seen: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// Our tunnel port and WireGuard public key, while tunnels are on.
     pub(crate) tunnel: Mutex<Option<(u16, [u8; 32])>>,
     /// WireGuard peers offered us, for config and live apply.
@@ -1052,6 +1054,7 @@ impl Node {
             pace_messages: std::sync::atomic::AtomicBool::new(false),
             default_timer: std::sync::atomic::AtomicU32::new(0),
             request_pace: Mutex::default(),
+            admissions_seen: Mutex::default(),
             tunnel: Mutex::new(tunnel),
             tunnel_peers: Mutex::new(HashMap::new()),
             tunnel_io: Mutex::new(()),

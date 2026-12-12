@@ -152,6 +152,30 @@ pub fn recognise<'a>(
     found
 }
 
+/// The newest epoch (of those [`recognise`] accepts at `now_secs`) for
+/// which `data` carries `peer`'s tag under `key`, if any.
+pub fn beacon_epoch(
+    data: &[u8],
+    peer: &PublicIdentity,
+    key: &[u8; 32],
+    now_secs: u64,
+) -> Option<u64> {
+    if !looks_like_beacon(data) {
+        return None;
+    }
+    let (nonce, rest) = data.split_at(NONCE_LEN);
+    let (port, tags) = rest.split_at(2);
+    let port = u16::from_be_bytes([port[0], port[1]]);
+    let epoch = now_secs / EPOCH_SECS;
+    [epoch + 1, epoch, epoch.saturating_sub(1)]
+        .into_iter()
+        .find(|&e| {
+            tags.as_chunks::<TAG_LEN>()
+                .0
+                .contains(&tag(key, peer, e, nonce, port))
+        })
+}
+
 /// The nonce of a beacon (its first 16 bytes).
 pub fn beacon_nonce(data: &[u8]) -> Option<[u8; NONCE_LEN]> {
     data.get(..NONCE_LEN)?.try_into().ok()
@@ -177,17 +201,18 @@ const ADMIT_MAGIC: &[u8; 8] = b"thnadmt1";
 /// Length of an admission frame.
 pub const ADMIT_LEN: usize = ADMIT_MAGIC.len() + TAG_LEN;
 
+/// `hs1_hash` is BLAKE3(HS1), hashed once for every key tried.
 fn admit_tag(
     key: &[u8; 32],
     responder: &PublicIdentity,
     nonce: &[u8; NONCE_LEN],
-    hs1: &[u8],
+    hs1_hash: &blake3::Hash,
 ) -> [u8; TAG_LEN] {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(ADMIT_LABEL);
     h.update(responder.as_bytes());
     h.update(nonce);
-    h.update(blake3::hash(hs1).as_bytes());
+    h.update(hs1_hash.as_bytes());
     let mut out = [0u8; TAG_LEN];
     out.copy_from_slice(&h.finalize().as_bytes()[..TAG_LEN]);
     out
@@ -203,7 +228,7 @@ pub fn admission(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(ADMIT_LEN);
     out.extend_from_slice(ADMIT_MAGIC);
-    out.extend_from_slice(&admit_tag(key, responder, nonce, hs1));
+    out.extend_from_slice(&admit_tag(key, responder, nonce, &blake3::hash(hs1)));
     out
 }
 
@@ -226,11 +251,12 @@ pub fn admitted<'a>(
         return None;
     }
     let got = &frame[ADMIT_MAGIC.len()..];
+    let hs1_hash = blake3::hash(hs1);
     let mut found = None;
     // Every candidate is tried, so the time taken doesn't show which matched.
     for (peer, key) in candidates {
         for nonce in nonces {
-            let want = admit_tag(key, responder, nonce, hs1);
+            let want = admit_tag(key, responder, nonce, &hs1_hash);
             let diff = want.iter().zip(got).fold(0u8, |d, (a, b)| d | (a ^ b));
             if diff == 0 && found.is_none() {
                 found = Some(*peer);
@@ -258,13 +284,13 @@ fn lan_admit_tag(
     key: &[u8; 32],
     responder: &PublicIdentity,
     epoch: u64,
-    hs1: &[u8],
+    hs1_hash: &blake3::Hash,
 ) -> [u8; TAG_LEN] {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(LAN_ADMIT_LABEL);
     h.update(responder.as_bytes());
     h.update(&epoch.to_le_bytes());
-    h.update(blake3::hash(hs1).as_bytes());
+    h.update(hs1_hash.as_bytes());
     let mut out = [0u8; TAG_LEN];
     out.copy_from_slice(&h.finalize().as_bytes()[..TAG_LEN]);
     out
@@ -280,7 +306,12 @@ pub fn lan_admission(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(ADMIT_LEN);
     out.extend_from_slice(ADMIT_MAGIC);
-    out.extend_from_slice(&lan_admit_tag(key, responder, now_secs / EPOCH_SECS, hs1));
+    out.extend_from_slice(&lan_admit_tag(
+        key,
+        responder,
+        now_secs / EPOCH_SECS,
+        &blake3::hash(hs1),
+    ));
     out
 }
 
@@ -299,10 +330,11 @@ pub fn lan_admitted<'a>(
     }
     let got = &frame[ADMIT_MAGIC.len()..];
     let epoch = now_secs / EPOCH_SECS;
+    let hs1_hash = blake3::hash(hs1);
     let mut found = None;
     for (peer, key) in candidates {
         for e in [epoch, epoch.saturating_sub(1)] {
-            let want = lan_admit_tag(key, responder, e, hs1);
+            let want = lan_admit_tag(key, responder, e, &hs1_hash);
             let diff = want.iter().zip(got).fold(0u8, |d, (a, b)| d | (a ^ b));
             if diff == 0 && found.is_none() {
                 found = Some(*peer);

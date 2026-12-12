@@ -236,9 +236,33 @@ object Bluetooth {
         val cb = object : ScanCallback() {
             override fun onScanResult(type: Int, r: ScanResult) {
                 val data = r.scanRecord?.getServiceData(uuid) ?: return
+                // Each advertiser is looked at at most once a second:
+                // adverts repeat many times a second, and every look
+                // tries each contact's key.
+                val now = android.os.SystemClock.elapsedRealtime()
+                val address = r.device.address
+                synchronized(lastHeard) {
+                    val last = lastHeard[address]
+                    if (last != null && now - last < HEARD_EVERY_MS) return
+                    if (lastHeard.size >= MAX_HEARD) lastHeard.entries.removeAll { now - it.value >= HEARD_EVERY_MS }
+                    if (lastHeard.size >= MAX_HEARD) return
+                    lastHeard[address] = now
+                }
                 val dial = node.bleHeard(data) ?: return
+                // One dial per contact at a time.
+                if (!inFlight.add(dial.peer)) return
                 Threnody.say("* heard ${Threnody.short(dial.peer)} over Bluetooth; connecting")
-                Threading.io { dial(node, r.device, dial.psm.toInt(), dial.peer) }
+                try {
+                    dials.execute {
+                        try {
+                            dial(node, r.device, dial.psm.toInt(), dial.peer)
+                        } finally {
+                            inFlight.remove(dial.peer)
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    inFlight.remove(dial.peer)
+                }
             }
             override fun onScanFailed(code: Int) = Threnody.say("! Bluetooth scan failed ($code)")
         }
@@ -270,17 +294,43 @@ object Bluetooth {
         }, 8000)
     }
 
+    /** Each advertiser's adverts are looked at this often at most. */
+    private const val HEARD_EVERY_MS = 1_000L
+    /** Advertisers remembered for that, at most. */
+    private const val MAX_HEARD = 256
+    private val lastHeard = HashMap<String, Long>()
+    /** Contacts being dialed now (see [watch]). */
+    private val inFlight: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /**
+     * Automatic dials run here, two at a time, apart from the app's other
+     * I/O: an L2CAP connect can hang, and must not hold up anything else.
+     */
+    private val dials = java.util.concurrent.ThreadPoolExecutor(
+        2, 2, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue(16),
+    ) { r -> Thread(r, "bt-dial").apply { isDaemon = true } }.apply { allowCoreThreadTimeOut(true) }
+    /** A connect not done by then is given up (its socket closed). */
+    private const val CONNECT_TIMEOUT_MS = 10_000L
+
     /**
      * Opens an L2CAP channel and starts a session, pinning `expect` if
      * given. LE connection setup fails transiently (HCI 0x3e) often enough
-     * that a few attempts are worth making.
+     * that a few attempts are worth making. Each attempt that hasn't
+     * connected after [CONNECT_TIMEOUT_MS] is ended by closing its socket.
      */
     fun dial(node: ThrenodyNode, device: BluetoothDevice, psm: Int, expect: String?) {
         Threnody.say("* dialing over Bluetooth, psm $psm…")
         for (attempt in 1..3) {
             try {
                 val sock = device.createInsecureL2capChannel(psm)
-                sock.connect()
+                val watchdog = Threading.scheduleOnce(CONNECT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS) {
+                    try { sock.close() } catch (_: Exception) {}
+                }
+                try {
+                    sock.connect()
+                } finally {
+                    watchdog.cancel(false)
+                }
                 attach(node, sock, outbound = true, expect = expect)
                 return
             } catch (e: Exception) {

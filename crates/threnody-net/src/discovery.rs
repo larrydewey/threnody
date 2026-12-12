@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use threnody_core::discovery::{
-    BLE_TAGS, admission, admitted, beacon, beacon_nonce, beacon_with, is_local_address,
-    lan_admission, lan_admitted, looks_like_beacon, recognise,
+    BLE_TAGS, admission, admitted, beacon, beacon_epoch, beacon_nonce, beacon_with,
+    is_local_address, lan_admission, lan_admitted, looks_like_beacon, recognise,
 };
 use threnody_core::message::FEATURE_ADMIT;
 use threnody_core::{PublicIdentity, now_ms};
@@ -85,8 +85,23 @@ pub const BLE_SERVICE_UUID: &str = "7e9f0e1c-3b5a-4c7e-9d2a-5f1e8b6c4a01";
 /// Default multicast group and port for beacons (organisation-local scope).
 pub const DEFAULT_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 84, 86);
 pub const DEFAULT_PORT: u16 = 7451;
-/// Minimum time between automatic dials to the same peer.
+/// Minimum time between automatic dials to the same peer; it doubles with
+/// each dial that brings no session, up to [`REDIAL_MAX`], and starts over
+/// once there is one.
 const REDIAL_AFTER: Duration = Duration::from_secs(30);
+const REDIAL_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// When each peer was last dialed automatically, and how many dials in a
+/// row brought no session.
+pub(crate) type Dials = HashMap<PublicIdentity, (Instant, u32)>;
+
+/// How long after a dial the next may follow, `failed` dials in a row
+/// having brought no session.
+fn redial_after(failed: u32) -> Duration {
+    REDIAL_AFTER
+        .saturating_mul(1u32.checked_shl(failed.min(16)).unwrap_or(u32::MAX))
+        .min(REDIAL_MAX)
+}
 /// Bluetooth reception is often one-sided. If the peer that should dial
 /// hasn't connected after we have heard it for this long, we dial instead.
 pub const BLE_FALLBACK_AFTER: Duration = Duration::from_secs(45);
@@ -96,16 +111,17 @@ const BLE_SILENCE: Duration = Duration::from_secs(120);
 /// Bluetooth dialing state.
 #[derive(Default)]
 pub(crate) struct BleState {
-    /// When we last dialed each peer.
-    dials: HashMap<PublicIdentity, Instant>,
+    /// When we last dialed each peer (see [`Dials`]).
+    dials: Dials,
     /// Since when, and when last, we have heard each peer while not
     /// connected to it. A gap of [`BLE_SILENCE`] restarts the clock.
     heard_since: HashMap<PublicIdentity, (Instant, Instant)>,
     /// Nonces of our recent Bluetooth beacons, for admission (newest last).
     pub(crate) own_nonces: Vec<([u8; 16], Instant)>,
-    /// The latest beacon heard from each contact: its nonce and the key we
-    /// recognised it under, for the admission frame when we dial.
-    pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant)>,
+    /// The newest beacon heard from each contact: its nonce, the key we
+    /// recognised it under, when, and its epoch, for the admission frame
+    /// when we dial. One from an older epoch (a replay) doesn't replace it.
+    pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant, u64)>,
     /// Until when our radio listener answers anyone (see
     /// [`Node::set_discoverable`]).
     pub(crate) discoverable_until: Option<Instant>,
@@ -116,6 +132,12 @@ pub(crate) struct BleState {
 pub(crate) const ADMIT_NONCE_FOR: Duration = Duration::from_secs(10 * 60);
 /// At most this many recent beacon nonces are kept.
 const ADMIT_NONCES: usize = 16;
+/// Admission frames already used are refused for this long: longer than
+/// any stays good (two epochs on the listener, [`ADMIT_NONCE_FOR`] on
+/// radio links).
+const ADMISSION_SEEN_FOR: Duration = Duration::from_secs(11 * 60);
+/// At most this many used admission frames are remembered.
+const MAX_ADMISSIONS_SEEN: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
@@ -177,30 +199,35 @@ impl Node {
 
     /// Whether to dial `peer`, just recognised from a beacon. Exactly one
     /// side dials (the one with the smaller key), only when not already
-    /// connected, and at most once per [`REDIAL_AFTER`].
-    fn should_dial(
-        &self,
-        peer: &PublicIdentity,
-        last_dial: &mut HashMap<PublicIdentity, Instant>,
-    ) -> bool {
-        self.should_dial_with(peer, last_dial, false)
+    /// connected, and at most once per [`REDIAL_AFTER`], backing off while
+    /// dials bring no session (see [`redial_after`]).
+    fn should_dial(&self, peer: &PublicIdentity, last_dial: &mut Dials) -> bool {
+        self.should_dial_with(peer, last_dial, false, Instant::now())
     }
 
     fn should_dial_with(
         &self,
         peer: &PublicIdentity,
-        last_dial: &mut HashMap<PublicIdentity, Instant>,
+        last_dial: &mut Dials,
         fallback: bool,
+        now: Instant,
     ) -> bool {
-        let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
         let connected = self.sessions().iter().any(|s| s.peer == *peer);
-        let recently = last_dial
-            .get(peer)
-            .is_some_and(|t| t.elapsed() < REDIAL_AFTER);
-        if !we_dial || connected || recently {
+        if connected {
+            // A session came of it (or of something else): start over.
+            last_dial.remove(peer);
             return false;
         }
-        last_dial.insert(*peer, Instant::now());
+        let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
+        let last = last_dial.get(peer).copied();
+        let recently =
+            last.is_some_and(|(t, failed)| now.saturating_duration_since(t) < redial_after(failed));
+        if !we_dial || recently {
+            return false;
+        }
+        // Not connected since the last dial: that one brought no session.
+        let failed = last.map_or(0, |(_, f)| f.saturating_add(1));
+        last_dial.insert(*peer, (now, failed));
         true
     }
 
@@ -307,6 +334,26 @@ impl Node {
             now_ms() / 1000,
             keys.iter().map(|(p, k)| (p, k)),
         )
+        .filter(|_| self.first_admission(frame))
+    }
+
+    /// Whether `frame`, a good admission frame, is the first we have seen
+    /// of it while it could still be good: one admits one connection.
+    fn first_admission(&self, frame: &[u8]) -> bool {
+        let mut seen = crate::node::lock(&self.shared.admissions_seen);
+        let now = Instant::now();
+        seen.retain(|_, t| now.saturating_duration_since(*t) < ADMISSION_SEEN_FOR);
+        if seen.contains_key(frame) {
+            return false;
+        }
+        // Only good frames get here, and only contacts can make them.
+        if seen.len() >= MAX_ADMISSIONS_SEEN
+            && let Some(oldest) = seen.iter().min_by_key(|(_, t)| **t).map(|(f, _)| f.clone())
+        {
+            seen.remove(&oldest);
+        }
+        seen.insert(frame.to_vec(), now);
+        true
     }
 
     /// Whether some mutually approved contact isn't known to send an
@@ -329,7 +376,7 @@ impl Node {
         if !self.known_to_support(peer, FEATURE_ADMIT) {
             return None;
         }
-        let (nonce, key, at) = *crate::node::lock(&self.shared.ble).heard.get(peer)?;
+        let (nonce, key, at, _) = *crate::node::lock(&self.shared.ble).heard.get(peer)?;
         if at.elapsed() >= ADMIT_NONCE_FOR {
             return None;
         }
@@ -356,6 +403,7 @@ impl Node {
             &nonces,
             keys.iter().map(|(p, k)| (p, k)),
         )
+        .filter(|_| self.first_admission(frame))
     }
 
     /// Checks a Bluetooth advert's service data. Returns the approved peer
@@ -378,18 +426,19 @@ impl Node {
         let mut st = crate::node::lock(&self.shared.ble);
         // Remember the nonce and the key it matched, for admission.
         if let Some(nonce) = beacon_nonce(data) {
+            st.heard
+                .retain(|_, (_, _, t, _)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
             for (peer, _) in &found {
-                let key = keys
+                let matched = keys
                     .iter()
                     .filter(|(p, _)| p == peer)
-                    .find(|(p, k)| !recognise(data, [(p, k)], now_s).is_empty())
-                    .map(|(_, k)| *k);
-                if let Some(key) = key {
-                    st.heard.insert(*peer, (nonce, key, now));
+                    .find_map(|(p, k)| beacon_epoch(data, p, k, now_s).map(|e| (*k, e)));
+                if let Some((key, epoch)) = matched
+                    && st.heard.get(peer).is_none_or(|h| epoch >= h.3)
+                {
+                    st.heard.insert(*peer, (nonce, key, now, epoch));
                 }
             }
-            st.heard
-                .retain(|_, (_, _, t)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
         }
         st.heard_since
             .retain(|p, _| !sessions.iter().any(|s| s.peer == *p));
@@ -404,7 +453,7 @@ impl Node {
             *last = now;
             let since = *since;
             let fallback = now.saturating_duration_since(since) >= BLE_FALLBACK_AFTER;
-            self.should_dial_with(peer, dials, fallback)
+            self.should_dial_with(peer, dials, fallback, now)
         })
     }
 
@@ -438,7 +487,7 @@ impl Node {
         let node = self.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
-            let mut last_dial: HashMap<PublicIdentity, Instant> = HashMap::new();
+            let mut last_dial = Dials::new();
             let closed = node.closed();
             tokio::pin!(closed);
             loop {
@@ -496,6 +545,16 @@ mod tests {
     use super::*;
     use crate::node::lock;
     use crate::{AcceptPolicy, NodeConfig};
+
+    #[test]
+    fn redials_back_off_until_capped() {
+        assert_eq!(redial_after(0), Duration::from_secs(30));
+        assert_eq!(redial_after(1), Duration::from_secs(60));
+        assert_eq!(redial_after(2), Duration::from_secs(120));
+        assert_eq!(redial_after(3), Duration::from_secs(240));
+        assert_eq!(redial_after(4), REDIAL_MAX);
+        assert_eq!(redial_after(u32::MAX), REDIAL_MAX);
+    }
 
     #[test]
     fn local_means_inside_one_of_our_prefixes() {
