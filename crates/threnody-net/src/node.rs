@@ -3295,7 +3295,9 @@ fn encode_prekeys_given(m: &HashMap<PublicIdentity, u64>) -> Vec<u8> {
 }
 
 fn decode_prekeys_given(b: &[u8]) -> HashMap<PublicIdentity, u64> {
-    b.chunks_exact(40)
+    b.as_chunks::<40>()
+        .0
+        .iter()
         .filter_map(|c| {
             let key: &[u8; 32] = c[..32].try_into().ok()?;
             let t = u64::from_le_bytes(c[32..].try_into().ok()?);
