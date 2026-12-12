@@ -28,6 +28,7 @@ pub mod mailbox;
 mod meeting;
 pub mod node;
 pub mod onion;
+mod pace;
 pub(crate) mod portmap;
 pub mod push;
 mod quic;

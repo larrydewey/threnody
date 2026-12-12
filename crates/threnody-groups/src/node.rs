@@ -2485,8 +2485,13 @@ impl GroupNode {
                         .groups
                         .roster(&group)
                         .is_ok_and(|r| r.owners.contains(&peer));
+                // A key-package request for a group we're still in is a
+                // re-add: only as that repair, never just because the
+                // sender is a contact.
+                let member = self.groups.epoch_state(&group).is_some();
                 let trusted = repair
-                    || !self.left.contains(&group)
+                    || !member
+                        && !self.left.contains(&group)
                         && (node
                             .contacts()
                             .get(&peer)

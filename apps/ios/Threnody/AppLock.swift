@@ -495,6 +495,10 @@ struct AppLockSection: View {
     @ObservedObject private var lock = AppLock.shared
     @State private var asking: LockAsk?
     @State private var error: String?
+    /// A looser policy waiting for the current PIN or passphrase.
+    @State private var loosening: LockKind?
+    @State private var loosenTyped = ""
+    @State private var loosenWork: (@Sendable (String, String, String?) throws -> Void)?
 
     var body: some View {
         Section {
@@ -514,6 +518,19 @@ struct AppLockSection: View {
             Text("App lock keeps people who pick up your phone out of Threnody. Messages still arrive while it is locked, and notifications say only “New message”. While it is on, the app switcher never shows Threnody.")
         }
         .sheet(item: $asking) { ask in SecretSheet(ask: ask) }
+        .alert("Make the lock looser", isPresented: Binding(get: { loosening != nil },
+                                                            set: { if !$0 { loosening = nil } })) {
+            SecureField("Current \(noun(loosening))", text: $loosenTyped)
+                .keyboardType(loosening == .digits ? .numberPad : .default)
+            Button("Continue") {
+                if let work = loosenWork {
+                    let cur = loosenTyped
+                    Task { error = await lock.change { h, p in try work(h, p, cur) } }
+                }
+                loosenWork = nil
+            }
+            Button("Cancel", role: .cancel) { loosenWork = nil }
+        }
         .onAppear { if AppLock.isEnabled && lock.settings == nil { lock.reload() } }
     }
 
@@ -522,25 +539,26 @@ struct AppLockSection: View {
         Text(device ? "Locks with Face ID or your passcode." : "Locks with an app \(noun(s.kind)).")
             .foregroundStyle(.secondary)
         Picker("Lock after leaving", selection: Binding(get: { s.awaySecs }, set: { new in
-            policy(s, looser: new > s.awaySecs) { h, p in
+            policy(s, looser: new > s.awaySecs) { h, p, cur in
                 try setLockPolicy(home: h, pepper: p, biometric: s.biometric, awaySecs: new, idleSecs: s.idleSecs,
-                                  eraseAfterFailures: s.eraseAfterFailures)
+                                  eraseAfterFailures: s.eraseAfterFailures, current: cur)
             }
         })) {
             ForEach(awayChoices.indices, id: \.self) { i in Text(awayChoices[i].0).tag(awayChoices[i].1) }
         }
         Picker("Lock when idle", selection: Binding(get: { s.idleSecs }, set: { new in
             let looser = s.idleSecs.map { now in new.map { $0 > now } ?? true } ?? false
-            policy(s, looser: looser) { h, p in
+            policy(s, looser: looser) { h, p, cur in
                 try setLockPolicy(home: h, pepper: p, biometric: s.biometric, awaySecs: s.awaySecs, idleSecs: new,
-                                  eraseAfterFailures: s.eraseAfterFailures)
+                                  eraseAfterFailures: s.eraseAfterFailures, current: cur)
             }
         })) {
             ForEach(idleChoices.indices, id: \.self) { i in Text(idleChoices[i].0).tag(idleChoices[i].1) }
         }
         if let kind = s.kind {
             Toggle("Also unlock with Face ID", isOn: Binding(get: { s.biometric }, set: { on in
-                policy(s, looser: false) { h, p in
+                // Another way in: only for whoever knows the PIN.
+                policy(s, looser: on) { h, p, cur in
                     // For the faces and fingers enrolled now (BiometricKey).
                     if on {
                         guard BiometricKey.enroll() else { throw AppError("Face ID isn't set up on this iPhone.") }
@@ -548,21 +566,26 @@ struct AppLockSection: View {
                         BiometricKey.forget()
                     }
                     try setLockPolicy(home: h, pepper: p, biometric: on, awaySecs: s.awaySecs, idleSecs: s.idleSecs,
-                                      eraseAfterFailures: s.eraseAfterFailures)
+                                      eraseAfterFailures: s.eraseAfterFailures, current: cur)
                 }
             }))
             Button("Change \(noun(kind))…") { asking = .change(kind) }
             Button("Duress \(noun(kind)): \(s.duress ? "set" : "not set")…") { asking = .duress(kind, set: s.duress) }
             Toggle("Erase after 10 wrong \(noun(kind))s", isOn: Binding(get: { s.eraseAfterFailures }, set: { on in
-                policy(s, looser: false) { h, p in
+                policy(s, looser: !on) { h, p, cur in
                     try setLockPolicy(home: h, pepper: p, biometric: s.biometric, awaySecs: s.awaySecs, idleSecs: s.idleSecs,
-                                      eraseAfterFailures: on)
+                                      eraseAfterFailures: on, current: cur)
                 }
             }))
             if AppLock.deviceSecure { Button("Use Face ID or passcode instead…") { asking = .toDevice(kind) } }
         } else {
-            Button("Use an app PIN instead…") { asking = .turnOn(.digits) }
-            Button("Use an app passphrase instead…") { asking = .turnOn(.passphrase) }
+            // Replacing the device's lock needs the device's authentication.
+            Button("Use an app PIN instead…") {
+                Task { if await AppLock.confirmDevice() { asking = .turnOn(.digits) } }
+            }
+            Button("Use an app passphrase instead…") {
+                Task { if await AppLock.confirmDevice() { asking = .turnOn(.passphrase) } }
+            }
         }
         Button("Lock now") { lock.lockNow() }
         Button("Turn app lock off…", role: .destructive) {
@@ -570,14 +593,22 @@ struct AppLockSection: View {
         }
     }
 
-    /// Changes the policy; loosening device lock needs the phone's own authentication first.
+    /// Changes the policy. Loosening it needs what unlocks it: the current
+    /// PIN or passphrase (passed to `work`), or for device lock the phone's
+    /// own authentication first.
     private func policy(_ s: LockSettings, looser: Bool,
-                        _ work: @escaping @Sendable (String, String) throws -> Void) {
+                        _ work: @escaping @Sendable (String, String, String?) throws -> Void) {
+        if let kind = s.kind, looser {
+            loosenTyped = ""
+            loosenWork = work
+            loosening = kind
+            return
+        }
         Task {
             if s.kind == nil && looser {
                 guard await AppLock.confirmDevice() else { return }
             }
-            error = await lock.change(work)
+            error = await lock.change { h, p in try work(h, p, nil) }
         }
     }
 }

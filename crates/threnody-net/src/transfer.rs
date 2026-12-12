@@ -816,7 +816,7 @@ impl Node {
                 self.hold(peer, msg, tag);
             }
         }
-        self.append_file(
+        let _ = self.append_file(
             peer,
             true,
             FileNote {
@@ -853,6 +853,10 @@ impl Node {
         if self.large_store().is_none() {
             return false;
         }
+        // A message request's offers come at the pace its texts do.
+        if !self.request_may_write(peer) {
+            return false;
+        }
         let conv = self.conversation_for(peer);
         let contact = self.is_accepted(peer);
         self.rekey_transfers();
@@ -872,6 +876,16 @@ impl Node {
             .into_iter()
             .filter(|p| !self.is_accepted(p))
             .collect();
+        // A message request with no room for it keeps nothing of it, and
+        // pushes out no other offer.
+        if !contact
+            && !self.request_has_room(
+                peer,
+                crate::history::bounded_request_text(&offer.caption).len() + offer.name.len(),
+            )
+        {
+            return false;
+        }
         // Room before anything is recorded: a stranger can't push out a
         // contact's offer, nor fill the list.
         {
@@ -887,7 +901,7 @@ impl Node {
                 self.save_incoming(&t);
             }
         }
-        self.append_file(
+        let noted = self.append_file(
             peer,
             false,
             FileNote {
@@ -903,8 +917,17 @@ impl Node {
             0,
             offer.id,
         );
+        // A message request's offer past what the request keeps is
+        // dropped, as its texts are; one kept holds no more caption than
+        // its history does.
+        if !contact && !noted {
+            return false;
+        }
         let auto = wants_auto(&offer, contact, self.on_mobile());
         let mut offer = offer;
+        if !contact {
+            offer.caption = crate::history::bounded_request_text(&offer.caption).into_owned();
+        }
         // Kept on its own, not with the offers (rewritten as downloads go).
         let thumbnail = clean_thumbnail(std::mem::take(&mut offer.thumbnail));
         {

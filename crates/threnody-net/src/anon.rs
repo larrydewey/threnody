@@ -304,8 +304,8 @@ where
     // so anonymous links can't tell builds apart.
     let _ = pending.push(AppMessage::Hello { features: FEATURES });
     let mut rate = node.shared.constant_rate.subscribe();
-    // `now`: the first tick at once (a new link); otherwise one period from
-    // now, so a change of rate doesn't send anything off the grid.
+    // `now`: the first tick at once (a new link); otherwise (cover traffic
+    // turned on) one period from now.
     let make_ticker = |r: Option<Duration>, now: bool| {
         r.map(|d| {
             let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { d };
@@ -315,6 +315,8 @@ where
         })
     };
     let mut ticker = make_ticker(*rate.borrow_and_update(), true);
+    // A new period waiting for the next tick.
+    let mut next_period: Option<Duration> = None;
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     let mut last_use = tokio::time::Instant::now();
     let result: Result<()> = async {
@@ -360,8 +362,24 @@ where
                     }
                     None => return Ok(()),
                 },
-                Ok(()) = rate.changed() => ticker = make_ticker(*rate.borrow_and_update(), false),
-                () = tick(&mut ticker) => {
+                Ok(()) = rate.changed() => {
+                    let new = *rate.borrow_and_update();
+                    if ticker.is_some() && new.is_some() {
+                        // From one rate to another: the new one goes on
+                        // from the next tick, keeping the grid, so the
+                        // moment of the change doesn't show.
+                        next_period = new;
+                    } else {
+                        next_period = None;
+                        ticker = make_ticker(new, false);
+                    }
+                }
+                due = tick(&mut ticker) => {
+                    if let Some(period) = next_period.take()
+                        && Some(period) != ticker.as_ref().map(tokio::time::Interval::period)
+                    {
+                        ticker = Some(crate::node::ticker_from(due, period));
+                    }
                     if chan.can_send() {
                         let m = pending.pop().unwrap_or(AppMessage::Cover);
                         write_frame(&mut wr, &crate::node::seal_link(&mut chan, &m, true)?).await?;
@@ -387,11 +405,10 @@ where
     result
 }
 
-async fn tick(t: &mut Option<tokio::time::Interval>) {
+/// The next tick of `t` (never, without one): the instant it was due.
+async fn tick(t: &mut Option<tokio::time::Interval>) -> tokio::time::Instant {
     match t {
-        Some(t) => {
-            t.tick().await;
-        }
+        Some(t) => t.tick().await,
         None => std::future::pending().await,
     }
 }

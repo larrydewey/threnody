@@ -3177,6 +3177,12 @@ PersistentKeepalive = 25\n",
         self.node.create_link_code(addr).to_string()
     }
 
+    /// The app stopped showing its link code (its dialog closed): codes go
+    /// within a minute.
+    pub fn close_link_codes(&self) {
+        self.node.close_link_codes();
+    }
+
     /// Joins the account of the device that showed `code`; returns the
     /// account fingerprint.
     pub fn link_with(&self, code: String) -> Result<String> {
@@ -4522,9 +4528,20 @@ mod tests {
         bob.shutdown();
 
         // A session over a foreign byte pipe (as Android's L2CAP sockets use).
-        struct Pipe(Mutex<Option<Arc<LinkHandle>>>);
+        /// The far end, and whether it was ever wired up (just after
+        /// both links are attached: a handshake may start before that).
+        struct Pipe(
+            Mutex<Option<Arc<LinkHandle>>>,
+            std::sync::atomic::AtomicBool,
+        );
         impl ByteLink for Pipe {
             fn send(&self, data: Vec<u8>) -> bool {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while !self.1.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < end
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 match self.0.lock().unwrap().as_ref() {
                     Some(h) => {
                         h.receive(data);
@@ -4540,8 +4557,8 @@ mod tests {
             }
         }
         let (to_bob, to_alice) = (
-            Arc::new(Pipe(Mutex::new(None))),
-            Arc::new(Pipe(Mutex::new(None))),
+            Arc::new(Pipe(Mutex::new(None), Default::default())),
+            Arc::new(Pipe(Mutex::new(None), Default::default())),
         );
         // Not contacts yet: bob answers anyone over the radio for now.
         bob.set_discoverable(600);
@@ -4565,6 +4582,9 @@ mod tests {
             .unwrap();
         *to_bob.0.lock().unwrap() = Some(hb);
         *to_alice.0.lock().unwrap() = Some(ha);
+        for p in [&to_bob, &to_alice] {
+            p.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let e = wait(&bob, |e| matches!(e, NodeEvent::Connected { .. }));
         assert_eq!(
             e,
@@ -5576,7 +5596,18 @@ mod tests {
                     let _ = self.release.lock().unwrap().recv();
                     return false;
                 }
-                let h = self.to.lock().unwrap().clone();
+                // The far end is wired up just after both links are
+                // attached: a handshake may start before that.
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                let h = loop {
+                    if let Some(h) = self.to.lock().unwrap().clone() {
+                        break Some(h);
+                    }
+                    if std::time::Instant::now() > end {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
                 h.is_some_and(|h| {
                     h.receive(data);
                     true

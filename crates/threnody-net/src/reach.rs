@@ -497,6 +497,7 @@ impl Node {
     /// The network changed: gather candidates again, publish and poll.
     pub fn network_changed(&self) {
         self.rdv().changed_ms.store(now_ms(), Ordering::Relaxed);
+        crate::discovery::forget_prefixes();
         {
             let mut inner = lock(&self.rdv().inner);
             inner.backoff.clear();

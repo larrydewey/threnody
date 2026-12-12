@@ -31,12 +31,65 @@ enum Privacy {
     /// The cover-traffic interval the settings and network call for.
     static var coverMs: UInt32? { coverIntervalMs(on: Prefs.flag(Prefs.cover), metered: metered) }
 
+    /// Whether the network's meteredness has been read once.
+    private static var meteredKnown = false
+    /// Each identity's meteredness as its cover rate follows it, while a
+    /// change hasn't reached it yet; absent, it follows `metered`.
+    private static var heldMetered: [ObjectIdentifier: Bool] = [:]
+    /// Each identity's latest pending switch, by number.
+    private static var switches: [ObjectIdentifier: Int] = [:]
+
+    /// The cover interval for one identity's node (see `meteredChanged`).
+    static func coverMs(for n: ThrenodyNode) -> UInt32? {
+        lock.lock()
+        let m = heldMetered[ObjectIdentifier(n)] ?? meteredNow
+        lock.unlock()
+        return coverIntervalMs(on: Prefs.flag(Prefs.cover), metered: m)
+    }
+
+    /// The network's meteredness was read. The first reading applies at
+    /// once, to every identity; a later change reaches each identity's
+    /// cover rate after a random 1 to 10 minutes of its own, so the main
+    /// identity and anonymous ones don't change rate together (as on
+    /// Android and Linux).
+    static func meteredChanged(_ new: Bool, nodes: [ThrenodyNode]) {
+        lock.lock()
+        let first = !meteredKnown
+        meteredKnown = true
+        let was = meteredNow
+        if was != new && !first {
+            for n in nodes where heldMetered[ObjectIdentifier(n)] == nil {
+                heldMetered[ObjectIdentifier(n)] = was
+            }
+        }
+        meteredNow = new
+        lock.unlock()
+        for n in nodes { n.setCoverTraffic(intervalMs: coverMs(for: n)) }
+        guard was != new && !first else { return }
+        for n in nodes {
+            let id = ObjectIdentifier(n)
+            lock.lock()
+            let gen = (switches[id] ?? 0) + 1
+            switches[id] = gen
+            lock.unlock()
+            let delay = Double(Int.random(in: 60...600))
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+                Privacy.lock.lock()
+                // A later change has its own switch.
+                let current = Privacy.switches[id] == gen && Privacy.meteredNow == new
+                if current { Privacy.heldMetered[id] = new }
+                Privacy.lock.unlock()
+                if current { n.setCoverTraffic(intervalMs: Privacy.coverMs(for: n)) }
+            }
+        }
+    }
+
     /// Applies every setting to `n`. Call it before `listen`, so a node
     /// never joins the DHT for a moment when the user turned that off.
     /// Anonymous identities never reach across the internet.
     static func apply(to n: ThrenodyNode, persona: Bool) {
         n.setUseVolunteers(on: Prefs.flag(Prefs.volunteers))
-        n.setCoverTraffic(intervalMs: coverMs)
+        n.setCoverTraffic(intervalMs: coverMs(for: n))
         n.setPaceMessages(on: Prefs.flag(Prefs.pace))
         n.setOnionFirst(on: Prefs.flag(Prefs.onion))
         n.setStripMetadata(on: Prefs.flag(Prefs.strip))

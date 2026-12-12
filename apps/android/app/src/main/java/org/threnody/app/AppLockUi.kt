@@ -191,19 +191,22 @@ object AppLockUi {
         items += "Lock when idle: ${idle(s)}" to { chooseIdle(a, s) }
         if (!device) {
             items += "Also unlock with biometrics: ${if (s.biometric) "on" else "off"}" to {
-                val set = {
+                val set = { current: String? ->
                     change(a, null, { p ->
-                        setLockPolicy(home(a), p, !s.biometric, s.awaySecs, s.idleSecs, s.eraseAfterFailures)
+                        setLockPolicy(home(a), p, !s.biometric, s.awaySecs, s.idleSecs, s.eraseAfterFailures, current)
                     }) { showOn(a, it) }
                 }
                 if (s.biometric) {
-                    set()
+                    set(null)
                 } else {
-                    // Binds unlocking to the biometrics enrolled now: one
-                    // added later (by anyone with the phone's PIN) turns
-                    // biometric unlock off instead of opening the app.
-                    BiometricKey.enroll(a) { ok, error ->
-                        if (ok) set() else if (error != null) toast(a, error)
+                    // Another way in: only for whoever knows the PIN.
+                    loosen(a, s, true) { current ->
+                        // Binds unlocking to the biometrics enrolled now: one
+                        // added later (by anyone with the phone's PIN) turns
+                        // biometric unlock off instead of opening the app.
+                        BiometricKey.enroll(a) { ok, error ->
+                            if (ok) set(current) else if (error != null) toast(a, error)
+                        }
                     }
                 }
             }
@@ -214,8 +217,9 @@ object AppLockUi {
             }
             if (deviceSecure(a)) items += "Use the phone's screen lock instead…" to { toDevice(a, kind!!) }
         } else {
-            items += "Use an app PIN instead…" to { turnOnSecret(a, LockKind.DIGITS) }
-            items += "Use an app passphrase instead…" to { turnOnSecret(a, LockKind.PASSPHRASE) }
+            // Replacing the device's lock needs the device's authentication.
+            items += "Use an app PIN instead…" to { confirmDevice(a) { turnOnSecret(a, LockKind.DIGITS) } }
+            items += "Use an app passphrase instead…" to { confirmDevice(a) { turnOnSecret(a, LockKind.PASSPHRASE) } }
         }
         items += "Turn app lock off…" to { turnOff(a, s) }
         val what = if (device) "your phone's screen lock" else "an app ${noun(kind)}"
@@ -228,18 +232,28 @@ object AppLockUi {
             .show()
     }
 
-    /** In device-lock mode, loosening needs the phone's own authentication. */
-    private fun loosen(a: Activity, s: LockSettings, looser: Boolean, then: () -> Unit) =
-        if (s.kind == null && looser) confirmDevice(a, then) else then()
+    /**
+     * Loosening the lock needs what unlocks it: the current PIN or
+     * passphrase (passed on to [then]), or in device-lock mode the phone's
+     * own authentication.
+     */
+    private fun loosen(a: Activity, s: LockSettings, looser: Boolean, then: (current: String?) -> Unit) {
+        val kind = s.kind
+        when {
+            !looser -> then(null)
+            kind == null -> confirmDevice(a) { then(null) }
+            else -> askCurrent(a, kind, "Make the lock looser") { then(it) }
+        }
+    }
 
     private fun chooseAway(a: Activity, s: LockSettings) {
         SecureBuilder(a)
             .setTitle("Lock after leaving")
             .setItems(AWAY.map { it.first }.toTypedArray()) { _, i ->
                 val secs = AWAY[i].second
-                loosen(a, s, secs > s.awaySecs) {
+                loosen(a, s, secs > s.awaySecs) { current ->
                     change(a, null, { p ->
-                        setLockPolicy(home(a), p, s.biometric, secs, s.idleSecs, s.eraseAfterFailures)
+                        setLockPolicy(home(a), p, s.biometric, secs, s.idleSecs, s.eraseAfterFailures, current)
                     }) { showOn(a, it) }
                 }
             }
@@ -253,9 +267,9 @@ object AppLockUi {
                 val secs = IDLE[i].second
                 val now = s.idleSecs
                 val looser = now != null && (secs == null || secs > now)
-                loosen(a, s, looser) {
+                loosen(a, s, looser) { current ->
                     change(a, null, { p ->
-                        setLockPolicy(home(a), p, s.biometric, s.awaySecs, secs, s.eraseAfterFailures)
+                        setLockPolicy(home(a), p, s.biometric, s.awaySecs, secs, s.eraseAfterFailures, current)
                     }) { showOn(a, it) }
                 }
             }
@@ -292,17 +306,18 @@ object AppLockUi {
 
     private fun eraseAfter(a: Activity, s: LockSettings) {
         val on = !s.eraseAfterFailures
-        val set = {
+        val set = { current: String? ->
             change(a, null, { p ->
-                setLockPolicy(home(a), p, s.biometric, s.awaySecs, s.idleSecs, on)
+                setLockPolicy(home(a), p, s.biometric, s.awaySecs, s.idleSecs, on, current)
             }) { showOn(a, it) }
         }
-        if (!on) return set()
+        // Turning it off loosens the lock.
+        if (!on) return loosen(a, s, true) { set(it) }
         SecureBuilder(a)
             .setTitle("Erase after 10 wrong ${noun(s.kind)}s?")
             .setMessage("After 10 wrong entries in a row on the lock screen, everything on this device is " +
                 "erased and Threnody opens as if newly installed. Wrong entries already slow down after 5.")
-            .setPositiveButton("Turn on") { _, _ -> set() }
+            .setPositiveButton("Turn on") { _, _ -> set(null) }
             .setNegativeButton("Cancel", null)
             .show()
     }

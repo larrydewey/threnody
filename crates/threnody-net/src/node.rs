@@ -601,6 +601,12 @@ pub(crate) struct Shared {
     pub(crate) pace_messages: std::sync::atomic::AtomicBool,
     /// Disappearing timer (s) for conversations without one; 0 = off.
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
+    /// The pace at which message requests are stored.
+    pub(crate) request_pace: Mutex<crate::history::RequestPace>,
+    /// The frame budget strangers' sessions share (see `pace`).
+    pub(crate) stranger_frames: Mutex<crate::pace::Bucket>,
+    /// Admission frames already used, and when (see `first_admission`).
+    pub(crate) admissions_seen: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// Our tunnel port and WireGuard public key, while tunnels are on.
     pub(crate) tunnel: Mutex<Option<(u16, [u8; 32])>>,
     /// WireGuard peers offered us, for config and live apply.
@@ -645,9 +651,10 @@ pub(crate) struct Shared {
     pub(crate) delivery: Mutex<Delivery>,
     /// What each peer's latest `Hello` said it supports.
     pub(crate) peer_features: Mutex<HashMap<PublicIdentity, u64>>,
-    /// When a session on a link last handed each peer our prekeys
-    /// (circuit sessions then leave them out, see `run_session`).
-    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, std::time::Instant>>,
+    /// When (wall-clock ms) a session on a link last handed each peer our
+    /// prekeys (circuit sessions then leave them out, see `run_session`).
+    /// Kept across restarts.
+    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, u64>>,
     /// Tests only: loopback counts as local for admission.
     pub(crate) loopback_local: std::sync::atomic::AtomicBool,
     /// Delivery and read receipts waiting for their devices, and the
@@ -852,6 +859,16 @@ impl Shared {
         r
     }
 
+    /// Records that a link session handed `peer` our prekeys now, keeping
+    /// only entries still within [`PREKEYS_GIVEN_FOR_MS`].
+    pub(crate) fn prekeys_given_now(&self, peer: PublicIdentity) {
+        let now = now_ms();
+        let mut m = lock(&self.prekeys_given);
+        m.retain(|_, t| now.saturating_sub(*t) < PREKEYS_GIVEN_FOR_MS);
+        m.insert(peer, now);
+        self.save_state(PREKEYS_GIVEN_STATE, Ok(encode_prekeys_given(&m)));
+    }
+
     pub(crate) fn persist_prekeys(&self, p: &PrekeyStore) {
         self.save_state("prekeys", p.encode());
     }
@@ -951,6 +968,13 @@ impl Node {
             }
             None => MailboxStore::default(),
         };
+        let prekeys_given = decode_prekeys_given(
+            &cfg.home
+                .load_state(&cfg.identity, PREKEYS_GIVEN_STATE)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
         let folders = cfg
             .home
             .load_state(&cfg.identity, crate::folders::STATE)
@@ -1049,6 +1073,9 @@ impl Node {
             keep_sent_secrets: std::sync::atomic::AtomicBool::new(false),
             pace_messages: std::sync::atomic::AtomicBool::new(false),
             default_timer: std::sync::atomic::AtomicU32::new(0),
+            request_pace: Mutex::default(),
+            admissions_seen: Mutex::default(),
+            stranger_frames: Mutex::new(crate::pace::shared()),
             tunnel: Mutex::new(tunnel),
             tunnel_peers: Mutex::new(HashMap::new()),
             tunnel_io: Mutex::new(()),
@@ -1084,7 +1111,7 @@ impl Node {
             lists: Mutex::new(lists),
             schedule: crate::schedule::ScheduleState::new(schedule),
             peer_features: Mutex::new(HashMap::new()),
-            prekeys_given: Mutex::new(HashMap::new()),
+            prekeys_given: Mutex::new(prekeys_given),
             loopback_local: std::sync::atomic::AtomicBool::new(false),
             receipts: Mutex::new(receipts),
             receipt_delay: Mutex::new((
@@ -1631,7 +1658,9 @@ impl Node {
                         .ok_or_else(|| NetError::Refused("not admitted".into()))?,
                 );
                 Some(hs1)
-            } else if self.answers_unadmitted() {
+            } else if self.discoverable() || self.admission_legacy() {
+                // Not for a link code: a new device of ours joins over the
+                // network the code names, never over radio.
                 Some(first)
             } else {
                 return Err(NetError::Refused("not admitted".into()));
@@ -2466,8 +2495,21 @@ where
     // Frame reads are not cancellation-safe, so they get their own task.
     let (in_tx, mut inbox) = mpsc::channel::<Result<Inbound>>(16);
     let reader_shared = node.shared.clone();
+    let reader_node = node.clone();
     let reader = tokio::spawn(async move {
+        // A stranger's frames are read at a pace (see `pace`): waiting
+        // here, holding nothing, backs its connection up.
+        let mut pace = crate::pace::SessionPace::default();
         loop {
+            // Not while it is in a call with us: a group call's members
+            // needn't be contacts, and audio alone is some 50 frames a
+            // second where datagrams can't carry it.
+            if reader_node.is_stranger(&peer) && !reader_node.in_call_with(&peer) {
+                let wait = pace.wait(&reader_shared.stranger_frames);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let r = read_inbound(&reader_shared, &mut rd, || reader_shared.mutual(&peer)).await;
             let stop = !matches!(r, Ok(Some(_)));
             let item = match r {
@@ -2498,8 +2540,8 @@ where
     // first message. Until then, tracked messages wait.
     let mut peer_acks: Option<bool> = None;
 
-    // `now`: the first tick at once (a new session); otherwise one period
-    // from now, so a change of rate doesn't send anything off the grid.
+    // `now`: the first tick at once (a new session); otherwise (cover
+    // traffic turned on) one period from now.
     let make_ticker = |rate: Option<Duration>, now: bool| {
         rate.map(|d| {
             // No slower than the longest heartbeat a lease allows.
@@ -2518,6 +2560,8 @@ where
     // `inner_beat_for`).
     let inner = via.is_some();
     let mut ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner), true);
+    // A change of rate waiting for the next tick.
+    let mut rate_change: Option<RateChange> = None;
 
     let mut offered = false;
     // Whether we took an offer of theirs this session (see TunnelOffer).
@@ -2640,10 +2684,10 @@ where
                 prekeys_sent = true;
                 if !inner {
                     pending.extend(node.prekeys_for(&peer));
-                    lock(&shared.prekeys_given).insert(peer, std::time::Instant::now());
+                    shared.prekeys_given_now(peer);
                 } else if !lock(&shared.prekeys_given)
                     .get(&peer)
-                    .is_some_and(|t| t.elapsed() < PREKEYS_GIVEN_FOR)
+                    .is_some_and(|&t| now_ms().saturating_sub(t) < PREKEYS_GIVEN_FOR_MS)
                 {
                     let wait = 60 + u64::from_le_bytes(threnody_core::crypto::random_bytes::<8>()) % 540;
                     prekeys_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait));
@@ -2852,9 +2896,11 @@ where
                         }
                         AppMessage::Ack(ids) => {
                             let (tags, mail) = shared.delivery(|d| d.acked(&peer, &ids));
-                            for tag in tags {
-                                node.mark_delivered(&peer, tag);
-                            }
+                            blocking(|| {
+                                for tag in tags {
+                                    node.mark_delivered(&peer, tag);
+                                }
+                            });
                             for m in mail {
                                 shared.mail_delivered(&peer, &m);
                             }
@@ -2868,14 +2914,14 @@ where
                     let contact = node.is_accepted(&peer);
                     shared.delivery(|d| d.seen_change(&peer, &msg, contact));
                     match msg {
-                        AppMessage::Delete { conversation, ids, mode } => node.on_delete(&peer, &conversation, &ids, mode),
-                        AppMessage::Edit { conversation, id, body } => node.on_edit(&peer, &conversation, id, &body),
-                        AppMessage::Theme { conversation, theme } => node.on_theme(&peer, &conversation, &theme),
+                        AppMessage::Delete { conversation, ids, mode } => blocking_for(contact, || node.on_delete(&peer, &conversation, &ids, mode)),
+                        AppMessage::Edit { conversation, id, body } => blocking_for(contact, || node.on_edit(&peer, &conversation, id, &body)),
+                        AppMessage::Theme { conversation, theme } => blocking_for(contact, || node.on_theme(&peer, &conversation, &theme)),
                         AppMessage::Identity(payload) => node.on_identity(peer, &payload),
-                        AppMessage::React { conversation, id, emoji, add } => node.on_react(&peer, &conversation, id, &emoji, add),
-                        AppMessage::Pin { conversation, id, pin } => node.on_pin(&peer, &conversation, id, pin),
-                        AppMessage::List(bytes) => node.on_list_message(peer, &bytes),
-                        AppMessage::Read { conversation, ids } => node.on_read(&peer, &conversation, &ids),
+                        AppMessage::React { conversation, id, emoji, add } => blocking_for(contact, || node.on_react(&peer, &conversation, id, &emoji, add)),
+                        AppMessage::Pin { conversation, id, pin } => blocking_for(contact, || node.on_pin(&peer, &conversation, id, pin)),
+                        AppMessage::List(bytes) => blocking_for(contact, || node.on_list_message(peer, &bytes)),
+                        AppMessage::Read { conversation, ids } => blocking_for(contact, || node.on_read(&peer, &conversation, &ids)),
                         AppMessage::Hello { .. }
                         | AppMessage::Cover
                         | AppMessage::Tracked { .. }
@@ -2883,7 +2929,7 @@ where
                         AppMessage::Offer(bytes) => {
                             // Recorded in history by the node itself: the
                             // app downloads it when it wants it.
-                            if node.on_file_offer(&peer, &bytes) {
+                            if blocking_for(contact, || node.on_file_offer(&peer, &bytes)) {
                                 let msg = AppMessage::Offer(bytes);
                                 if node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
@@ -2892,7 +2938,7 @@ where
                                 }
                             }
                         }
-                        AppMessage::Transfer(bytes) => node.on_transfer(peer, &bytes),
+                        AppMessage::Transfer(bytes) => blocking(|| node.on_transfer(peer, &bytes)),
                         AppMessage::Approval { approved } => {
                             let changed = {
                                 let mut contacts = lock(&shared.contacts);
@@ -2987,7 +3033,7 @@ where
                         }
                         AppMessage::Prekeys(payload) => node.on_prekeys(peer, &payload),
                         AppMessage::Push(payload) => node.on_push(peer, &payload),
-                        AppMessage::Receipt(payload) => node.on_receipt(&peer, &payload),
+                        AppMessage::Receipt(payload) => blocking_for(contact, || node.on_receipt(&peer, &payload)),
                         AppMessage::Credential(payload) => node.on_credential(peer, &payload),
                         // Directory traffic belongs on anonymous links only.
                         AppMessage::Directory(_) => {}
@@ -2996,7 +3042,8 @@ where
                                 early_chain = Some(payload);
                             }
                         }
-                        AppMessage::Mailbox(payload) => node.on_mailbox(peer, &payload),
+                        // Sealed messages it hands over are recorded as any.
+                        AppMessage::Mailbox(payload) => blocking(|| node.on_mailbox(peer, &payload)),
                         AppMessage::Onion(payload) => {
                             if via.is_none() {
                                 node.on_onion(peer, &payload);
@@ -3022,20 +3069,22 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let recorded = node.record_incoming(&peer, &msg, false);
-                            if recorded == Recorded::Failed
+                            let recorded = blocking_for(contact, || node.record_incoming(&peer, &msg, false));
+                            if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
                                 // Not stored (a full disk, no file descriptors
-                                // left): unacknowledged, it stays with the
-                                // sender, who sends it again.
+                                // left, or requests arriving too fast):
+                                // unacknowledged, it stays with the sender,
+                                // who sends it again.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
                                 continue;
                             }
                             // A text already here (through a mailbox too)
-                            // doesn't show again.
-                            if recorded != Recorded::Duplicate {
+                            // doesn't show again, nor does one past what a
+                            // request keeps.
+                            if matches!(recorded, Recorded::New | Recorded::Failed) {
                                 if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
@@ -3122,44 +3171,77 @@ where
                 }
                 Ok(()) = rate.changed() => {
                     let new_beat = node.beat_for(inner);
-                    // The peer's lease follows the heartbeat our `Paths`
-                    // announced: announce a new one at once, before
-                    // sending less often, or a slower rate would outlast
-                    // the old lease and the peer would end the session.
-                    if new_beat != beat
-                        && paths_sent
-                        && shared.mutual(&peer)
-                        && node.supports(&peer, FEATURE_PATHS)
-                    {
-                        if chan.can_send() {
-                            if let Some(m) = node.paths_message(inner) {
-                                // Padded if either rate paces the link.
-                                let paced = ticker.is_some() || rate.borrow().is_some_and(|_| !inner);
-                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
-                            }
-                        } else {
-                            paths_sent = false;
-                        }
-                    }
-                    // The new rate takes over from a period from now, and
-                    // an unchanged heartbeat keeps its grid.
                     let new_rate = rate.borrow_and_update().filter(|_| !inner);
                     let new_period = new_rate.map(|d| d.min(crate::recover::MAX_BEAT));
-                    if new_period != ticker.as_ref().map(tokio::time::Interval::period) {
-                        ticker = make_ticker(new_rate, false);
+                    let announce = new_beat != beat
+                        && paths_sent
+                        && shared.mutual(&peer)
+                        && node.supports(&peer, FEATURE_PATHS);
+                    if ticker.is_some() && new_period.is_some() {
+                        // From one rate to another: nothing goes off the
+                        // grid. The next tick, still at the old rate,
+                        // carries the new `Paths` (if the heartbeat it
+                        // announces changed), and the new rate goes on
+                        // from that tick. So the moment of the change
+                        // doesn't show, and the peer's lease is renewed
+                        // before frames come less often.
+                        rate_change = Some(RateChange {
+                            period: new_period,
+                            announce: announce || rate_change.is_some_and(|c| c.announce),
+                        });
+                    } else {
+                        // Cover traffic starting or stopping: there is no
+                        // grid to keep. The peer's lease follows the
+                        // heartbeat our `Paths` announced: announce a new
+                        // one at once, before sending less often, or a
+                        // slower rate would outlast the old lease and the
+                        // peer would end the session.
+                        rate_change = None;
+                        if announce {
+                            if chan.can_send() {
+                                if let Some(m) = node.paths_message(inner) {
+                                    // Padded if either rate paces the link.
+                                    let paced = ticker.is_some() || new_rate.is_some();
+                                    write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
+                                }
+                            } else {
+                                paths_sent = false;
+                            }
+                        }
+                        if new_period != ticker.as_ref().map(tokio::time::Interval::period) {
+                            ticker = make_ticker(new_rate, false);
+                        }
                     }
                     if new_beat != beat {
                         beat = new_beat;
                         heartbeat = make_heartbeat(beat, false);
                     }
                 }
-                () = tick(&mut ticker) => {
+                due = tick(&mut ticker) => {
+                    // A change of rate takes over from this tick (see above).
+                    let change = rate_change.take();
+                    if let Some(c) = change
+                        && let Some(period) = c.period
+                        && Some(period) != ticker.as_ref().map(tokio::time::Interval::period)
+                    {
+                        ticker = Some(ticker_from(due, period));
+                    }
+                    let paths = change
+                        .filter(|c| c.announce)
+                        .and_then(|_| node.paths_message(inner));
+                    if change.is_some_and(|c| c.announce) && !chan.can_send() {
+                        paths_sent = false;
+                    }
                     if chan.can_send() {
-                        // What someone wrote goes before background traffic
+                        // The new `Paths` first, in this tick's place; then
+                        // what someone wrote goes before background traffic
                         // (receipts, sync, acks), each kind in its order;
                         // then the first message that can go now; else cover.
-                        let mut m = next_personal(node, &peer, &mut pending, peer_acks)
-                            .unwrap_or(AppMessage::Cover);
+                        let mut m = match paths {
+                            Some(p) => p,
+                            None => next_personal(node, &peer, &mut pending, peer_acks)
+                                .unwrap_or(AppMessage::Cover),
+                        };
                         for _ in 0..pending.len() {
                             if !matches!(m, AppMessage::Cover) {
                                 break;
@@ -3216,7 +3298,32 @@ const RADIO_FIRST_FRAME: Duration = Duration::from_secs(5);
 
 /// How long prekeys handed over on a link spare circuit sessions with
 /// the same peer from sending them: a signed prekey's rotation period.
-const PREKEYS_GIVEN_FOR: Duration = Duration::from_millis(threnody_core::prekey::SPK_ROTATE_MS);
+const PREKEYS_GIVEN_FOR_MS: u64 = threnody_core::prekey::SPK_ROTATE_MS;
+/// Where `Shared::prekeys_given` is kept.
+const PREKEYS_GIVEN_STATE: &str = "prekeys-given";
+
+/// `Shared::prekeys_given` as kept: 40 bytes per peer, its key and the
+/// time (ms, little-endian).
+fn encode_prekeys_given(m: &HashMap<PublicIdentity, u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(m.len() * 40);
+    for (p, t) in m {
+        out.extend_from_slice(p.as_bytes());
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out
+}
+
+fn decode_prekeys_given(b: &[u8]) -> HashMap<PublicIdentity, u64> {
+    b.as_chunks::<40>()
+        .0
+        .iter()
+        .filter_map(|c| {
+            let key: &[u8; 32] = c[..32].try_into().ok()?;
+            let t = u64::from_le_bytes(c[32..].try_into().ok()?);
+            Some((PublicIdentity::from_bytes(key).ok()?, t))
+        })
+        .collect()
+}
 
 /// Seals `m` for a session: inside a relay or onion circuit (`inner`)
 /// every frame but call media and other urgent traffic pads to
@@ -3576,14 +3683,48 @@ async fn lease_expired(lease: Option<Duration>, last_rx: tokio::time::Instant) {
     }
 }
 
-/// Waits for the next constant-rate tick, or forever when rate limiting is off.
-async fn tick(t: &mut Option<tokio::time::Interval>) {
+/// [`blocking`] for a change from a peer we accepted. Others' changes are
+/// bounded and paced, or ignored outright (see `request_may_write`), and
+/// handing off the worker costs more than they do: they run in place.
+fn blocking_for<R>(accepted: bool, f: impl FnOnce() -> R) -> R {
+    if accepted { blocking(f) } else { f() }
+}
+
+/// Runs `f`, which reads and writes history (blocking file I/O under the
+/// history lock), so that it doesn't hold up the runtime's other tasks:
+/// on a multi-threaded runtime, the worker's other tasks move to another
+/// thread meanwhile. One busy conversation then can't stall every other
+/// session.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// A change of cover rate that takes effect at the session's next tick.
+#[derive(Clone, Copy, Debug)]
+struct RateChange {
+    /// The new period.
+    period: Option<Duration>,
+    /// Whether that tick carries a new `Paths`.
+    announce: bool,
+}
+
+/// The next tick of `t` (never, without one): the instant it was due.
+async fn tick(t: &mut Option<tokio::time::Interval>) -> tokio::time::Instant {
     match t {
-        Some(t) => {
-            t.tick().await;
-        }
+        Some(t) => t.tick().await,
         None => std::future::pending().await,
     }
+}
+
+/// A ticker at `period` whose first tick is a period after `due`, the
+/// instant the last tick was due: a change of rate keeps the grid.
+pub(crate) fn ticker_from(due: tokio::time::Instant, period: Duration) -> tokio::time::Interval {
+    let mut t = tokio::time::interval_at(due + period, period);
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    t
 }
 
 /// No Nagle delay, and dead links noticed within about a minute: a phone
@@ -3631,6 +3772,50 @@ mod tests {
         })
         .unwrap();
         (dir, node)
+    }
+
+    #[tokio::test]
+    async fn a_group_calls_members_are_in_a_call_with_us() {
+        let (_d, node) = test_node();
+        let member = Identity::generate().public();
+        let other = Identity::generate().public();
+        assert!(!node.in_call_with(&member));
+        if !node.group_call_rang([1; 16], 7, member, [2; 32], None, false) {
+            // A build without call media doesn't ring.
+            return;
+        }
+        // Ringing isn't being in a call.
+        assert!(!node.in_call_with(&member));
+        node.join_group_call(7, false).unwrap();
+        assert!(node.in_call_with(&member));
+        assert!(!node.in_call_with(&other));
+        node.leave_group_call(7);
+        assert!(!node.in_call_with(&member));
+    }
+
+    #[test]
+    fn prekey_hand_overs_are_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let open = |identity: Identity| {
+            Node::new(NodeConfig {
+                home: Home::new(dir.path()),
+                identity,
+                policy: AcceptPolicy::Anyone,
+                constant_rate: None,
+                tunnel_port: None,
+            })
+            .unwrap()
+            .0
+        };
+        let peer = Identity::generate().public();
+        let node = open(home.load_identity(None).unwrap());
+        node.shared.prekeys_given_now(peer);
+        let at = lock(&node.shared.prekeys_given)[&peer];
+        drop(node);
+        let node = open(identity);
+        assert_eq!(lock(&node.shared.prekeys_given).get(&peer), Some(&at));
     }
 
     fn receipt(delivered: &[u64], read: &[u64]) -> AppMessage {

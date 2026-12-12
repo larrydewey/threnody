@@ -340,6 +340,9 @@ class CallActivity : Activity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
+        // The small window over other apps is the app left: the lock's
+        // away time starts, unless one of its own screens is still open.
+        AppLock.pip(this, isInPictureInPictureMode)
         // A small window shows their picture, nothing to press.
         chrome.visibility = if (inPip) View.GONE else View.VISIBLE
         chrome.alpha = 1f

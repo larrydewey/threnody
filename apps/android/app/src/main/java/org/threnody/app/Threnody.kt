@@ -138,7 +138,17 @@ object Threnody {
     }
 
     private fun refreshLabels(main: ThrenodyNode) {
+        val had = hasPersonas()
         personaLabels = try { main.personas().associate { it.id to it.label } } catch (_: Exception) { emptyMap() }
+        // The first anonymous identity stops the main identity following
+        // the screen; the last one gone lets it again.
+        if (had != hasPersonas()) app?.let { ctx ->
+            try {
+                main.setCoverTraffic(coverMs(ctx, null))
+            } catch (e: Exception) {
+                say("! cover traffic: ${e.message}")
+            }
+        }
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("personas", Context.MODE_PRIVATE)
@@ -255,10 +265,18 @@ object Threnody {
 
     /**
      * The cover interval for the main identity (`persona` null) or an
-     * anonymous one. Only the main identity's follows the screen and calls.
+     * anonymous one. Only the main identity's follows the screen and calls,
+     * and only while no anonymous identity exists: their rates would change
+     * together when the screen goes off and on, and an observer of both
+     * could tie them to one phone. So with one, the main identity keeps the
+     * screen-on rate, at some cost in battery.
      */
     private fun coverMs(ctx: Context, persona: String?): UInt? =
-        Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered, followScreen = persona == null)
+        Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered,
+            followScreen = persona == null && !hasPersonas())
+
+    /** Whether any anonymous identity exists (running or not). */
+    fun hasPersonas(): Boolean = personaLabels.isNotEmpty() || personaNodes.isNotEmpty()
 
     /**
      * Moves one identity (by persona id, or [MAIN_ID]) to the cover rate
@@ -405,6 +423,7 @@ object Threnody {
     private const val ACTIVE_MS = 10 * 60_000L
 
     /** A message came or went: keep the standby path warm for a while. */
+    /** The main identity was active (an anonymous identity's activity isn't counted). */
     fun touch() {
         lastActivity = System.currentTimeMillis()
         updateStandby()
@@ -421,8 +440,10 @@ object Threnody {
         // A standby on Wi-Fi (just joined, not default yet) costs nothing
         // to keep warm; one on mobile data costs radio time.
         val standbyWifi = standbyNet?.let { nets[it] } == true
+        // Only the main identity's calls count (see touch).
+        val mainCall = Calls.current.let { it != null && it.persona == null }
         val warm = forceWarm ?: (standbyWifi || (onWifi && (visible > 0 || wifiWeak ||
-            Calls.current != null || System.currentTimeMillis() - lastActivity < ACTIVE_MS)))
+            mainCall || System.currentTimeMillis() - lastActivity < ACTIVE_MS)))
         n.setStandbyWarm(warm)
     }
 
@@ -886,7 +907,10 @@ object Threnody {
                         if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
                     }
                     is NodeEvent.Message -> {
-                        touch()
+                        // Only the main identity's chats keep it warm: an
+                        // anonymous identity's activity mustn't show in
+                        // the main identity's traffic.
+                        if (persona == null) touch()
                         // The log is for transports, not content.
                         say("* message from ${short(e.peer)} (${e.text.length} chars)")
                         val contacts = node.contacts()

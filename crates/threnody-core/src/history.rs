@@ -20,6 +20,52 @@ use crate::store::Home;
 
 /// Entries kept per conversation; the oldest are dropped first.
 pub const MAX_ENTRIES: usize = 10_000;
+/// Roughly how much of a conversation is kept: past it the oldest entries
+/// go too, so a conversation always fits in a stored file (at most
+/// [`crate::cbor::MAX_ENCODED`]) with room to spare. An entry larger than
+/// this alone keeps the start of its text.
+pub const MAX_STORED_BYTES: usize = 12 * 1024 * 1024;
+
+/// Roughly how many bytes `e` takes stored (at least as many, for all
+/// but its fixed fields).
+fn stored_bytes(e: &Entry) -> usize {
+    128 + e.text.len()
+        + e.file.as_ref().map_or(0, |f| {
+            64 + f.name.len() + f.location.as_ref().map_or(0, String::len)
+        })
+        + e.quote.as_ref().map_or(0, |q| 48 + q.text.len())
+        + e.preview.as_ref().map_or(0, |p| {
+            32 + p.url.len() + p.title.len() + p.description.len() + p.site.len() + p.image.len()
+        })
+        + e.reactions.iter().map(|(_, r)| 40 + r.len()).sum::<usize>()
+        + e.delivered_to.len() * 40
+        + e.mentions.len() * 48
+        + e.card
+            .as_ref()
+            .map_or(0, |c| 16 + c.encode().map_or(MAX_CARD_BYTES, |b| b.len()))
+        + e.poll.as_ref().map_or(0, |p| {
+            16 + p.options.iter().map(|o| 8 + o.len()).sum::<usize>()
+                + p.votes.iter().map(|(_, v)| 48 + 9 * v.len()).sum::<usize>()
+        })
+}
+
+/// What a card is counted as when it can't be encoded: more than the
+/// largest one takes.
+const MAX_CARD_BYTES: usize = 256 * 1024;
+
+/// Whether pruning for size keeps `e` while it can: a pinned message, or
+/// a file still on its way (sent and not yet delivered, or offered to us
+/// and not yet here).
+fn held(e: &Entry, pinned: &[u64]) -> bool {
+    pinned.contains(&e.message_id())
+        || e.file.as_ref().is_some_and(|f| {
+            if e.outgoing {
+                !e.delivered
+            } else {
+                f.location.is_none()
+            }
+        })
+}
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -532,38 +578,146 @@ fn decode_poll(d: &mut Decoder<'_>) -> Result<Poll> {
     })
 }
 
-/// Held while a conversation's history is read, changed and written
-/// back, so concurrent changes (a message sent while an acknowledgement
-/// arrives) don't lose each other. Re-entrant on one thread.
+/// The history lock: each conversation's changes take a lock of that
+/// conversation's own (and the store lock shared), so one busy
+/// conversation doesn't hold up any other; whole-store work (sweeps,
+/// scans, merges, backups) takes the store lock alone.
+static STORE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Each conversation's lock, made the first time it is needed and kept
+/// for the life of the process (a few bytes for each conversation used).
+static CONVERSATIONS: std::sync::Mutex<
+    Option<std::collections::HashMap<ConversationId, &'static std::sync::Mutex<()>>>,
+> = std::sync::Mutex::new(None);
+
+/// What this thread holds: the store lock alone (depth), or shared with
+/// one conversation's (which, and depth).
+#[derive(Clone, Copy, Default)]
+struct Held {
+    store: u32,
+    conversation: Option<(ConversationId, u32)>,
+}
+
+thread_local! {
+    static HELD: std::cell::Cell<Held> = const {
+        std::cell::Cell::new(Held { store: 0, conversation: None })
+    };
+}
+
+fn conversation_lock(c: ConversationId) -> &'static std::sync::Mutex<()> {
+    let mut m = CONVERSATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.get_or_insert_with(Default::default)
+        .entry(c)
+        .or_insert_with(|| Box::leak(Box::new(std::sync::Mutex::new(()))))
+}
+
+/// Held while every conversation's history may be read, changed and
+/// written (a sweep, a scan, a merge of one into another). Re-entrant on
+/// one thread, and conversations' locks taken inside it are no-ops.
 pub fn history_lock() -> HistoryLock {
-    use std::cell::Cell;
-    use std::sync::Mutex;
-    static LOCK: Mutex<()> = Mutex::new(());
-    thread_local!(static DEPTH: Cell<u32> = const { Cell::new(0) });
-    let guard = if DEPTH.get() == 0 {
-        Some(
-            LOCK.lock()
+    let held = HELD.get();
+    debug_assert!(
+        held.conversation.is_none() || held.store > 0,
+        "the whole history lock taken inside one conversation's"
+    );
+    let guard = (held.store == 0).then(|| {
+        Guard::Store(
+            STORE
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
-    } else {
-        None
-    };
-    DEPTH.set(DEPTH.get() + 1);
+    });
+    HELD.set(Held {
+        store: held.store + 1,
+        ..held
+    });
     HistoryLock {
-        _guard: guard,
-        depth: &DEPTH,
+        guards: guard.into_iter().collect(),
+        kind: Kind::Store,
     }
+}
+
+/// Held while `c`'s history is read, changed and written back, so
+/// concurrent changes (a message sent while an acknowledgement arrives)
+/// don't lose each other. Re-entrant on one thread.
+pub fn history_lock_for(c: ConversationId) -> HistoryLock {
+    let held = HELD.get();
+    if held.store > 0 {
+        // Inside the whole lock: nothing more to take.
+        HELD.set(Held {
+            store: held.store + 1,
+            ..held
+        });
+        return HistoryLock {
+            guards: Vec::new(),
+            kind: Kind::Store,
+        };
+    }
+    if let Some((h, depth)) = held.conversation {
+        // Two conversations' locks taken in different orders on two
+        // threads would wait on each other.
+        debug_assert!(h == c, "two conversations' history locks held at once");
+        HELD.set(Held {
+            conversation: Some((h, depth + 1)),
+            ..held
+        });
+        return HistoryLock {
+            guards: Vec::new(),
+            kind: Kind::Conversation,
+        };
+    }
+    let store = STORE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let own = conversation_lock(c)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HELD.set(Held {
+        conversation: Some((c, 1)),
+        ..held
+    });
+    HistoryLock {
+        // Released in this order: the conversation's, then the store's.
+        guards: vec![Guard::Conversation(own), Guard::Shared(store)],
+        kind: Kind::Conversation,
+    }
+}
+
+enum Guard {
+    Store(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Conversation(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Store,
+    Conversation,
 }
 
 /// See [`history_lock`].
 pub struct HistoryLock {
-    _guard: Option<std::sync::MutexGuard<'static, ()>>,
-    depth: &'static std::thread::LocalKey<std::cell::Cell<u32>>,
+    guards: Vec<Guard>,
+    kind: Kind,
 }
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
-        self.depth.with(|d| d.set(d.get() - 1));
+        let mut held = HELD.get();
+        match self.kind {
+            Kind::Store => held.store -= 1,
+            Kind::Conversation => {
+                held.conversation = match held.conversation {
+                    Some((c, d)) if d > 1 => Some((c, d - 1)),
+                    _ => None,
+                };
+            }
+        }
+        HELD.set(held);
+        // The guards go after this, in order.
+        self.guards.clear();
     }
 }
 
@@ -816,8 +970,12 @@ impl History {
         self.prune(now_ms);
     }
 
-    /// Drops expired entries and enforces [`MAX_ENTRIES`]. Returns true if
-    /// anything was removed.
+    /// Drops expired entries and enforces [`MAX_ENTRIES`] and
+    /// [`MAX_STORED_BYTES`] (for every kind of conversation, groups and
+    /// notes included). Entries hold where a file is, never its contents:
+    /// a file an entry dropped here pointed to is deleted by the app only
+    /// once no entry anywhere names it (see `Home::file_locations`).
+    /// Returns true if anything was removed or cut.
     pub fn prune(&mut self, now_ms: u64) -> bool {
         let before = self.entries.len();
         let expired: Vec<Entry> = self
@@ -833,7 +991,55 @@ impl History {
             let extra = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..extra);
         }
-        self.entries.len() != before
+        let cut = self.fit(MAX_STORED_BYTES);
+        cut || self.entries.len() != before
+    }
+
+    /// Keeps the entries within about `bound` bytes stored (see
+    /// [`stored_bytes`]): the oldest go first, those [`held`] only once
+    /// no other is left to go, the newest never. One entry alone past the
+    /// bound keeps the start of its text. Returns whether a text was cut.
+    fn fit(&mut self, bound: usize) -> bool {
+        let mut total: usize = self.entries.iter().map(stored_bytes).sum();
+        if total <= bound {
+            return false;
+        }
+        let newest = self.entries.len().saturating_sub(1);
+        let mut gone = vec![false; self.entries.len()];
+        for pass_held in [false, true] {
+            for (i, e) in self.entries.iter().enumerate().take(newest) {
+                if total <= bound {
+                    break;
+                }
+                if !gone[i] && held(e, &self.pinned) == pass_held {
+                    total -= stored_bytes(e);
+                    gone[i] = true;
+                }
+            }
+        }
+        let mut i = 0;
+        let dropped: Vec<Entry> = self
+            .entries
+            .extract_if(.., |_| {
+                i += 1;
+                gone[i - 1]
+            })
+            .collect();
+        self.forget_quotes(&dropped);
+        let ids: Vec<u64> = dropped.iter().map(Entry::message_id).collect();
+        self.pinned.retain(|p| !ids.contains(p));
+        if total > bound
+            && let Some(e) = self.entries.last_mut()
+        {
+            let keep = e.text.len().saturating_sub(total - bound);
+            let mut end = keep;
+            while !e.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            e.text.truncate(end);
+            return true;
+        }
+        false
     }
 
     /// Drops every disappearing entry, expired or not, and what quotes
@@ -1448,7 +1654,7 @@ impl Home {
         c: ConversationId,
         now_ms: u64,
     ) -> Result<History> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.read_history(identity, c)?.unwrap_or_default();
         if h.prune(now_ms) {
             self.save_history(identity, c, &h)?;
@@ -1457,7 +1663,27 @@ impl Home {
     }
 
     pub fn save_history(&self, identity: &Identity, c: ConversationId, h: &History) -> Result<()> {
-        self.save_state(identity, &c.state_name(identity), &h.encode_stored(c)?)
+        let bytes = match h.encode_stored(c) {
+            Ok(b) => b,
+            // Larger than a file holds after all (the size estimate is
+            // only that): what goes is decided by the encoded size,
+            // halving the bound until it fits, so a save never fails for
+            // size and a message is never left unacknowledged for it.
+            Err(_) => {
+                let mut fitted = h.clone();
+                let mut bound = MAX_STORED_BYTES;
+                loop {
+                    bound /= 2;
+                    fitted.fit(bound);
+                    match fitted.encode_stored(c) {
+                        Ok(b) => break b,
+                        Err(e) if bound < 64 * 1024 => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        };
+        self.save_state(identity, &c.state_name(identity), &bytes)
     }
 
     /// `c`'s history as stored, if any, first moving it from its older
@@ -1482,7 +1708,7 @@ impl Home {
         if !self.state_path(&old)?.exists() {
             return Ok(false);
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let Some(b) = self.load_state(identity, &old)? else {
             return Ok(false);
         };
@@ -1622,15 +1848,28 @@ impl Home {
         e: Entry,
         now_ms: u64,
     ) -> Result<History> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
+        self.append_loaded(identity, c, &mut h, e, now_ms)?;
+        Ok(h)
+    }
+
+    /// [`Home::append_history`] to `h`, `c`'s history as just loaded
+    /// (under [`history_lock`]), saving it.
+    pub fn append_loaded(
+        &self,
+        identity: &Identity,
+        c: ConversationId,
+        h: &mut History,
+        e: Entry,
+        now_ms: u64,
+    ) -> Result<()> {
         // Start counting unread messages: what came before is read.
         if h.seen_ms == 0 {
             h.seen_ms = h.entries.last().map_or(1, |l| l.at_ms.max(1));
         }
         h.push(e, now_ms);
-        self.save_history(identity, c, &h)?;
-        Ok(h)
+        self.save_history(identity, c, h)
     }
 
     /// Records that `device` acknowledged the outgoing entry `local_id`.
@@ -1644,7 +1883,7 @@ impl Home {
         device: [u8; 32],
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         if local_id == 0 {
             return Ok(false);
         }
@@ -1683,7 +1922,7 @@ impl Home {
         if matches!(c, ConversationId::Group(_)) || ids.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut changed = Vec::new();
@@ -1709,7 +1948,7 @@ impl Home {
         entries: Vec<Entry>,
         now_ms: u64,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let added = h.merge(entries, now_ms);
         if added > 0 {
@@ -1757,7 +1996,7 @@ impl Home {
         now_ms: u64,
         t: u64,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let gone: Vec<Entry> = h.entries.iter().filter(|e| e.at_ms <= t).cloned().collect();
         h.entries.retain(|e| e.at_ms > t);
@@ -1780,7 +2019,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let gone: Vec<Entry> = h.entries.iter().filter(|e| pick(e)).cloned().collect();
         if gone.is_empty() {
@@ -1804,7 +2043,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let before = h.entries.len();
         let gone: Vec<Entry> = h.entries.iter().filter(|e| pick(e)).cloned().collect();
@@ -1835,7 +2074,7 @@ impl Home {
         if mode == DeleteMode::Remove {
             return self.delete_entries(identity, c, now_ms, pick);
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let picked: Vec<Entry> = h
             .entries
@@ -1873,7 +2112,7 @@ impl Home {
         add: bool,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let n = h
             .entries
@@ -1899,7 +2138,7 @@ impl Home {
         who: [u8; 32],
         choices: &[u32],
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h
             .entries
@@ -1923,7 +2162,7 @@ impl Home {
         id: u64,
         author: impl Fn(&[u8; 32]) -> bool,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h
             .entries
@@ -1939,7 +2178,7 @@ impl Home {
 
     /// Notes that the user looked at `c` now: its messages are read.
     pub fn mark_seen(&self, identity: &Identity, c: ConversationId, now_ms: u64) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.unread().next().is_some() {
             h.seen_ms = now_ms;
@@ -1956,7 +2195,7 @@ impl Home {
         now_ms: u64,
         draft: &str,
     ) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.draft != draft {
             h.draft = draft.to_owned();
@@ -1973,7 +2212,7 @@ impl Home {
         now_ms: u64,
         n: Notify,
     ) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.notify != n {
             h.notify = n;
@@ -1992,7 +2231,7 @@ impl Home {
         id: u64,
         pin: bool,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h.pin(id, pin);
         if changed {
@@ -2011,7 +2250,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<Option<crate::card::Card>> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let Some(e) = h.entries.iter_mut().rev().find(|e| pick(e)) else {
             return Ok(None);
@@ -2035,7 +2274,7 @@ impl Home {
         body: &str,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut n = 0;
         // A deleted message's placeholder stays one: a late edit doesn't
@@ -2066,7 +2305,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut n = 0;
         for e in h.entries.iter_mut().filter(|e| pick(e) && e.read_ms == 0) {
@@ -2093,7 +2332,7 @@ impl Home {
         ticks: &[Tick],
         now_ms: u64,
     ) -> Result<(usize, Vec<Tick>)> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let group = matches!(c, ConversationId::Group(_));
         let (mut n, mut unmatched) = (0, Vec::new());
@@ -2131,7 +2370,7 @@ impl Home {
         location: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let Some(f) = h
             .entries
@@ -2157,7 +2396,7 @@ impl Home {
         to: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut moved = false;
         for f in h.entries.iter_mut().filter_map(|e| e.file.as_mut()) {
@@ -2187,7 +2426,7 @@ impl Home {
 
     /// Deletes a conversation's history.
     pub fn delete_history(&self, identity: &Identity, c: ConversationId) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         self.remove_state(&c.legacy_state_name())?;
         self.remove_state(&c.state_name(identity))
     }
@@ -2351,6 +2590,100 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fitted to a bound, a conversation encodes within it whatever its
+    /// entries carry: the size estimate is never below the real one.
+    #[test]
+    fn the_size_estimate_covers_cards_and_polls() {
+        use crate::card::*;
+        let c = ConversationId::Peer([3; 32]);
+        let card = Card {
+            item: CardItem::Secret(SecretCard {
+                kind: SecretKind::default(),
+                title: "t".into(),
+                fields: (0..MAX_SECRET_FIELDS)
+                    .map(|f| SecretField {
+                        name: format!("f{f}"),
+                        value: "\u{10348}".repeat(MAX_CARD_VALUE),
+                        hidden: false,
+                    })
+                    .collect(),
+                source: String::new(),
+            }),
+            flags: 0,
+            expires_in_s: 0,
+        };
+        let mut poll = Poll::new((0..10).map(|i| format!("option {i}")).collect(), true).unwrap();
+        poll.votes = (0..2000u32)
+            .map(|v| {
+                let mut who = [0u8; 32];
+                who[..4].copy_from_slice(&v.to_le_bytes());
+                (who, (0..10).collect())
+            })
+            .collect();
+        let bound = 2 * 1024 * 1024;
+        let mut h = History::default();
+        for i in 0..60u64 {
+            let mut e = entry(i, "c", None);
+            if i % 2 == 0 {
+                e.card = Some(card.clone());
+            } else {
+                e.poll = Some(poll.clone());
+            }
+            h.entries.push(e);
+        }
+        assert!(h.encode_stored(c).unwrap().len() > bound);
+        h.fit(bound);
+        let encoded = h.encode_stored(c).unwrap().len();
+        assert!(encoded <= bound, "{encoded} bytes encoded, past {bound}");
+        assert_eq!(h.entries().last().unwrap().at_ms, 59);
+    }
+
+    /// Even when an estimate falls short, a save fits what it writes by
+    /// its encoded size and doesn't fail.
+    #[test]
+    fn a_save_fits_by_the_encoded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::store::Home::new(dir.path());
+        let id = home.create_identity(None).unwrap();
+        let c = ConversationId::Peer([3; 32]);
+        // Past what a file holds, as no prune would leave it.
+        let mut h = History::default();
+        let long = "x".repeat(4 * 1024 * 1024);
+        for i in 0..5u64 {
+            h.entries.push(entry(i, &long, None));
+        }
+        assert!(h.encode_stored(c).is_err());
+        home.save_history(&id, c, &h).unwrap();
+        let saved = home.load_history(&id, c, 0).unwrap();
+        assert!(!saved.entries().is_empty());
+        assert_eq!(saved.entries().last().unwrap().at_ms, 4);
+    }
+
+    #[test]
+    fn a_conversation_always_fits_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::store::Home::new(dir.path());
+        let id = home.create_identity(None).unwrap();
+        let c = ConversationId::Peer([3; 32]);
+        let now = crate::now_ms();
+        let long = "x".repeat(5 * 1024 * 1024);
+        for i in 0..5u64 {
+            home.append_history(&id, c, entry(now + i, &long, None), now)
+                .unwrap();
+        }
+        let h = home.load_history(&id, c, now).unwrap();
+        // The oldest went; the newest stayed.
+        assert!(h.entries().len() < 5);
+        assert_eq!(h.entries().last().unwrap().at_ms, now + 4);
+        // One alone past the bound keeps the start of its text.
+        let huge = "y".repeat(MAX_STORED_BYTES + 1024);
+        home.append_history(&id, c, entry(now + 10, &huge, None), now)
+            .unwrap();
+        let h = home.load_history(&id, c, now).unwrap();
+        assert_eq!(h.entries().len(), 1);
+        assert!(h.entries()[0].text.len() < MAX_STORED_BYTES);
+    }
 
     #[test]
     fn backups_leave_disappearing_messages_out() {

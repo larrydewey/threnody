@@ -44,6 +44,16 @@ object AppLock {
         private set
 
     private var started = 0
+    /**
+     * Started activities that aren't [exempt]. The call screen in its small
+     * window over other apps stays started, so [started] alone would never
+     * see the app left during a call.
+     */
+    private var startedOwn = 0
+    /** The call screen is in its small window (picture in picture). */
+    private var inPip = false
+    /** The away time started when the call screen went small (see [pip]). */
+    private var pipAway = false
     private var expecting = false
     private var resumed: Activity? = null
     private var lastTouch = 0L
@@ -153,6 +163,34 @@ object AppLock {
         from.overridePendingTransition(0, 0)
     }
 
+    /**
+     * The call screen entered or left picture in picture. Entering it with
+     * none of the app's other screens started is leaving the app: the away
+     * time starts, and the other screens are hidden if that locks. Opening
+     * the call screen from a chat isn't (the chat stays behind it, and
+     * nothing small is showing).
+     */
+    fun pip(a: Activity, on: Boolean) {
+        inPip = on
+        if (on) leftForPip(a)
+    }
+
+    private fun leftForPip(ctx: Context) {
+        if (!inPip || startedOwn > 0 || pipAway || started == 0) return
+        if (!enabled(ctx)) return
+        pipAway = true
+        if (expecting) clock.leftExpectingReturn(now()) else clock.left(now())
+        expecting = false
+        if (clock.isLocked()) for (x in live.keys) if (!isExempt(x)) hide(x)
+    }
+
+    /** Back from picture in picture, to the call screen or another of ours. */
+    private fun backFromPip(a: Activity) {
+        if (!pipAway) return
+        pipAway = false
+        if (enabled(a)) clock.returned(now())
+    }
+
     private fun touched() {
         val t = SystemClock.elapsedRealtime()
         if (t - lastTouch < 1_000) return
@@ -191,12 +229,16 @@ object AppLock {
 
         override fun onActivityStarted(a: Activity) {
             started++
+            if (!isExempt(a)) startedOwn++
             // App lock off: the clock isn't consulted (the tick checks again).
             val on = enabled(a)
             if (started == 1) {
+                pipAway = false
                 if (on) clock.returned(now())
                 main.removeCallbacks(tick)
                 main.postDelayed(tick, TICK_MS)
+            } else if (!isExempt(a)) {
+                backFromPip(a)
             }
             // Before its first frame: an activity made while locked (a
             // notification tap, a link) must not show content.
@@ -205,6 +247,9 @@ object AppLock {
 
         override fun onActivityResumed(a: Activity) {
             resumed = a
+            // The small call window was opened full size again (not just
+            // resumed while still small).
+            if (!(isExempt(a) && a.isInPictureInPictureMode)) backFromPip(a)
             // The picker came back, or was one of our own screens.
             expecting = false
             if (isExempt(a)) return
@@ -218,9 +263,21 @@ object AppLock {
 
         override fun onActivityStopped(a: Activity) {
             started--
-            if (started > 0) return
+            if (!isExempt(a)) startedOwn--
+            if (started > 0) {
+                // The last of the app's own screens went, behind the small
+                // call window.
+                leftForPip(a)
+                return
+            }
             main.removeCallbacks(tick)
             if (!enabled(a)) {
+                expecting = false
+                return
+            }
+            // Already away since the call window went small: the time
+            // counts from then, not from now.
+            if (pipAway) {
                 expecting = false
                 return
             }
@@ -234,6 +291,7 @@ object AppLock {
 
         override fun onActivityDestroyed(a: Activity) {
             live.remove(a)
+            if (a is CallActivity) inPip = false
         }
     }
 }

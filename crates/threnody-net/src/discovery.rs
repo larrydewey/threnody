@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use threnody_core::discovery::{
-    BLE_TAGS, admission, admitted, beacon, beacon_nonce, beacon_with, is_local_address,
-    lan_admission, lan_admitted, looks_like_beacon, recognise,
+    BLE_TAGS, admission, admitted, beacon, beacon_epoch, beacon_nonce, beacon_with,
+    is_local_address, lan_admission, lan_admitted, looks_like_beacon, recognise,
 };
 use threnody_core::message::FEATURE_ADMIT;
 use threnody_core::{PublicIdentity, now_ms};
@@ -17,6 +17,74 @@ use crate::error::Result;
 use crate::node::{Event, Node};
 use crate::relay::Hidden;
 
+/// How long the device's interface prefixes are kept before reading them
+/// again: networks come and go, but not per connection.
+const PREFIXES_FOR: Duration = Duration::from_secs(5);
+
+/// This device's own interface prefixes (address, prefix length), loopback
+/// left out. `None` where the interfaces can't be read.
+type Prefixes = Option<Vec<(IpAddr, u8)>>;
+static PREFIXES: std::sync::Mutex<Option<(Instant, Prefixes)>> = std::sync::Mutex::new(None);
+
+/// The network changed: the interface prefixes are read afresh next time.
+pub(crate) fn forget_prefixes() {
+    *crate::node::lock(&PREFIXES) = None;
+}
+
+fn own_prefixes() -> Prefixes {
+    let mut cache = crate::node::lock(&PREFIXES);
+    if let Some((at, p)) = cache.as_ref()
+        && at.elapsed() < PREFIXES_FOR
+    {
+        return p.clone();
+    }
+    let read = if_addrs::get_if_addrs().ok().map(|ifs| {
+        ifs.iter()
+            .filter(|i| !i.is_loopback())
+            .map(|i| match &i.addr {
+                if_addrs::IfAddr::V4(a) => (IpAddr::V4(a.ip), a.prefixlen),
+                // An IPv6 address given alone (DHCPv6 hands out /128s) sits
+                // on its link's /64 all the same.
+                if_addrs::IfAddr::V6(a) => (IpAddr::V6(a.ip), a.prefixlen.min(64)),
+            })
+            // A whole-space prefix (some tunnels) is no link.
+            .filter(|&(_, len)| len > 0)
+            .collect::<Vec<_>>()
+    });
+    *cache = Some((Instant::now(), read.clone()));
+    read
+}
+
+/// Whether `ip` lies inside one of `prefixes`.
+pub(crate) fn in_prefixes(ip: IpAddr, prefixes: &[(IpAddr, u8)]) -> bool {
+    let ip = ip.to_canonical();
+    prefixes
+        .iter()
+        .any(|&(net, len)| match (ip, net.to_canonical()) {
+            (IpAddr::V4(a), IpAddr::V4(n)) => {
+                let len = u32::from(len.min(32));
+                let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+                u32::from(a) & mask == u32::from(n) & mask
+            }
+            (IpAddr::V6(a), IpAddr::V6(n)) => {
+                let len = u32::from(len.min(128));
+                let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+                u128::from(a) & mask == u128::from(n) & mask
+            }
+            _ => false,
+        })
+}
+
+/// Whether `ip` counts as local (see [`Node::is_local`]): on one of this
+/// device's links, whatever its range, or in a private or link-local range
+/// anywhere.
+fn on_link(ip: IpAddr) -> bool {
+    match own_prefixes() {
+        Some(p) if !p.is_empty() => in_prefixes(ip, &p) || is_local_address(ip),
+        _ => is_local_address(ip),
+    }
+}
+
 /// Bluetooth LE service UUID for Threnody. Devices advertise service data
 /// under it: a beacon ([`Node::ble_beacon`]) whose port field is the L2CAP
 /// PSM they listen on.
@@ -25,8 +93,23 @@ pub const BLE_SERVICE_UUID: &str = "7e9f0e1c-3b5a-4c7e-9d2a-5f1e8b6c4a01";
 /// Default multicast group and port for beacons (organisation-local scope).
 pub const DEFAULT_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 84, 86);
 pub const DEFAULT_PORT: u16 = 7451;
-/// Minimum time between automatic dials to the same peer.
+/// Minimum time between automatic dials to the same peer; it doubles with
+/// each dial that brings no session, up to [`REDIAL_MAX`], and starts over
+/// once there is one.
 const REDIAL_AFTER: Duration = Duration::from_secs(30);
+const REDIAL_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// When each peer was last dialed automatically, and how many dials in a
+/// row brought no session.
+pub(crate) type Dials = HashMap<PublicIdentity, (Instant, u32)>;
+
+/// How long after a dial the next may follow, `failed` dials in a row
+/// having brought no session.
+fn redial_after(failed: u32) -> Duration {
+    REDIAL_AFTER
+        .saturating_mul(1u32.checked_shl(failed.min(16)).unwrap_or(u32::MAX))
+        .min(REDIAL_MAX)
+}
 /// Bluetooth reception is often one-sided. If the peer that should dial
 /// hasn't connected after we have heard it for this long, we dial instead.
 pub const BLE_FALLBACK_AFTER: Duration = Duration::from_secs(45);
@@ -36,16 +119,17 @@ const BLE_SILENCE: Duration = Duration::from_secs(120);
 /// Bluetooth dialing state.
 #[derive(Default)]
 pub(crate) struct BleState {
-    /// When we last dialed each peer.
-    dials: HashMap<PublicIdentity, Instant>,
+    /// When we last dialed each peer (see [`Dials`]).
+    dials: Dials,
     /// Since when, and when last, we have heard each peer while not
     /// connected to it. A gap of [`BLE_SILENCE`] restarts the clock.
     heard_since: HashMap<PublicIdentity, (Instant, Instant)>,
     /// Nonces of our recent Bluetooth beacons, for admission (newest last).
     pub(crate) own_nonces: Vec<([u8; 16], Instant)>,
-    /// The latest beacon heard from each contact: its nonce and the key we
-    /// recognised it under, for the admission frame when we dial.
-    pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant)>,
+    /// The newest beacon heard from each contact: its nonce, the key we
+    /// recognised it under, when, and its epoch, for the admission frame
+    /// when we dial. One from an older epoch (a replay) doesn't replace it.
+    pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant, u64)>,
     /// Until when our radio listener answers anyone (see
     /// [`Node::set_discoverable`]).
     pub(crate) discoverable_until: Option<Instant>,
@@ -56,6 +140,12 @@ pub(crate) struct BleState {
 pub(crate) const ADMIT_NONCE_FOR: Duration = Duration::from_secs(10 * 60);
 /// At most this many recent beacon nonces are kept.
 const ADMIT_NONCES: usize = 16;
+/// Admission frames already used are refused for this long: longer than
+/// any stays good (two epochs on the listener, [`ADMIT_NONCE_FOR`] on
+/// radio links).
+const ADMISSION_SEEN_FOR: Duration = Duration::from_secs(11 * 60);
+/// At most this many used admission frames are remembered.
+const MAX_ADMISSIONS_SEEN: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
@@ -117,30 +207,33 @@ impl Node {
 
     /// Whether to dial `peer`, just recognised from a beacon. Exactly one
     /// side dials (the one with the smaller key), only when not already
-    /// connected, and at most once per [`REDIAL_AFTER`].
-    fn should_dial(
-        &self,
-        peer: &PublicIdentity,
-        last_dial: &mut HashMap<PublicIdentity, Instant>,
-    ) -> bool {
+    /// connected, and at most once per [`REDIAL_AFTER`], backing off while
+    /// dials bring no session (see [`redial_after`]).
+    fn should_dial(&self, peer: &PublicIdentity, last_dial: &mut Dials) -> bool {
         self.should_dial_with(peer, last_dial, false)
     }
 
     fn should_dial_with(
         &self,
         peer: &PublicIdentity,
-        last_dial: &mut HashMap<PublicIdentity, Instant>,
+        last_dial: &mut Dials,
         fallback: bool,
     ) -> bool {
-        let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
         let connected = self.sessions().iter().any(|s| s.peer == *peer);
-        let recently = last_dial
-            .get(peer)
-            .is_some_and(|t| t.elapsed() < REDIAL_AFTER);
-        if !we_dial || connected || recently {
+        if connected {
+            // A session came of it (or of something else): start over.
+            last_dial.remove(peer);
             return false;
         }
-        last_dial.insert(*peer, Instant::now());
+        let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
+        let last = last_dial.get(peer).copied();
+        let recently = last.is_some_and(|(t, failed)| t.elapsed() < redial_after(failed));
+        if !we_dial || recently {
+            return false;
+        }
+        // Not connected since the last dial: that one brought no session.
+        let failed = last.map_or(0, |(_, f)| f.saturating_add(1));
+        last_dial.insert(*peer, (Instant::now(), failed));
         true
     }
 
@@ -192,10 +285,12 @@ impl Node {
         self.discoverable() || self.link_code_out() || self.admission_legacy()
     }
 
-    /// Whether connections from `ip` count as local for admission (see
-    /// `threnody_core::discovery::is_local_address`).
+    /// Whether connections from `ip` count as local for admission: it is
+    /// inside one of this device's own interface prefixes (on the same
+    /// link, whatever its address range), or a private or link-local
+    /// address (see `threnody_core::discovery::is_local_address`).
     pub(crate) fn is_local(&self, ip: std::net::IpAddr) -> bool {
-        is_local_address(ip)
+        on_link(ip)
             || (ip.to_canonical().is_loopback()
                 && self
                     .shared
@@ -244,6 +339,26 @@ impl Node {
             now_ms() / 1000,
             keys.iter().map(|(p, k)| (p, k)),
         )
+        .filter(|_| self.first_admission(frame))
+    }
+
+    /// Whether `frame`, a good admission frame, is the first we have seen
+    /// of it while it could still be good: one admits one connection.
+    fn first_admission(&self, frame: &[u8]) -> bool {
+        let mut seen = crate::node::lock(&self.shared.admissions_seen);
+        let now = Instant::now();
+        seen.retain(|_, t| now.saturating_duration_since(*t) < ADMISSION_SEEN_FOR);
+        if seen.contains_key(frame) {
+            return false;
+        }
+        // Only good frames get here, and only contacts can make them.
+        if seen.len() >= MAX_ADMISSIONS_SEEN
+            && let Some(oldest) = seen.iter().min_by_key(|(_, t)| **t).map(|(f, _)| f.clone())
+        {
+            seen.remove(&oldest);
+        }
+        seen.insert(frame.to_vec(), now);
+        true
     }
 
     /// Whether some mutually approved contact isn't known to send an
@@ -266,7 +381,7 @@ impl Node {
         if !self.known_to_support(peer, FEATURE_ADMIT) {
             return None;
         }
-        let (nonce, key, at) = *crate::node::lock(&self.shared.ble).heard.get(peer)?;
+        let (nonce, key, at, _) = *crate::node::lock(&self.shared.ble).heard.get(peer)?;
         if at.elapsed() >= ADMIT_NONCE_FOR {
             return None;
         }
@@ -293,6 +408,7 @@ impl Node {
             &nonces,
             keys.iter().map(|(p, k)| (p, k)),
         )
+        .filter(|_| self.first_admission(frame))
     }
 
     /// Checks a Bluetooth advert's service data. Returns the approved peer
@@ -315,18 +431,19 @@ impl Node {
         let mut st = crate::node::lock(&self.shared.ble);
         // Remember the nonce and the key it matched, for admission.
         if let Some(nonce) = beacon_nonce(data) {
+            st.heard
+                .retain(|_, (_, _, t, _)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
             for (peer, _) in &found {
-                let key = keys
+                let matched = keys
                     .iter()
                     .filter(|(p, _)| p == peer)
-                    .find(|(p, k)| !recognise(data, [(p, k)], now_s).is_empty())
-                    .map(|(_, k)| *k);
-                if let Some(key) = key {
-                    st.heard.insert(*peer, (nonce, key, now));
+                    .find_map(|(p, k)| beacon_epoch(data, p, k, now_s).map(|e| (*k, e)));
+                if let Some((key, epoch)) = matched
+                    && st.heard.get(peer).is_none_or(|h| epoch >= h.3)
+                {
+                    st.heard.insert(*peer, (nonce, key, now, epoch));
                 }
             }
-            st.heard
-                .retain(|_, (_, _, t)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
         }
         st.heard_since
             .retain(|p, _| !sessions.iter().any(|s| s.peer == *p));
@@ -375,7 +492,7 @@ impl Node {
         let node = self.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
-            let mut last_dial: HashMap<PublicIdentity, Instant> = HashMap::new();
+            let mut last_dial = Dials::new();
             let closed = node.closed();
             tokio::pin!(closed);
             loop {
@@ -433,6 +550,42 @@ mod tests {
     use super::*;
     use crate::node::lock;
     use crate::{AcceptPolicy, NodeConfig};
+
+    #[test]
+    fn redials_back_off_until_capped() {
+        assert_eq!(redial_after(0), Duration::from_secs(30));
+        assert_eq!(redial_after(1), Duration::from_secs(60));
+        assert_eq!(redial_after(2), Duration::from_secs(120));
+        assert_eq!(redial_after(3), Duration::from_secs(240));
+        assert_eq!(redial_after(4), REDIAL_MAX);
+        assert_eq!(redial_after(u32::MAX), REDIAL_MAX);
+    }
+
+    #[test]
+    fn local_means_inside_one_of_our_prefixes() {
+        let ours: Vec<(IpAddr, u8)> = vec![
+            ("2001:db8:1:2::10".parse().unwrap(), 64),
+            ("203.0.113.7".parse().unwrap(), 24),
+            ("fe80::1".parse().unwrap(), 64),
+        ];
+        // Global addresses on the same link are local.
+        assert!(in_prefixes("2001:db8:1:2::99".parse().unwrap(), &ours));
+        assert!(in_prefixes("203.0.113.200".parse().unwrap(), &ours));
+        assert!(in_prefixes("::ffff:203.0.113.9".parse().unwrap(), &ours));
+        assert!(in_prefixes("fe80::abcd".parse().unwrap(), &ours));
+        // Elsewhere, private ranges included, they are not.
+        assert!(!in_prefixes("2001:db8:1:3::99".parse().unwrap(), &ours));
+        assert!(!in_prefixes("203.0.114.1".parse().unwrap(), &ours));
+        assert!(!in_prefixes("10.1.2.3".parse().unwrap(), &ours));
+        assert!(in_prefixes(
+            "10.1.2.3".parse().unwrap(),
+            &[("10.0.0.1".parse().unwrap(), 8)]
+        ));
+        assert!(in_prefixes(
+            "192.0.2.1".parse().unwrap(),
+            &[("192.0.2.1".parse().unwrap(), 32)]
+        ));
+    }
 
     #[test]
     fn contacts_on_older_versions_keep_the_radio_listener_open() {

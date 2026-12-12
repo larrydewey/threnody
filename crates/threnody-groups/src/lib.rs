@@ -758,6 +758,9 @@ pub struct Groups {
     legacy: bool,
     /// Working through the future-epoch buffer.
     draining: bool,
+    /// How long a member's outranking hint must stand before we ask to be
+    /// brought back ([`FORK_GRACE`]; tests shorten it).
+    fork_grace: std::time::Duration,
 }
 
 /// Whether `who` is revoked, by `known` or by one of `chains`.
@@ -861,7 +864,15 @@ impl Groups {
             known_revoked: Vec::new(),
             legacy: false,
             draining: false,
+            fork_grace: FORK_GRACE,
         }
+    }
+
+    /// Tests only: how long a member's outranking hint must stand before
+    /// [`Groups::check_forks`] asks to be brought back.
+    #[doc(hidden)]
+    pub fn set_fork_grace(&mut self, grace: std::time::Duration) {
+        self.fork_grace = grace;
     }
 
     /// A manager that behaves like a version of Threnody without group
@@ -1241,7 +1252,11 @@ impl Groups {
 
     /// Whether we asked to be brought back in step and haven't been yet.
     pub fn out_of_step(&self, group: &GroupId) -> bool {
-        self.groups.get(group).is_some_and(|g| g.resync.is_some())
+        // Asked at the epoch and term we're at: any change since (a
+        // commit, a takeover, a claim) has us in step until we ask again.
+        self.groups
+            .get(group)
+            .is_some_and(|g| g.resync.is_some() && g.resync == g.sync().map(|s| (s.epoch, s.term)))
     }
 
     /// The group's epoch and epoch authenticator: equal on two members
@@ -2001,14 +2016,19 @@ impl Groups {
             ));
         }
         match wire {
-            GroupWire::KeyPackageRequest { group, name } => Ok(Output {
-                send: vec![],
-                events: vec![GroupEvent::InviteRequested {
-                    group,
-                    name: truncate(&name),
-                    peer: from,
-                }],
-            }),
+            GroupWire::KeyPackageRequest { group, name } => {
+                // For a group we're in, this is a re-add: the node takes it
+                // without asking only as the repair we asked for (see
+                // `out_of_step`), and asks the user otherwise.
+                Ok(Output {
+                    send: vec![],
+                    events: vec![GroupEvent::InviteRequested {
+                        group,
+                        name: truncate(&name),
+                        peer: from,
+                    }],
+                })
+            }
             GroupWire::KeyPackage { group, key_package } => {
                 self.on_key_package(from, group, &key_package)
             }
@@ -2350,7 +2370,23 @@ impl Groups {
             && h.epoch <= ours
             && (h.epoch < ours || h.auth != g.auth())
         {
-            return self.ask_resync(from, &group);
+            // The hint is unauthenticated: from the coordinator or an owner
+            // device we ask at once; from anyone else only once it has
+            // stood for [`FORK_GRACE`] without a commit of ours (see
+            // `check_forks`), so a member can't have our signed request
+            // whenever it likes.
+            let trusted = g
+                .roster()?
+                .is_some_and(|r| r.lead == from || r.role(&from) == MemberRole::Owner);
+            if trusted {
+                return self.ask_resync(from, &group);
+            }
+            if let Some(g) = self.groups.get_mut(&group)
+                && g.outranked.is_none()
+            {
+                g.outranked = Some((from, std::time::Instant::now()));
+            }
+            return Ok(Output::default());
         }
         if epoch > ours {
             if epoch - ours > MAX_FUTURE_EPOCHS {
@@ -2544,7 +2580,7 @@ impl Groups {
             .groups
             .iter()
             .filter_map(|(id, g)| match g.outranked {
-                Some((from, at)) if at.elapsed() >= FORK_GRACE => Some((*id, from)),
+                Some((from, at)) if at.elapsed() >= self.fork_grace => Some((*id, from)),
                 _ => None,
             })
             .collect();
@@ -3513,13 +3549,13 @@ impl Groups {
             });
         }
         // Passed on by a member: only the stale device's own signed word
-        // counts (from an owner device or admin, which could remove and
-        // re-add it anyway, its word is enough). Otherwise any member could
-        // have anyone removed and re-added, dropping what it held for
-        // older epochs.
+        // counts (from one that could remove and re-add it anyway, its
+        // word is enough: an owner device, or an admin about a plain
+        // member). Otherwise any member could have anyone removed and
+        // re-added, dropping what it held for older epochs.
         let g = self.group(&group)?;
         let vouched = member.is_none()
-            || roster.role(&from).can_manage_members()
+            || authorize_proposal(&roster, &from, &ProposalKind::Remove(stale)).is_ok()
             || signature.is_some_and(|s| signed_resync(&g.mls, &stale, &sync, &s));
         // Only a member really behind us, once per term: a forged or
         // replayed request about one in step changes nothing.
@@ -3528,12 +3564,28 @@ impl Groups {
             || self.is_revoked(&stale)
             || !members.contains(&stale)
             || sync.rank() >= roster.rank()
-            || self
-                .repairs
-                .iter()
-                .any(|(g, p, t)| *g == group && *p == stale && *t == roster.term)
         {
             return Ok(Output::default());
+        }
+        let repaired = self
+            .repairs
+            .iter()
+            .any(|(g, p, t)| *g == group && *p == stale && *t == roster.term);
+        // Once a term; but while that repair still waits for the device's
+        // key package (it ignored our request, not having asked then), a
+        // new request of its own has us ask again. Nothing is removed
+        // until the key package comes.
+        if repaired {
+            if !self.pending_adds.contains(&(group, stale)) {
+                return Ok(Output::default());
+            }
+            return Ok(Output {
+                send: vec![Outgoing {
+                    to: stale,
+                    wire: GroupWire::KeyPackageRequest { group, name },
+                }],
+                events: vec![],
+            });
         }
         self.repairs.push((group, stale, roster.term));
         if !self.pending_adds.contains(&(group, stale)) {
@@ -4316,7 +4368,10 @@ mod tests {
         for sig in [None, Some(carols)] {
             assert!(net.node(&a).handle(c, relay(sig)).unwrap().send.is_empty());
         }
-        // Dave's own: he is asked for a key package and brought back.
+        // Dave's own (he asked to be brought back): he is asked for a key
+        // package and brought back.
+        let now = net.node(&d).groups[&g].sync().map(|s| (s.epoch, s.term));
+        net.node(&d).groups.get_mut(&g).unwrap().resync = now;
         let daves = ids[3].sign(&s);
         let before = epoch(&mut net, &d, &g);
         let out = net.node(&a).handle(c, relay(Some(daves))).unwrap();

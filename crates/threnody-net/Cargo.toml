@@ -34,6 +34,8 @@ rand_core.workspace = true
 # (reqwest via threnody-core's link previews, ring via rustls).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ring = "0.17"
+# The device's own interface prefixes, for which sources count as local.
+if-addrs = "0.16"
 
 [dev-dependencies]
 mainline = "8"

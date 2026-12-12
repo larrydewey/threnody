@@ -277,7 +277,7 @@ class LockActivity : Activity() {
         Threading.background {
             try {
                 val pepper = KeyVault.secret(this)
-                setLockPolicy(home, pepper, false, s.awaySecs, s.idleSecs, s.eraseAfterFailures)
+                setLockPolicy(home, pepper, false, s.awaySecs, s.idleSecs, s.eraseAfterFailures, null)
                 AppLock.changed(appLock(home, pepper))
             } catch (e: Exception) {
                 Threnody.say("! turning biometrics off: ${e.message}")

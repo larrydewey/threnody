@@ -171,7 +171,7 @@ Abstractions specific to this model:
 
 - HS2 is abstracted to the responder's identity encrypted under a Diffie-Hellman key with the initiator's ephemeral key; signatures and HS3 are left out (`handshake.spthy` proves the handshake).
 - A device's identity is a secret name standing for its long-term key; its being public through invites or handles is the `IdLeaked` case.
-- Beacon nonces never expire in the model (the code keeps them 10 minutes), and the listener takes a tag for any epoch (the code: the current one and the one before), which only gives the attacker more. Which source addresses count as local is not modelled: the model is of a connection the listener treats as local.
+- Beacon nonces never expire in the model (the code keeps them 10 minutes), and the listener takes a tag for any epoch (the code: the current one and the one before), which only gives the attacker more. Which source addresses count as local is not modelled: the model is of a connection the listener treats as local. The code counts a source as local when it lies inside one of the device's own interface prefixes (Appendix E); an attacker who can route packets with a source outside those prefixes to the device, from the same link, is answered as if from the internet.
 - Identity hiding is stated as secrecy of that name, not as observational equivalence.
 
 ## Abstractions and limits

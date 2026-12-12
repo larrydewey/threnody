@@ -71,6 +71,58 @@ pub struct Extras {
     pub card: Option<threnody_core::card::Card>,
 }
 
+/// An entry recorded at `now`; `timer` is the message's own expiry in
+/// seconds.
+#[allow(clippy::too_many_arguments)]
+fn new_entry(
+    now: u64,
+    device: [u8; 32],
+    outgoing: bool,
+    text: &str,
+    offline: bool,
+    timer: Option<u32>,
+    remote_id: u64,
+    extras: Extras,
+) -> Entry {
+    // A card with a time of its own goes then, or with the chat's
+    // timer if that comes first.
+    let card_expiry = extras
+        .card
+        .as_ref()
+        .filter(|c| c.expires_in_s != 0)
+        .map(|c| now + u64::from(c.expires_in_s) * 1000);
+    let expires_at_ms = match (timer.map(|s| now + u64::from(s) * 1000), card_expiry) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Entry {
+        at_ms: now,
+        outgoing,
+        device,
+        text: text.to_owned(),
+        offline,
+        expires_at_ms,
+        file: None,
+        local_id: 0,
+        delivered: false,
+        recipients: 0,
+        delivered_to: Vec::new(),
+        remote_id,
+        edited_ms: 0,
+        read_ms: 0,
+        reactions: Vec::new(),
+        quote: extras.quote,
+        mentions: extras.mentions,
+        poll: None,
+        forwarded: extras.forwarded,
+        list: None,
+        ticked_ms: 0,
+        preview: extras.preview,
+        card: extras.card,
+        notice: None,
+    }
+}
+
 /// A fresh album id for files sent together.
 pub fn album_id() -> u64 {
     local_id()
@@ -85,6 +137,100 @@ pub(crate) enum Recorded {
     Duplicate,
     /// It couldn't be stored (a full disk, no file descriptors left).
     Failed,
+    /// A message request past what one request keeps (see
+    /// [`REQUEST_ENTRIES`]): taken, but neither stored nor shown.
+    Dropped,
+    /// A message request while requests arrive faster than they are
+    /// stored (see [`REQUESTS_PER_SECOND`]): not taken now.
+    Later,
+}
+
+/// Of a message request (from someone not accepted), at most this much
+/// text is kept: requests are read before anyone accepts them, and a
+/// sender who wants to say more can once accepted. Longer texts are cut,
+/// with an ellipsis.
+pub const REQUEST_TEXT: usize = 2048;
+/// At most this many messages of one request are kept, and at most
+/// [`REQUEST_BYTES`] of their text; later ones are taken (so they aren't
+/// sent again) but neither stored nor shown until the request is accepted.
+pub const REQUEST_ENTRIES: usize = 20;
+pub const REQUEST_BYTES: usize = 16 * 1024;
+/// Message requests stored per second at most, across every sender, with
+/// bursts of [`REQUEST_BURST`]: storing them never crowds out contacts'
+/// messages. Those beyond wait with their senders.
+pub const REQUESTS_PER_SECOND: f64 = 10.0;
+pub const REQUEST_BURST: f64 = 20.0;
+
+/// The pace at which message requests are stored (see
+/// [`REQUESTS_PER_SECOND`]).
+#[derive(Debug)]
+pub(crate) struct RequestPace {
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl Default for RequestPace {
+    fn default() -> Self {
+        Self {
+            tokens: REQUEST_BURST,
+            at: std::time::Instant::now(),
+        }
+    }
+}
+
+impl RequestPace {
+    /// Takes one request's place, if there is one now.
+    pub(crate) fn take(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let earned = now.duration_since(self.at).as_secs_f64() * REQUESTS_PER_SECOND;
+        self.tokens = (self.tokens + earned).min(REQUEST_BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Roughly what `e` takes of a request's budget: its text, file name,
+/// quote, link card (picture included) and card.
+fn entry_bytes(e: &Entry) -> usize {
+    e.text.len()
+        + e.file.as_ref().map_or(0, |f| f.name.len())
+        + e.quote.as_ref().map_or(0, |q| q.text.len())
+        + e.preview.as_ref().map_or(0, |p| {
+            p.url.len() + p.title.len() + p.description.len() + p.site.len() + p.image.len()
+        })
+        + e.card
+            .as_ref()
+            .and_then(|c| c.encode().ok())
+            .map_or(0, |c| c.len())
+}
+
+/// Whether a message request whose history is `h` may keep one more entry
+/// of `adding` bytes (see [`REQUEST_ENTRIES`], [`REQUEST_BYTES`]).
+fn request_room(h: &History, adding: usize) -> bool {
+    let (count, bytes) = h
+        .entries()
+        .iter()
+        .filter(|e| !e.outgoing)
+        .fold((0, 0), |(n, b), e| (n + 1, b + entry_bytes(e)));
+    count < REQUEST_ENTRIES && bytes + adding <= REQUEST_BYTES
+}
+
+/// `text` cut to at most [`REQUEST_TEXT`] bytes (on a character
+/// boundary), with an ellipsis if anything was cut.
+pub(crate) fn bounded_request_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= REQUEST_TEXT {
+        return text.into();
+    }
+    let mut end = REQUEST_TEXT - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end]).into()
 }
 
 impl Node {
@@ -107,6 +253,22 @@ impl Node {
                     .iter()
                     .any(|o| o.account == Some(a) && o.accepted && !o.blocked)
             })
+    }
+
+    /// Whether `peer`'s message request has room for an entry of `adding`
+    /// bytes (see [`REQUEST_ENTRIES`]); true for anyone accepted.
+    pub(crate) fn request_has_room(&self, peer: &PublicIdentity, adding: usize) -> bool {
+        self.is_accepted(peer)
+            || self
+                .history(self.conversation_for(peer))
+                .is_ok_and(|h| request_room(&h, adding))
+    }
+
+    /// Whether a change from `from` to its conversation may be written now:
+    /// always for one we accepted; for a message request, at the pace
+    /// requests are stored (see [`REQUESTS_PER_SECOND`]).
+    pub(crate) fn request_may_write(&self, from: &PublicIdentity) -> bool {
+        self.is_accepted(from) || lock(&self.shared.request_pace).take()
     }
 
     /// Deletes messages (by [`Entry::message_id`]) from `peer`'s
@@ -207,6 +369,9 @@ impl Node {
         ids: &[u64],
         mode: DeleteMode,
     ) {
+        if !self.request_may_write(from) {
+            return;
+        }
         let gone = if self.is_own_device(from) {
             match ConversationId::from_bytes(conversation) {
                 // Our sibling's chat with *us* is our chat with it.
@@ -499,6 +664,10 @@ impl Node {
 
     /// `peer` (or one of our devices) pinned or unpinned message `id`.
     pub(crate) fn on_pin(&self, from: &PublicIdentity, conversation: &[u8], id: u64, pin: bool) {
+        // Nor pinned by its sender, nor reacted to (see `on_react`).
+        if !self.is_accepted(from) {
+            return;
+        }
         let Some(conv) = self.conversation_from(from, conversation) else {
             return;
         };
@@ -675,6 +844,11 @@ impl Node {
         emoji: &str,
         add: bool,
     ) {
+        // Someone not accepted reacts to nothing here: each reaction would
+        // rewrite the conversation.
+        if !self.is_accepted(from) {
+            return;
+        }
         let conv = if self.is_own_device(from) {
             match ConversationId::from_bytes(conversation) {
                 Some(ConversationId::Peer(k)) if k == *self.identity().as_bytes() => {
@@ -818,7 +992,7 @@ impl Node {
     /// not theirs), so like an edit's it says nothing here: the
     /// conversation is the one with `from`.
     pub(crate) fn on_read(&self, from: &PublicIdentity, _conversation: &[u8], ids: &[u64]) {
-        if self.is_own_device(from) {
+        if self.is_own_device(from) || !self.request_may_write(from) {
             return;
         }
         let conv = self.conversation_for(from);
@@ -840,6 +1014,11 @@ impl Node {
     /// Handles an `Edit` from `from`: one of our devices editing our own
     /// message, or a peer editing a message its account sent us.
     pub(crate) fn on_edit(&self, from: &PublicIdentity, conversation: &[u8], id: u64, body: &str) {
+        // A message request's texts aren't edited: what it shows stays
+        // within what a request keeps (see `record_incoming`).
+        if !self.is_accepted(from) {
+            return;
+        }
         let n = if self.is_own_device(from) {
             let conv = match ConversationId::from_bytes(conversation) {
                 Some(ConversationId::Peer(k)) if k == *self.identity().as_bytes() => {
@@ -1369,7 +1548,7 @@ impl Node {
             self.seek(peer);
             self.hold(peer, msg, tag);
         }
-        self.append_file(
+        let _ = self.append_file(
             peer,
             true,
             FileNote {
@@ -1456,7 +1635,7 @@ impl Node {
     /// applies on this device). A change is noted in the chat.
     pub fn set_conversation_timer(&self, conv: ConversationId, secs: Option<u32>) -> Result<()> {
         let changed = {
-            let _lock = threnody_core::history::history_lock();
+            let _lock = threnody_core::history::history_lock_for(conv);
             let mut h = self.history(conv)?;
             let before = self.effective_timer(conv).unwrap_or(0);
             // 0 records "off on purpose", unlike no setting (the default).
@@ -1653,43 +1832,9 @@ impl Node {
             self.unarchive(conv);
         }
         let now = now_ms();
-        // A card with a time of its own goes then, or with the chat's
-        // timer if that comes first.
-        let card_expiry = extras
-            .card
-            .as_ref()
-            .filter(|c| c.expires_in_s != 0)
-            .map(|c| now + u64::from(c.expires_in_s) * 1000);
-        let expires_at_ms = match (timer.map(|s| now + u64::from(s) * 1000), card_expiry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let entry = Entry {
-            at_ms: now,
-            outgoing,
-            device,
-            text: text.to_owned(),
-            offline,
-            expires_at_ms,
-            file: None,
-            local_id: 0,
-            delivered: false,
-            recipients: 0,
-            delivered_to: Vec::new(),
-            remote_id,
-            edited_ms: 0,
-            read_ms: 0,
-            reactions: Vec::new(),
-            quote: extras.quote,
-            mentions: extras.mentions,
-            poll: None,
-            forwarded: extras.forwarded,
-            list: None,
-            ticked_ms: 0,
-            preview: extras.preview,
-            card: extras.card,
-            notice: None,
-        };
+        let entry = new_entry(
+            now, device, outgoing, text, offline, timer, remote_id, extras,
+        );
         if let Err(e) = self
             .shared
             .home
@@ -1706,7 +1851,7 @@ impl Node {
     /// disappearing-message timer. Sending through [`Node::send_file`]
     /// records it already.
     pub fn record_file(&self, peer: &PublicIdentity, outgoing: bool, file: FileNote) {
-        self.append_file(peer, outgoing, file, "", 0, 0);
+        let _ = self.append_file(peer, outgoing, file, "", 0, 0);
     }
 
     /// Records a received file, with its caption and the sender's id for
@@ -1719,7 +1864,7 @@ impl Node {
         caption: &str,
         remote_id: u64,
     ) {
-        self.append_file(peer, false, file, caption, 0, remote_id);
+        let _ = self.append_file(peer, false, file, caption, 0, remote_id);
     }
 
     pub(crate) fn append_file(
@@ -1730,8 +1875,25 @@ impl Node {
         caption: &str,
         local_id: u64,
         remote_id: u64,
-    ) {
+    ) -> bool {
         let conv = self.conversation_for(peer);
+        // A message request's file is noted within the same bounds as its
+        // texts: its caption cut, and only while the request has room.
+        let request = !outgoing && !self.is_accepted(peer);
+        let caption = if request {
+            bounded_request_text(caption)
+        } else {
+            caption.into()
+        };
+        let _held = request.then(|| threnody_core::history::history_lock_for(conv));
+        if request {
+            let room = self
+                .history(conv)
+                .is_ok_and(|h| request_room(&h, caption.len() + file.name.len()));
+            if !room {
+                return false;
+            }
+        }
         let timer = self.effective_timer(conv);
         let now = now_ms();
         let device = if outgoing {
@@ -1740,7 +1902,7 @@ impl Node {
             *peer.as_bytes()
         };
         if !outgoing && remote_id != 0 && self.fill_in_received(conv, device, remote_id, &file) {
-            return;
+            return true;
         }
         // A contact's file reaches only this device: our others hear of
         // it from us. A message request's stays here, as its texts do.
@@ -1752,7 +1914,7 @@ impl Node {
             at_ms: now,
             outgoing,
             device,
-            text: caption.to_owned(),
+            text: caption.into_owned(),
             offline: false,
             expires_at_ms: timer.map(|s| now + u64::from(s) * 1000),
             file: Some(file),
@@ -1779,6 +1941,7 @@ impl Node {
         if let Some(e) = received {
             self.push_received_file(conv, &e);
         }
+        true
     }
 
     /// For a file `device` sent us under `remote_id`: if another of our
@@ -1847,17 +2010,42 @@ impl Node {
             return Recorded::New;
         };
         let conv = self.conversation_for(from);
+        // A message request is kept short, and stored at a pace, so that
+        // strangers can't make the history (and the lock every
+        // conversation shares) slow for contacts.
+        let request = !self.is_accepted(from);
+        if request && !lock(&self.shared.request_pace).take() {
+            return Recorded::Later;
+        }
+        let now = now_ms();
         // Held until it is recorded, so two copies can't both pass.
-        let lock = threnody_core::history::history_lock();
+        let lock = threnody_core::history::history_lock_for(conv);
+        // Loaded once, for every check below and the append.
+        let mut h = match self
+            .shared
+            .home
+            .load_history(self.identity_ref(), conv, now)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("threnody: failed to load history: {e}");
+                return Recorded::Failed;
+            }
+        };
         if *id != 0
-            && self.history(conv).is_ok_and(|h| {
-                h.entries()
-                    .iter()
-                    .any(|e| !e.outgoing && e.device == *from.as_bytes() && e.remote_id == *id)
-            })
+            && h.entries()
+                .iter()
+                .any(|e| !e.outgoing && e.device == *from.as_bytes() && e.remote_id == *id)
         {
             return Recorded::Duplicate;
         }
+        // The conversation's own setting, else the default (as
+        // `effective_timer`, without loading it again).
+        let current = match h.timer_s {
+            Some(0) => None,
+            Some(t) => Some(t),
+            None => self.default_timer(),
+        };
         // `Some(0)`: turned off on purpose. No timer at all from a peer that
         // would have said so means it never chose one: ours stands, and
         // it adopts ours from our next message. From an older peer it may
@@ -1868,15 +2056,11 @@ impl Node {
         let expiry = if chosen {
             expires_in_s.filter(|&s| s > 0)
         } else {
-            self.effective_timer(conv)
+            current
         };
         let mut timer_note = None;
-        if chosen
-            && self.effective_timer(conv) != expiry
-            && let Ok(mut h) = self.history(conv)
-        {
+        if chosen && current != expiry {
             h.timer_s = Some(expiry.unwrap_or(0));
-            let _ = self.shared.home.save_history(self.identity_ref(), conv, &h);
             self.emit(Event::TimerChanged {
                 peer: *from,
                 secs: expiry,
@@ -1884,22 +2068,54 @@ impl Node {
             // Noted once the lock below lets go.
             timer_note = Some(expiry.unwrap_or(0));
         }
-        let stored = self.record_with_id(
-            conv,
+        let text = if request {
+            bounded_request_text(body)
+        } else {
+            body.as_str().into()
+        };
+        let entry = new_entry(
+            now,
             *from.as_bytes(),
             false,
-            body,
+            &text,
             offline,
             expiry,
             *id,
             Extras {
-                quote: quote.clone(),
+                // A request's quote is kept short (as senders make them).
+                quote: quote.as_ref().map(|q| {
+                    if request {
+                        Quote::new(q.id, q.author, &q.text)
+                    } else {
+                        q.clone()
+                    }
+                }),
                 forwarded: *forwarded,
-                preview: preview.as_deref().cloned(),
+                // A request's link card, picture and all, isn't kept: the
+                // sender can send it again once accepted.
+                preview: (!request).then(|| preview.as_deref().cloned()).flatten(),
                 card: card.as_deref().cloned(),
                 ..Extras::default()
             },
         );
+        // A request keeps at most so much; what is past it is taken but
+        // neither stored nor shown.
+        if request && !request_room(&h, entry_bytes(&entry)) {
+            return Recorded::Dropped;
+        }
+        self.unarchive(conv);
+        let stored =
+            match self
+                .shared
+                .home
+                .append_loaded(self.identity_ref(), conv, &mut h, entry, now)
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("threnody: failed to save history: {e}");
+                    false
+                }
+            };
         drop(lock);
         if let Some(secs) = timer_note {
             self.add_notice(conv, false, *from.as_bytes(), Notice::Timer { secs });
@@ -1926,12 +2142,18 @@ impl Node {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        node.shared.home.sweep_history(node.identity_ref(), now_ms());
-                        node.seal_expired_unacked(now_ms());
-                        node.sweep_mailbox(now_ms());
-                        node.shared.expire_saved_tunnels(now_ms());
-                        node.resume_fetches();
-                        node.sweep_transfers();
+                        // Every conversation's file is read: on a thread of
+                        // its own, not one that runs sessions.
+                        let n = node.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            n.shared.home.sweep_history(n.identity_ref(), now_ms());
+                            n.seal_expired_unacked(now_ms());
+                            n.sweep_mailbox(now_ms());
+                            n.shared.expire_saved_tunnels(now_ms());
+                            n.resume_fetches();
+                            n.sweep_transfers();
+                        })
+                        .await;
                     }
                     () = &mut closed => break,
                 }

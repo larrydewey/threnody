@@ -1080,7 +1080,8 @@ class MainActivity : Activity() {
             }) { Privacy.setCoverTraffic(ctx, it) }
             toggle("Save battery with the screen off", { Privacy.slowCoverScreenOff(ctx) }, {
                 if (it) "Cover traffic slows to one beat every 30 s while the screen is off, so the phone can sleep. " +
-                    "An observer can tell when your screen is off"
+                    "An observer can tell when your screen is off. Not while you have an anonymous identity: " +
+                    "then cover traffic keeps its full rate, which uses more battery, so the two can't be tied together"
                 else "Cover traffic keeps its full rate with the screen off: it hides more, but uses much more battery"
             }) { Privacy.setSlowCoverScreenOff(ctx, it) }
             toggle("Hide when I send", { Privacy.paceMessages(ctx) }, {
@@ -1241,7 +1242,9 @@ class MainActivity : Activity() {
             .setTitle("Anonymous invite")
             .setMessage(
                 "A new identity with its own keys and conversations. Nothing links it to you unless you reveal it. " +
-                    "Anyone you reach directly can still see your network address.",
+                    "Anyone you reach directly can still see your network address. While you have one, cover " +
+                    "traffic no longer slows when the screen is off, so the two identities can't be tied " +
+                    "together by it: that uses more battery.",
             )
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Create") { _, _ ->
@@ -1721,6 +1724,8 @@ class MainActivity : Activity() {
             n.createLinkCode(addr),
             "Account ${n.accountFingerprint()}",
             secret = true,
+            // Closed rather than shared: the code goes soon after.
+            onDone = { Threading.background { n.closeLinkCodes() } },
         )
     }
 
@@ -1735,6 +1740,7 @@ class MainActivity : Activity() {
         footer: String,
         secret: Boolean = false,
         extraHelp: String? = null,
+        onDone: (() -> Unit)? = null,
     ): android.app.AlertDialog {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1783,8 +1789,10 @@ class MainActivity : Activity() {
                 }
                 getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
                 Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                onDone?.invoke()
             }
-            .setNegativeButton("Done", null)
+            .setNegativeButton("Done") { _, _ -> onDone?.invoke() }
+            .setOnCancelListener { onDone?.invoke() }
             .show()
     }
 

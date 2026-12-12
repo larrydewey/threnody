@@ -81,6 +81,23 @@ pub struct LockPolicy {
 }
 
 impl LockPolicy {
+    /// Whether this policy locks less than `than`: later after leaving or
+    /// when idle, unlocking with biometrics where it didn't, or no longer
+    /// erasing after wrong entries.
+    pub fn looser_than(&self, than: &LockPolicy) -> bool {
+        let idle_later = match (self.idle_secs, than.idle_secs) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        };
+        self.away_secs > than.away_secs
+            || idle_later
+            || (self.biometric && !than.biometric)
+            || (!self.erase_after_failures && than.erase_after_failures)
+    }
+}
+
+impl LockPolicy {
     pub const DEFAULT: Self = Self {
         biometric: true,
         away_secs: 0,
@@ -580,12 +597,28 @@ impl Home {
 
     /// Changes only the policy (times, biometrics, erasing after wrong
     /// entries). Refused if it would leave neither a secret nor biometrics.
-    pub fn set_lock_policy(&self, pepper: Option<&[u8]>, policy: LockPolicy) -> Result<()> {
+    ///
+    /// With a PIN or passphrase set, a looser policy (see
+    /// [`LockPolicy::looser_than`]) needs it as `current`: someone at an
+    /// unlocked phone mustn't make the lock weaker without knowing it. In
+    /// device-lock mode the app runs the device's own authentication first.
+    pub fn set_lock_policy(
+        &self,
+        pepper: Option<&[u8]>,
+        policy: LockPolicy,
+        current: Option<&str>,
+    ) -> Result<()> {
         let _held = file_lock();
         let mut body = self
             .load_lock(pepper)?
             .ok_or(Error::Malformed("app lock is off"))?;
         check_policy(&policy, body.secret.is_some())?;
+        if policy.looser_than(&body.policy)
+            && let Some((_, slot)) = &body.secret
+            && !slot.matches(current.unwrap_or(""))?
+        {
+            return Err(Error::WrongPin);
+        }
         body.policy = policy;
         self.save_lock(pepper, &body)
     }
@@ -1090,7 +1123,7 @@ mod tests {
             erase_after_failures: true,
             ..LockPolicy::DEFAULT
         };
-        h.set_lock_policy(Some(PEPPER), policy).unwrap();
+        h.set_lock_policy(Some(PEPPER), policy, None).unwrap();
         for i in 1..ERASE_AFTER {
             let v = check(&h, "0000", now);
             let Verdict::Wrong { retry_at_ms } = v else {
@@ -1116,7 +1149,7 @@ mod tests {
         );
         h.set_app_lock_with(Some(PEPPER), None, None, LockPolicy::DEFAULT, P)
             .unwrap();
-        assert!(h.set_lock_policy(Some(PEPPER), policy).is_err());
+        assert!(h.set_lock_policy(Some(PEPPER), policy, None).is_err());
     }
 
     #[test]
@@ -1175,6 +1208,59 @@ mod tests {
     }
 
     #[test]
+    fn loosening_the_policy_needs_the_current_secret() {
+        let (_t, h) = home();
+        h.set_app_lock_with(
+            Some(PEPPER),
+            None,
+            Some((PIN, SecretKind::Digits)),
+            LockPolicy::DEFAULT,
+            P,
+        )
+        .unwrap();
+        let base = h.app_lock(Some(PEPPER)).unwrap().unwrap().policy;
+        let tighter = LockPolicy {
+            biometric: false,
+            away_secs: 0,
+            idle_secs: Some(60),
+            erase_after_failures: true,
+        };
+        assert!(!tighter.looser_than(&base));
+        // Tightening needs nothing.
+        h.set_lock_policy(Some(PEPPER), tighter, None).unwrap();
+        for looser in [
+            LockPolicy {
+                away_secs: 3600,
+                ..tighter
+            },
+            LockPolicy {
+                idle_secs: None,
+                ..tighter
+            },
+            LockPolicy {
+                biometric: true,
+                ..tighter
+            },
+            LockPolicy {
+                erase_after_failures: false,
+                ..tighter
+            },
+        ] {
+            assert!(looser.looser_than(&tighter));
+            assert!(matches!(
+                h.set_lock_policy(Some(PEPPER), looser, None),
+                Err(Error::WrongPin)
+            ));
+            assert!(matches!(
+                h.set_lock_policy(Some(PEPPER), looser, Some("0000")),
+                Err(Error::WrongPin)
+            ));
+            h.set_lock_policy(Some(PEPPER), looser, Some(PIN)).unwrap();
+            h.set_lock_policy(Some(PEPPER), tighter, None).unwrap();
+        }
+    }
+
+    #[test]
     fn device_lock_needs_biometrics() {
         let (_t, h) = home();
         let off = LockPolicy {
@@ -1187,7 +1273,7 @@ mod tests {
         );
         h.set_app_lock_with(Some(PEPPER), None, None, LockPolicy::DEFAULT, P)
             .unwrap();
-        assert!(h.set_lock_policy(Some(PEPPER), off).is_err());
+        assert!(h.set_lock_policy(Some(PEPPER), off, None).is_err());
         // With a PIN, biometrics can go.
         h.set_app_lock_with(Some(PEPPER), None, Some((PIN, SecretKind::Digits)), off, P)
             .unwrap();

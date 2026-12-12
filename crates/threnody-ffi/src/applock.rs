@@ -190,9 +190,11 @@ pub fn set_app_lock(
         .map_err(lock_error)
 }
 
-/// Changes only when the app locks and whether biometrics unlock it. In
-/// device-lock mode the app must run the device's own authentication
-/// before loosening it: this can't check that.
+/// Changes only when the app locks and whether biometrics unlock it. With
+/// a PIN or passphrase, loosening it (later, biometrics on, no erasing)
+/// needs that secret as `current` (`WrongPin` otherwise). In device-lock
+/// mode the app must run the device's own authentication before loosening
+/// it: this can't check that.
 #[uniffi::export]
 pub fn set_lock_policy(
     home: String,
@@ -201,11 +203,13 @@ pub fn set_lock_policy(
     away_secs: u32,
     idle_secs: Option<u32>,
     erase_after_failures: bool,
+    current: Option<String>,
 ) -> Result<()> {
     Home::new(home)
         .set_lock_policy(
             pepper_of(&pepper),
             policy(biometric, away_secs, idle_secs, erase_after_failures),
+            current.as_deref(),
         )
         .map_err(lock_error)
 }
@@ -484,7 +488,16 @@ mod tests {
             false,
         )
         .unwrap();
-        set_lock_policy(home.clone(), pepper.clone(), false, 60, None, true).unwrap();
+        set_lock_policy(
+            home.clone(),
+            pepper.clone(),
+            false,
+            60,
+            None,
+            true,
+            Some("long secret".into()),
+        )
+        .unwrap();
         set_duress_pin(
             home.clone(),
             pepper.clone(),

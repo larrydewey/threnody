@@ -185,6 +185,20 @@ impl Node {
         Ok(())
     }
 
+    /// Whether `peer` takes part in a call we're in: the group call we
+    /// joined, or our one-to-one call once answered. Its media then isn't
+    /// held to a stranger's pace (see `pace`).
+    pub(crate) fn in_call_with(&self, peer: &PublicIdentity) -> bool {
+        let group = lock(&self.shared.group_calls)
+            .current
+            .as_ref()
+            .is_some_and(|c| c.info.joined && c.is_participant(peer));
+        group
+            || self
+                .call()
+                .is_some_and(|c| c.peer == *peer && c.phase == crate::call::Phase::Active)
+    }
+
     /// Whether any call, one-to-one or group, rings or runs here.
     pub(crate) fn in_group_call(&self) -> bool {
         lock(&self.shared.group_calls)

@@ -1210,7 +1210,12 @@ impl Node {
             // A text already here (from its sender too) doesn't show
             // again. One that couldn't be stored still shows: a sealed
             // copy can't be asked for again.
-            if self.record_incoming(&from, &msg, true) == Recorded::Duplicate {
+            // Nor does a request past what one keeps, or one arriving
+            // while requests come too fast.
+            if matches!(
+                self.record_incoming(&from, &msg, true),
+                Recorded::Duplicate | Recorded::Dropped | Recorded::Later
+            ) {
                 return;
             }
             // It came through a mailbox, so its sender (very likely
