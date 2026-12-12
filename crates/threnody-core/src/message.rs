@@ -22,6 +22,13 @@ pub const PAD_STEP_MAX: usize = 64 * 1024;
 /// cells and short messages on such a link are then one size, so an
 /// observer can't tell ticks that carry circuit traffic from idle ones.
 pub const PAD_LINK: usize = 4096;
+/// Padded plaintext of every frame a session inside a relay or onion
+/// circuit sends (call media aside, and anything larger). With the
+/// ratchet header (2,415 bytes) and the relay's wrapping it makes a link
+/// frame of the 8 KiB bucket, the smallest that holds a text of about
+/// 4 KB: so on every hop texts up to that size, cover and control
+/// messages are one size.
+pub const PAD_CIRCUIT: usize = 5632;
 /// Largest file a single message may carry.
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 /// `File` flag (key 6): the sender marked it sensitive.

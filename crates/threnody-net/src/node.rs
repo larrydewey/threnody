@@ -13,7 +13,7 @@ use threnody_core::crypto::aead::Suite;
 use threnody_core::discovery::DISCOVERY_CONTEXT;
 use threnody_core::message::{
     FEATURE_ACKS, FEATURE_OBSERVED, FEATURE_PATHS, FEATURE_PUSH, FEATURE_TIMED_PROBES, FEATURES,
-    MAX_ACK_IDS, PAD_LINK,
+    MAX_ACK_IDS, PAD_CIRCUIT, PAD_LINK,
 };
 use threnody_core::prekey::{BundleBook, PrekeyBundle, PrekeyStore};
 use threnody_core::store::{Contacts, Home};
@@ -645,6 +645,9 @@ pub(crate) struct Shared {
     pub(crate) delivery: Mutex<Delivery>,
     /// What each peer's latest `Hello` said it supports.
     pub(crate) peer_features: Mutex<HashMap<PublicIdentity, u64>>,
+    /// When a session on a link last handed each peer our prekeys
+    /// (circuit sessions then leave them out, see `run_session`).
+    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, std::time::Instant>>,
     /// Delivery and read receipts waiting for their devices, and the
     /// read-receipt switch (see `receipts`).
     pub(crate) receipts: Mutex<crate::receipts::Outbox>,
@@ -1079,6 +1082,7 @@ impl Node {
             lists: Mutex::new(lists),
             schedule: crate::schedule::ScheduleState::new(schedule),
             peer_features: Mutex::new(HashMap::new()),
+            prekeys_given: Mutex::new(HashMap::new()),
             receipts: Mutex::new(receipts),
             receipt_delay: Mutex::new((
                 crate::receipts::MIN_DELAY_MS,
@@ -2459,6 +2463,8 @@ where
     let mut heartbeat = make_heartbeat(beat, true);
     let mut discovery_keyed = false;
     let mut prekeys_sent = false;
+    // When a circuit session hands over its prekeys (see below).
+    let mut prekeys_at: Option<tokio::time::Instant> = None;
     let mut push_sent = false;
     // Our account chain (and, for own devices, our contacts), then anything
     // mailboxes held for this peer.
@@ -2531,10 +2537,23 @@ where
                 }
                 paths_sent = true;
             }
-            // Hand a mutually approved peer fresh prekeys once per session.
+            // Hand a mutually approved peer fresh prekeys once per session:
+            // on a link at once. Inside a circuit, whose frames are all one
+            // size, the bundles (larger than that) don't go at the start,
+            // and not at all if a link handed them over lately; otherwise
+            // at a random time a few minutes in.
             if !prekeys_sent && shared.mutual(&peer) {
-                pending.extend(node.prekeys_for(&peer));
                 prekeys_sent = true;
+                if !inner {
+                    pending.extend(node.prekeys_for(&peer));
+                    lock(&shared.prekeys_given).insert(peer, std::time::Instant::now());
+                } else if !lock(&shared.prekeys_given)
+                    .get(&peer)
+                    .is_some_and(|t| t.elapsed() < PREKEYS_GIVEN_FOR)
+                {
+                    let wait = 60 + u64::from_le_bytes(threnody_core::crypto::random_bytes::<8>()) % 540;
+                    prekeys_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait));
+                }
             }
             // Where to wake us, once per session (Appendix R).
             if !push_sent
@@ -2582,7 +2601,7 @@ where
                     )
                 ) {
                     if let Some(m) = pending.pop_front() {
-                        write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                     }
                 }
             }
@@ -2597,7 +2616,7 @@ where
                 let mut waiting = VecDeque::new();
                 while let Some(m) = pending.pop_front() {
                     match ready(node, &peer, m, peer_acks) {
-                        Ok(Some(m)) => write_frame(&mut wr, &seal_link(&mut chan, &m, unpaced)?).await?,
+                        Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, unpaced)?).await?,
                         Ok(None) => {}
                         Err(m) => waiting.push_back(m),
                     }
@@ -2637,10 +2656,21 @@ where
                         "lease expired (peer silent)",
                     )));
                 }
+                () = async {
+                    match prekeys_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    prekeys_at = None;
+                    if shared.mutual(&peer) {
+                        pending.extend(node.prekeys_for(&peer));
+                    }
+                }
                 _ = heartbeat.tick(), if ticker.is_none() && paths_sent => {
                     // No cover traffic: an empty frame keeps the peer's lease.
                     if chan.can_send() && pending.is_empty() {
-                        write_frame(&mut wr, &chan.seal(&AppMessage::Cover)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &AppMessage::Cover, false)?).await?;
                     }
                 }
                 frame = inbox.recv() => {
@@ -2682,7 +2712,7 @@ where
                             && !shared.pace_messages.load(Ordering::Relaxed)
                         {
                             while let Some(m) = next_personal(node, &peer, &mut pending, peer_acks) {
-                                write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                             }
                         }
                         // Receipts waiting for it, by what it says it takes
@@ -2791,6 +2821,7 @@ where
                                     took_offer = false;
                                     discovery_keyed = false;
                                     prekeys_sent = false;
+                                    prekeys_at = None;
                                     push_sent = false;
                                     node.forget_push(&peer);
                                     let mut contacts = lock(&shared.contacts);
@@ -2947,7 +2978,7 @@ where
                     // shows anyway), and a call can't wait for ticks.
                     Some(m) if ticker.is_some() && chan.can_send() && urgent(&m) => {
                         match ready(node, &peer, m, peer_acks) {
-                            Ok(Some(m)) => write_frame(&mut wr, &chan.seal(&m)?).await?,
+                            Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, false)?).await?,
                             Ok(None) => {}
                             Err(m) => pending.push_back(m),
                         }
@@ -2963,7 +2994,7 @@ where
                             && !pending.iter().any(personal) =>
                     {
                         match ready(node, &peer, m, peer_acks) {
-                            Ok(Some(m)) => write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?,
+                            Ok(Some(m)) => write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?,
                             Ok(None) => {}
                             Err(m) => pending.push_back(m),
                         }
@@ -2978,7 +3009,7 @@ where
                         let revoked = !lock(&shared.contacts).get(&peer).is_some_and(|c| c.local_approved);
                         if revoked && chan.can_send() {
                             for m in pending.iter().filter(|m| matches!(m, AppMessage::Approval { approved: false })) {
-                                let sealed = seal_link(&mut chan, m, ticker.is_some())?;
+                                let sealed = seal_frame(inner, &mut chan, m, ticker.is_some())?;
                                 let _ = tokio::time::timeout(LAST_WORDS, write_frame(&mut wr, &sealed)).await;
                             }
                             // Close gently, reading until the peer closes too:
@@ -3010,7 +3041,7 @@ where
                             if let Some(m) = node.paths_message(inner) {
                                 // Padded if either rate paces the link.
                                 let paced = ticker.is_some() || rate.borrow().is_some_and(|_| !inner);
-                                write_frame(&mut wr, &seal_link(&mut chan, &m, paced)?).await?;
+                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
                             }
                         } else {
                             paths_sent = false;
@@ -3049,7 +3080,7 @@ where
                                 Err(w) => pending.push_back(w),
                             }
                         }
-                        write_frame(&mut wr, &seal_link(&mut chan, &m, true)?).await?;
+                        write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
                     }
                 }
             }
@@ -3083,6 +3114,26 @@ fn unack(pending: &mut VecDeque<AppMessage>, id: u64) {
 /// onion cell's, so ticks carrying cells, messages or cover look the same
 /// (Appendix C, *Padding*). Urgent messages (calls, tunnel packets) are
 /// sealed plainly: they skip the ticks, so their size hides nothing.
+/// How long prekeys handed over on a link spare circuit sessions with
+/// the same peer from sending them: a signed prekey's rotation period.
+const PREKEYS_GIVEN_FOR: Duration = Duration::from_millis(threnody_core::prekey::SPK_ROTATE_MS);
+
+/// Seals `m` for a session: inside a relay or onion circuit (`inner`)
+/// every frame but call media and other urgent traffic pads to
+/// [`PAD_CIRCUIT`]; on a link as [`seal_link`] does.
+pub(crate) fn seal_frame(
+    inner: bool,
+    chan: &mut SecureChannel,
+    m: &AppMessage,
+    paced: bool,
+) -> Result<Vec<u8>> {
+    if inner && !urgent(m) {
+        Ok(chan.seal_padded(m, PAD_CIRCUIT)?)
+    } else {
+        seal_link(chan, m, paced)
+    }
+}
+
 pub(crate) fn seal_link(chan: &mut SecureChannel, m: &AppMessage, paced: bool) -> Result<Vec<u8>> {
     Ok(if paced {
         chan.seal_padded(m, PAD_LINK)?
