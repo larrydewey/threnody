@@ -648,6 +648,8 @@ pub(crate) struct Shared {
     /// When a session on a link last handed each peer our prekeys
     /// (circuit sessions then leave them out, see `run_session`).
     pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, std::time::Instant>>,
+    /// Tests only: loopback counts as local for admission.
+    pub(crate) loopback_local: std::sync::atomic::AtomicBool,
     /// Delivery and read receipts waiting for their devices, and the
     /// read-receipt switch (see `receipts`).
     pub(crate) receipts: Mutex<crate::receipts::Outbox>,
@@ -1083,6 +1085,7 @@ impl Node {
             schedule: crate::schedule::ScheduleState::new(schedule),
             peer_features: Mutex::new(HashMap::new()),
             prekeys_given: Mutex::new(HashMap::new()),
+            loopback_local: std::sync::atomic::AtomicBool::new(false),
             receipts: Mutex::new(receipts),
             receipt_delay: Mutex::new((
                 crate::receipts::MIN_DELAY_MS,
@@ -1453,12 +1456,51 @@ impl Node {
                 .map_err(|_| NetError::Timeout)??;
         // An anonymous link (Appendix P) announces itself before the handshake.
         if first == crate::anon::MAGIC {
+            // From a local address only while we answer anyone, or relay
+            // for strangers anyway.
+            if self.is_local(addr.ip()) && !self.discoverable() && !self.volunteering() {
+                return Err(NetError::Refused("not admitted".into()));
+            }
             return self.accept_anon(stream, addr).await;
         }
-        let chan = handshake::accept_first(&mut stream, &self.shared.identity, &first).await?;
+        let (hs1, claimed) = self.listener_admission(&mut stream, addr, first).await?;
+        let chan = handshake::accept_first(&mut stream, &self.shared.identity, &hs1).await?;
+        if claimed.is_some_and(|c| c != *chan.peer()) {
+            return Err(NetError::Refused("not the contact admitted".into()));
+        }
         let pass = self.admit(chan.peer(), Source::ip(addr.ip()))?;
         self.start_session(stream, chan, addr, false, Route::Direct(None), pass);
         Ok(())
+    }
+
+    /// On the listener, from a local address nothing that reveals who we
+    /// are goes out before the initiator has shown it is a mutually
+    /// approved contact (a listener admission frame, Appendix E), unless
+    /// we answer anyone right now (see `answers_unadmitted`). From other
+    /// addresses a plain HS1 is answered as ever. `first` is the first
+    /// frame read; returns HS1 and the contact an admission frame named.
+    pub(crate) async fn listener_admission<S>(
+        &self,
+        stream: &mut S,
+        addr: SocketAddr,
+        first: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<PublicIdentity>)>
+    where
+        S: AsyncRead + Unpin,
+    {
+        if threnody_core::discovery::is_admission(&first) {
+            let hs1 = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(stream))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            let who = self
+                .lan_admitted(&first, &hs1)
+                .ok_or_else(|| NetError::Refused("not admitted".into()))?;
+            return Ok((hs1, Some(who)));
+        }
+        if self.is_local(addr.ip()) && !self.answers_unadmitted() {
+            return Err(NetError::Refused("not admitted".into()));
+        }
+        Ok((first, None))
     }
 
     /// Dials `addr`, authenticates, and starts a session. With `expect`, the
@@ -1503,7 +1545,10 @@ impl Node {
     ) -> Result<PublicIdentity> {
         tune_tcp(&stream);
         let peer_addr = stream.peer_addr()?;
-        let chan = handshake::initiate(&mut stream, &self.shared.identity, expect).await?;
+        // A contact at a local address gets our admission frame first.
+        let admit = self.lan_admission_for(peer_addr, expect);
+        let chan =
+            handshake::initiate_admitted(&mut stream, &self.shared.identity, expect, admit).await?;
         let peer = *chan.peer();
         self.spawn_session(
             stream,
@@ -1586,7 +1631,7 @@ impl Node {
                         .ok_or_else(|| NetError::Refused("not admitted".into()))?,
                 );
                 Some(hs1)
-            } else if self.discoverable() || self.radio_legacy() {
+            } else if self.answers_unadmitted() {
                 Some(first)
             } else {
                 return Err(NetError::Refused("not admitted".into()));

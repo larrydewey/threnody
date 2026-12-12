@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use threnody_core::discovery::{
-    BLE_TAGS, admission, admitted, beacon, beacon_nonce, beacon_with, looks_like_beacon, recognise,
+    BLE_TAGS, admission, admitted, beacon, beacon_nonce, beacon_with, is_local_address,
+    lan_admission, lan_admitted, looks_like_beacon, recognise,
 };
 use threnody_core::message::FEATURE_ADMIT;
 use threnody_core::{PublicIdentity, now_ms};
@@ -176,17 +177,80 @@ impl Node {
             duration.map(|d| Instant::now() + d);
     }
 
-    /// Whether the Bluetooth listener answers anyone right now.
+    /// Whether the Bluetooth listener, and the listener for connections
+    /// from local addresses, answer anyone right now.
     pub fn discoverable(&self) -> bool {
         crate::node::lock(&self.shared.ble)
             .discoverable_until
             .is_some_and(|t| Instant::now() < t)
     }
 
+    /// Whether a connection without an admission frame gets an answer:
+    /// while discoverable, while a link code for a new device of ours is
+    /// out, or while a contact may still dial without one.
+    pub(crate) fn answers_unadmitted(&self) -> bool {
+        self.discoverable() || self.link_code_out() || self.admission_legacy()
+    }
+
+    /// Whether connections from `ip` count as local for admission (see
+    /// `threnody_core::discovery::is_local_address`).
+    pub(crate) fn is_local(&self, ip: std::net::IpAddr) -> bool {
+        is_local_address(ip)
+            || (ip.to_canonical().is_loopback()
+                && self
+                    .shared
+                    .loopback_local
+                    .load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Tests only: count loopback addresses as local for admission.
+    #[doc(hidden)]
+    pub fn treat_loopback_as_local(&self, on: bool) {
+        self.shared
+            .loopback_local
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The admission frame maker for dialing `peer`, a contact that takes
+    /// one, at the local address `addr`.
+    pub(crate) fn lan_admission_for(
+        &self,
+        addr: std::net::SocketAddr,
+        expect: Option<threnody_core::Fingerprint>,
+    ) -> Option<impl FnOnce(&[u8]) -> Vec<u8> + use<>> {
+        if !self.is_local(addr.ip()) {
+            return None;
+        }
+        let fp = expect?;
+        let (peer, key) = self
+            .contacts()
+            .iter()
+            .find(|c| c.mutually_approved() && c.key.fingerprint() == fp)
+            .and_then(|c| Some((c.key, c.discovery_key?)))?;
+        if !self.known_to_support(&peer, FEATURE_ADMIT) {
+            return None;
+        }
+        Some(move |hs1: &[u8]| lan_admission(&key, &peer, now_ms() / 1000, hs1))
+    }
+
+    /// Checks a listener admission frame for `hs1` against our contacts'
+    /// keys: the contact it shows the initiator to be.
+    pub(crate) fn lan_admitted(&self, frame: &[u8], hs1: &[u8]) -> Option<PublicIdentity> {
+        let keys = self.mutual_recognition_keys();
+        lan_admitted(
+            frame,
+            hs1,
+            &self.identity(),
+            now_ms() / 1000,
+            keys.iter().map(|(p, k)| (p, k)),
+        )
+    }
+
     /// Whether some mutually approved contact isn't known to send an
-    /// admission frame (an older version): the radio listener then also
-    /// answers connections without one, as before.
-    pub(crate) fn radio_legacy(&self) -> bool {
+    /// admission frame (an older version): the radio listener, and the
+    /// listener for local addresses, then also answer connections without
+    /// one, as before.
+    pub(crate) fn admission_legacy(&self) -> bool {
         self.contacts()
             .iter()
             .filter(|c| c.mutually_approved() && !c.blocked)
@@ -383,7 +447,7 @@ mod tests {
             tunnel_port: None,
         })
         .unwrap();
-        assert!(!node.radio_legacy());
+        assert!(!node.admission_legacy());
         let peer = threnody_core::Identity::generate().public();
         let set = |features: u64| {
             let mut contacts = lock(&node.shared.contacts);
@@ -395,9 +459,9 @@ mod tests {
         };
         // A contact that said it sends admission frames.
         set(threnody_core::message::FEATURES);
-        assert!(!node.radio_legacy());
+        assert!(!node.admission_legacy());
         // One on an older version (or never heard from since).
         set(threnody_core::message::FEATURES & !FEATURE_ADMIT);
-        assert!(node.radio_legacy());
+        assert!(node.admission_legacy());
     }
 }

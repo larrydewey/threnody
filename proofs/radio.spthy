@@ -3,8 +3,9 @@ begin
 
 /*
  * Symbolic model of admission on Bluetooth links (docs/appendix-k-bluetooth.md,
- * *Admission*): a responder answers, and so reveals who it is, only an
- * initiator that shows it holds a discovery key the two share.
+ * *Admission*) and on the listener for local addresses: a responder
+ * answers, and so reveals who it is, only an initiator that shows it holds
+ * a discovery key the two share.
  *
  * - A device's identity is a fresh name `id`, never sent in the clear. In
  *   the code it is the long-term key that HS2 carries encrypted; here HS2
@@ -18,6 +19,11 @@ begin
  *   is h(d, responder id, nonce, h(HS1)); HS1 is the initiator's
  *   ephemeral public key. Nonce lifetimes (10 minutes) are not modelled:
  *   a responder takes any nonce it ever sent.
+ * - The listener's admission for connections from local addresses
+ *   (docs/appendix-e-discovery.md, *Admission on the listener*) is the
+ *   same with a public time epoch in place of the beacon nonce and its own
+ *   label. The epoch window (current and previous) is not modelled: the
+ *   responder takes any epoch, which only gives the attacker more.
  * - A responder that is discoverable, or keeps answering plain HS1 for
  *   contacts on older versions, answers anyone (`Open`).
  */
@@ -59,6 +65,21 @@ rule Respond_Admitted:
   --[ Answer(R, X), AnswerTo(R, I, X) ]->
   [ Out(<Y, senc(<'hs2', iR>, h(X^~y))>) ]
 
+// A contact dialing a local address: the tag binds a time epoch.
+rule Initiate_Lan:
+  let X = 'g'^~e
+  in
+  [ !D(I, R, d), !Id(R, iR), Fr(~e) ]
+  --[ Admit(I, R, $epoch, X) ]->
+  [ Out(<h(<'lan', d, iR, $epoch, h(X)>), X>), Wait(I, R, iR, ~e) ]
+
+rule Respond_Lan_Admitted:
+  let Y = 'g'^~y
+  in
+  [ !Id(R, iR), !D(R, I, d), In(<h(<'lan', d, iR, $epoch, h(X)>), X>), Fr(~y) ]
+  --[ Answer(R, X), AnswerTo(R, I, X) ]->
+  [ Out(<Y, senc(<'hs2', iR>, h(X^~y))>) ]
+
 // Discoverable (or with contacts on older versions): any HS1.
 rule Respond_Open:
   let Y = 'g'^~y
@@ -71,6 +92,14 @@ rule Initiator_Finish:
   [ Wait(I, R, iR, e), In(<Y, senc(<'hs2', iR>, h(Y^e))>) ]
   --[ Finished(I, R) ]->
   [ ]
+
+// A contact dialing a local address gets an answer too.
+lemma lan_admission_executable:
+  exists-trace
+  "Ex I R ep X #i #j. Admit(I, R, ep, X) @ #i & AnswerTo(R, I, X) @ #j
+     & not (Ex n #k. Beacon(R, n) @ #k)
+     & not (Ex #r. Open(R) @ #r)
+     & not (Ex A B #r. DLeaked(A, B) @ #r)"
 
 lemma admission_executable:
   exists-trace

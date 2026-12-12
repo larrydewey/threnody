@@ -10,7 +10,7 @@ This directory has these Tamarin models:
 - `credentials.spthy` models zero-knowledge credentials: blind issuance, receipts and selective disclosure ([Appendix O](../docs/appendix-o-credentials.md)).
 - `relay_tokens.spthy` models relay directories and relay tokens ([Appendix P](../docs/appendix-p-volunteer-relays.md)).
 - `meeting.spthy` models meeting places in the DHT for invite links and handles ([Appendix S](../docs/appendix-s-handles.md)).
-- `radio.spthy` models admission on Bluetooth links ([Appendix K](../docs/appendix-k-bluetooth.md)).
+- `radio.spthy` models admission on Bluetooth links and on the listener for local addresses ([Appendix K](../docs/appendix-k-bluetooth.md), [Appendix E](../docs/appendix-e-discovery.md)).
 
 Every lemma verifies automatically, in a few minutes in total:
 
@@ -162,16 +162,16 @@ Abstractions specific to this model:
 
 | Lemma | Property |
 |---|---|
-| `admission_executable` | A contact that heard a responder's beacon gets an answer and finishes. |
-| `radio_answers_only_contacts` | A responder that isn't discoverable (and has no contacts on older versions) answers an HS1 only if a contact it shares a discovery key with sent that HS1 with an admission tag, unless that key leaked. A replayed tag is answered only for its own HS1. |
-| `radio_identity_hidden` | Nobody learns a device's identity from its radio listener unless the device was discoverable, a discovery key it shares leaked, or its identity was made public some other way (an invite). |
+| `admission_executable`, `lan_admission_executable` | A contact that heard a responder's beacon gets an answer and finishes; so does a contact dialing a local address, with a tag bound to a time epoch. |
+| `radio_answers_only_contacts` | A responder (Bluetooth, or the listener to a local address) that isn't discoverable (and has no contacts on older versions) answers an HS1 only if a contact it shares a discovery key with sent that HS1 with an admission tag, unless that key leaked. A replayed tag is answered only for its own HS1. |
+| `radio_identity_hidden` | Nobody learns a device's identity from a listener that requires admission unless the device was discoverable, a discovery key it shares leaked, or its identity was made public some other way (an invite). |
 | `sanity_open_responder_reveals_identity` | A discoverable responder really does tell anyone who it is. |
 
 Abstractions specific to this model:
 
 - HS2 is abstracted to the responder's identity encrypted under a Diffie-Hellman key with the initiator's ephemeral key; signatures and HS3 are left out (`handshake.spthy` proves the handshake).
 - A device's identity is a secret name standing for its long-term key; its being public through invites or handles is the `IdLeaked` case.
-- Beacon nonces never expire in the model (the code keeps them 10 minutes), which only gives the attacker more.
+- Beacon nonces never expire in the model (the code keeps them 10 minutes), and the listener takes a tag for any epoch (the code: the current one and the one before), which only gives the attacker more. Which source addresses count as local is not modelled: the model is of a connection the listener treats as local.
 - Identity hiding is stated as secrecy of that name, not as observational equivalence.
 
 ## Abstractions and limits
