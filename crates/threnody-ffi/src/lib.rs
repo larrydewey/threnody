@@ -3177,6 +3177,12 @@ PersistentKeepalive = 25\n",
         self.node.create_link_code(addr).to_string()
     }
 
+    /// The app stopped showing its link code (its dialog closed): codes go
+    /// within two minutes.
+    pub fn close_link_codes(&self) {
+        self.node.close_link_codes();
+    }
+
     /// Joins the account of the device that showed `code`; returns the
     /// account fingerprint.
     pub fn link_with(&self, code: String) -> Result<String> {

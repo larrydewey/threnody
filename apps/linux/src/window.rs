@@ -3220,15 +3220,20 @@ impl App {
 
     fn link_device(self: &Rc<Self>) {
         match self.core.link_code() {
-            Ok(code) => ui::show_code(
-                &self.window,
-                "Link a new device",
-                "On the new device, choose “Join another device's account” and scan or paste this. \
-                 It works once. Only show it to your own devices.",
-                &code,
-                &format!("Account {}", self.core.main.account_fingerprint()),
-                true,
-            ),
+            Ok(code) => {
+                let d = ui::show_code_dialog(
+                    &self.window,
+                    "Link a new device",
+                    "On the new device, choose “Join another device's account” and scan or paste this. \
+                     It works once. Only show it to your own devices.",
+                    &code,
+                    &format!("Account {}", self.core.main.account_fingerprint()),
+                    true,
+                );
+                // Closed: the code goes soon after.
+                let node = self.core.main.clone();
+                d.connect_closed(move |_| node.close_link_codes());
+            }
             Err(e) => self.toast(&e),
         }
     }

@@ -117,6 +117,8 @@ struct LinkDeviceView: View {
             let port = store.listenAddr.split(separator: ":").last.map(String.init) ?? "7450"
             code = n.createLinkCode(addr: "\(ip):\(port)")
         }
+        // Closed: the code goes soon after.
+        .onDisappear { store.node?.closeLinkCodes() }
     }
 }
 

@@ -1724,6 +1724,8 @@ class MainActivity : Activity() {
             n.createLinkCode(addr),
             "Account ${n.accountFingerprint()}",
             secret = true,
+            // Closed rather than shared: the code goes soon after.
+            onDone = { Threading.background { n.closeLinkCodes() } },
         )
     }
 
@@ -1738,6 +1740,7 @@ class MainActivity : Activity() {
         footer: String,
         secret: Boolean = false,
         extraHelp: String? = null,
+        onDone: (() -> Unit)? = null,
     ): android.app.AlertDialog {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1786,8 +1789,10 @@ class MainActivity : Activity() {
                 }
                 getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
                 Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                onDone?.invoke()
             }
-            .setNegativeButton("Done", null)
+            .setNegativeButton("Done") { _, _ -> onDone?.invoke() }
+            .setOnCancelListener { onDone?.invoke() }
             .show()
     }
 

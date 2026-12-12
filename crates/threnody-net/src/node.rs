@@ -1655,7 +1655,9 @@ impl Node {
                         .ok_or_else(|| NetError::Refused("not admitted".into()))?,
                 );
                 Some(hs1)
-            } else if self.answers_unadmitted() {
+            } else if self.discoverable() || self.admission_legacy() {
+                // Not for a link code: a new device of ours joins over the
+                // network the code names, never over radio.
                 Some(first)
             } else {
                 return Err(NetError::Refused("not admitted".into()));

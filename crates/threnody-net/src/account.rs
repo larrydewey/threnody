@@ -39,6 +39,9 @@ use crate::node::{Event, Node, lock};
 
 /// How long a link code stays valid.
 pub const LINK_CODE_TTL: Duration = Duration::from_secs(600);
+/// How long link codes stay good after the app stops showing them (see
+/// [`Node::close_link_codes`]).
+pub const LINK_CLOSE_GRACE: Duration = Duration::from_secs(120);
 const LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -862,6 +865,23 @@ impl Node {
         st.codes.retain(|(_, t)| t.elapsed() < LINK_CODE_TTL);
         st.codes.push((code.clone(), Instant::now()));
         code
+    }
+
+    /// The app stopped showing its link codes: they go within
+    /// [`LINK_CLOSE_GRACE`] (enough for a device that just scanned one to
+    /// finish joining), and with them the local listener's answering
+    /// connections without admission for them.
+    pub fn close_link_codes(&self) {
+        let mut st = lock(&self.shared.linking);
+        let keep = LINK_CODE_TTL.saturating_sub(LINK_CLOSE_GRACE);
+        for (_, t) in &mut st.codes {
+            if t.elapsed() < keep
+                && let Some(later) = Instant::now().checked_sub(keep)
+            {
+                *t = later;
+            }
+        }
+        st.codes.retain(|(_, t)| t.elapsed() < LINK_CODE_TTL);
     }
 
     /// Whether a link code we issued is still out (see `Node::admit`).
