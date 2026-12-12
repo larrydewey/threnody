@@ -40,8 +40,31 @@ fn stored_bytes(e: &Entry) -> usize {
         + e.reactions.iter().map(|(_, r)| 40 + r.len()).sum::<usize>()
         + e.delivered_to.len() * 40
         + e.mentions.len() * 48
-        + e.card.as_ref().map_or(0, |_| 16 * 1024)
-        + e.poll.as_ref().map_or(0, |_| 16 * 1024)
+        + e.card
+            .as_ref()
+            .map_or(0, |c| 16 + c.encode().map_or(MAX_CARD_BYTES, |b| b.len()))
+        + e.poll.as_ref().map_or(0, |p| {
+            16 + p.options.iter().map(|o| 8 + o.len()).sum::<usize>()
+                + p.votes.iter().map(|(_, v)| 48 + 9 * v.len()).sum::<usize>()
+        })
+}
+
+/// What a card is counted as when it can't be encoded: more than the
+/// largest one takes.
+const MAX_CARD_BYTES: usize = 256 * 1024;
+
+/// Whether pruning for size keeps `e` while it can: a pinned message, or
+/// a file still on its way (sent and not yet delivered, or offered to us
+/// and not yet here).
+fn held(e: &Entry, pinned: &[u64]) -> bool {
+    pinned.contains(&e.message_id())
+        || e.file.as_ref().is_some_and(|f| {
+            if e.outgoing {
+                !e.delivered
+            } else {
+                f.location.is_none()
+            }
+        })
 }
 const VERSION: u64 = 1;
 
@@ -968,28 +991,55 @@ impl History {
             let extra = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..extra);
         }
-        let mut cut = false;
+        let cut = self.fit(MAX_STORED_BYTES);
+        cut || self.entries.len() != before
+    }
+
+    /// Keeps the entries within about `bound` bytes stored (see
+    /// [`stored_bytes`]): the oldest go first, those [`held`] only once
+    /// no other is left to go, the newest never. One entry alone past the
+    /// bound keeps the start of its text. Returns whether a text was cut.
+    fn fit(&mut self, bound: usize) -> bool {
         let mut total: usize = self.entries.iter().map(stored_bytes).sum();
-        if total > MAX_STORED_BYTES {
-            let mut drop = 0;
-            while total > MAX_STORED_BYTES && drop + 1 < self.entries.len() {
-                total -= stored_bytes(&self.entries[drop]);
-                drop += 1;
-            }
-            self.entries.drain(..drop);
-            if total > MAX_STORED_BYTES
-                && let Some(e) = self.entries.first_mut()
-            {
-                let keep = e.text.len().saturating_sub(total - MAX_STORED_BYTES);
-                let mut end = keep;
-                while !e.text.is_char_boundary(end) {
-                    end -= 1;
+        if total <= bound {
+            return false;
+        }
+        let newest = self.entries.len().saturating_sub(1);
+        let mut gone = vec![false; self.entries.len()];
+        for pass_held in [false, true] {
+            for (i, e) in self.entries.iter().enumerate().take(newest) {
+                if total <= bound {
+                    break;
                 }
-                e.text.truncate(end);
-                cut = true;
+                if !gone[i] && held(e, &self.pinned) == pass_held {
+                    total -= stored_bytes(e);
+                    gone[i] = true;
+                }
             }
         }
-        cut || self.entries.len() != before
+        let mut i = 0;
+        let dropped: Vec<Entry> = self
+            .entries
+            .extract_if(.., |_| {
+                i += 1;
+                gone[i - 1]
+            })
+            .collect();
+        self.forget_quotes(&dropped);
+        let ids: Vec<u64> = dropped.iter().map(Entry::message_id).collect();
+        self.pinned.retain(|p| !ids.contains(p));
+        if total > bound
+            && let Some(e) = self.entries.last_mut()
+        {
+            let keep = e.text.len().saturating_sub(total - bound);
+            let mut end = keep;
+            while !e.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            e.text.truncate(end);
+            return true;
+        }
+        false
     }
 
     /// Drops every disappearing entry, expired or not, and what quotes
@@ -1613,7 +1663,27 @@ impl Home {
     }
 
     pub fn save_history(&self, identity: &Identity, c: ConversationId, h: &History) -> Result<()> {
-        self.save_state(identity, &c.state_name(identity), &h.encode_stored(c)?)
+        let bytes = match h.encode_stored(c) {
+            Ok(b) => b,
+            // Larger than a file holds after all (the size estimate is
+            // only that): what goes is decided by the encoded size,
+            // halving the bound until it fits, so a save never fails for
+            // size and a message is never left unacknowledged for it.
+            Err(_) => {
+                let mut fitted = h.clone();
+                let mut bound = MAX_STORED_BYTES;
+                loop {
+                    bound /= 2;
+                    fitted.fit(bound);
+                    match fitted.encode_stored(c) {
+                        Ok(b) => break b,
+                        Err(e) if bound < 64 * 1024 => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        };
+        self.save_state(identity, &c.state_name(identity), &bytes)
     }
 
     /// `c`'s history as stored, if any, first moving it from its older
@@ -2520,6 +2590,75 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fitted to a bound, a conversation encodes within it whatever its
+    /// entries carry: the size estimate is never below the real one.
+    #[test]
+    fn the_size_estimate_covers_cards_and_polls() {
+        use crate::card::*;
+        let c = ConversationId::Peer([3; 32]);
+        let card = Card {
+            item: CardItem::Secret(SecretCard {
+                kind: SecretKind::default(),
+                title: "t".into(),
+                fields: (0..MAX_SECRET_FIELDS)
+                    .map(|f| SecretField {
+                        name: format!("f{f}"),
+                        value: "\u{10348}".repeat(MAX_CARD_VALUE),
+                        hidden: false,
+                    })
+                    .collect(),
+                source: String::new(),
+            }),
+            flags: 0,
+            expires_in_s: 0,
+        };
+        let mut poll = Poll::new((0..10).map(|i| format!("option {i}")).collect(), true).unwrap();
+        poll.votes = (0..2000u32)
+            .map(|v| {
+                let mut who = [0u8; 32];
+                who[..4].copy_from_slice(&v.to_le_bytes());
+                (who, (0..10).collect())
+            })
+            .collect();
+        let bound = 2 * 1024 * 1024;
+        let mut h = History::default();
+        for i in 0..60u64 {
+            let mut e = entry(i, "c", None);
+            if i % 2 == 0 {
+                e.card = Some(card.clone());
+            } else {
+                e.poll = Some(poll.clone());
+            }
+            h.entries.push(e);
+        }
+        assert!(h.encode_stored(c).unwrap().len() > bound);
+        h.fit(bound);
+        let encoded = h.encode_stored(c).unwrap().len();
+        assert!(encoded <= bound, "{encoded} bytes encoded, past {bound}");
+        assert_eq!(h.entries().last().unwrap().at_ms, 59);
+    }
+
+    /// Even when an estimate falls short, a save fits what it writes by
+    /// its encoded size and doesn't fail.
+    #[test]
+    fn a_save_fits_by_the_encoded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::store::Home::new(dir.path());
+        let id = home.create_identity(None).unwrap();
+        let c = ConversationId::Peer([3; 32]);
+        // Past what a file holds, as no prune would leave it.
+        let mut h = History::default();
+        let long = "x".repeat(4 * 1024 * 1024);
+        for i in 0..5u64 {
+            h.entries.push(entry(i, &long, None));
+        }
+        assert!(h.encode_stored(c).is_err());
+        home.save_history(&id, c, &h).unwrap();
+        let saved = home.load_history(&id, c, 0).unwrap();
+        assert!(!saved.entries().is_empty());
+        assert_eq!(saved.entries().last().unwrap().at_ms, 4);
+    }
 
     #[test]
     fn a_conversation_always_fits_its_file() {
