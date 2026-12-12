@@ -6,7 +6,10 @@
 //! bytes: each session is one bidirectional stream running the Threnody
 //! handshake and ratchet, exactly as over TCP. TLS is a wrapper with a
 //! throwaway certificate that nobody checks; the handshake inside
-//! authenticates both identities.
+//! authenticates both identities. The certificate and its key are fresh
+//! for every connection, and no address-validation tokens are kept or
+//! handed out, so nothing at the TLS or QUIC layer is the same from one
+//! connection to the next.
 //!
 //! The socket also carries datagrams that aren't QUIC: hole-punching probes
 //! and DHT pings (for our outside address). [`Demux`] takes those out
@@ -241,6 +244,32 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
+/// A fresh self-signed certificate and key for every TLS handshake, so
+/// the certificate a node shows can't link its connections to each other.
+#[derive(Debug)]
+struct FreshCertificate(Arc<CryptoProvider>);
+
+impl FreshCertificate {
+    fn generate(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let cert = rcgen::generate_simple_self_signed(vec!["threnody".to_owned()]).ok()?;
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let signer = self.0.key_provider.load_private_key(key.into()).ok()?;
+        Some(Arc::new(rustls::sign::CertifiedKey::new(
+            vec![cert.cert.der().clone()],
+            signer,
+        )))
+    }
+}
+
+impl rustls::server::ResolvesServerCert for FreshCertificate {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.generate()
+    }
+}
+
 fn tls_error(e: impl std::fmt::Display) -> NetError {
     NetError::Io(io::Error::other(format!("QUIC setup: {e}")))
 }
@@ -270,15 +299,19 @@ fn configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig)> {
     // rather than aws-lc-rs and the C build it needs on every platform.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert =
-        rcgen::generate_simple_self_signed(vec!["threnody".to_owned()]).map_err(tls_error)?;
-    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let fresh = FreshCertificate(provider.clone());
+    // Fails here, at setup, rather than on every connection.
+    fresh
+        .generate()
+        .ok_or_else(|| tls_error("no certificate"))?;
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert.der().clone()], key.into())
-        .map_err(tls_error)?;
+        .with_cert_resolver(Arc::new(fresh));
+    // No session tickets or resumption either: each connection stands alone.
+    server.send_tls13_tickets = 0;
+    server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     server.alpn_protocols = vec![ALPN.to_vec()];
     let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -287,14 +320,21 @@ fn configs() -> Result<(quinn::ServerConfig, quinn::ClientConfig)> {
         .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
         .with_no_client_auth();
     client.alpn_protocols = vec![ALPN.to_vec()];
+    client.resumption = rustls::client::Resumption::disabled();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(tls_error)?,
     ));
     server.transport_config(transport());
+    // No NEW_TOKEN frames: a token would let a later connection be tied
+    // to this one. Retry (see `admit`) still validates addresses.
+    let mut tokens = quinn::ValidationTokenConfig::default();
+    tokens.sent(0);
+    server.validation_token_config(tokens);
     let mut client = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(tls_error)?,
     ));
     client.transport_config(transport());
+    client.token_store(Arc::new(quinn::NoneTokenStore));
     Ok((server, client))
 }
 
