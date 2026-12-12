@@ -783,8 +783,10 @@ object Threnody {
 
     /**
      * Debug builds only: test commands over adb, so tests don't need the
-     * screen. `adb shell am broadcast -a org.threnody.app.DEBUG --es cmd
-     * "keepalive 60"` (or "warm on", "warm off", "warm auto").
+     * screen. With adb as root (`adb root`, on an emulator or a userdebug
+     * build): `adb shell am broadcast -p org.threnody.app -a
+     * org.threnody.app.DEBUG --es cmd "keepalive 60"` (or "warm on",
+     * "warm off", "warm auto").
      */
     private fun debugHooks(ctx: Context, node: ThrenodyNode) {
         val receiver = object : android.content.BroadcastReceiver() {
@@ -802,12 +804,12 @@ object Threnody {
             }
         }
         val filter = android.content.IntentFilter("org.threnody.app.DEBUG")
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            ctx.registerReceiver(receiver, filter)
-        }
+        // Not exported: only this app's own UID (and the system or root)
+        // can send these; on Android before 13 ContextCompat guards it with
+        // a signature permission of the app's own.
+        androidx.core.content.ContextCompat.registerReceiver(
+            ctx, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     /**
