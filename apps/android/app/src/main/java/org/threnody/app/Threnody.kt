@@ -82,7 +82,7 @@ object Threnody {
         if (debuggable) debugHooks(ctx.applicationContext, it)
         // Settings before listening: listening starts internet
         // reachability, which mustn't join the DHT, even briefly, when off.
-        applyPrivacyTo(ctx, it)
+        applyPrivacyTo(ctx, it, null)
         // Files too large for one message, sent and downloaded in pieces;
         // before listening, so every session says this device takes them.
         // Only the main identity: it seals what it downloads.
@@ -155,7 +155,7 @@ object Threnody {
     private fun openPersona(ctx: Context, rec: PersonaRecord): ThrenodyNode {
         personaNodes[rec.id]?.let { return it }
         val n = ThrenodyNode.open(rec.home, KeyVault.passphrase(ctx, rec.home), null)
-        applyPrivacyTo(ctx, n)
+        applyPrivacyTo(ctx, n, rec.id)
         // Settings applied: its scheduled messages may go out now.
         n.startScheduledSending()
         // The port older versions listened on.
@@ -184,6 +184,8 @@ object Threnody {
     fun burnPersona(ctx: Context, id: String) {
         val main = start(ctx)
         personaNodes.remove(id)?.shutdown()
+        coverSwitch.remove(id)?.cancel(false)
+        coverMetered.remove(id)
         main.burnPersona(id)
         forgetPersona(ctx, id)
         refreshLabels(main)
@@ -231,10 +233,53 @@ object Threnody {
     /** Applies the privacy settings (all on unless turned off) to the node. */
     fun applyPrivacy(ctx: Context) {
         instance?.let {
-            applyPrivacyTo(ctx, it)
+            applyPrivacyTo(ctx, it, null)
             applyAnchor(ctx, it)
         }
-        for (n in personaNodes.values) applyPrivacyTo(ctx, n)
+        for ((id, n) in personaNodes) applyPrivacyTo(ctx, n, id)
+    }
+
+    /** The main identity's key in [coverMetered] and [coverSwitch]. */
+    private const val MAIN_ID = ""
+
+    /**
+     * Each identity's network meteredness, as its cover rate follows it
+     * (by persona id, [MAIN_ID] for the main identity); absent, it follows
+     * [Privacy.metered]. A change reaches each identity after a delay of
+     * its own ([checkMetered]).
+     */
+    private val coverMetered = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** Each identity's pending cover-rate switch after a metered change. */
+    private val coverSwitch = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
+    private val coverRng = java.security.SecureRandom()
+
+    /**
+     * The cover interval for the main identity (`persona` null) or an
+     * anonymous one. Only the main identity's follows the screen and calls.
+     */
+    private fun coverMs(ctx: Context, persona: String?): UInt? =
+        Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered, followScreen = persona == null)
+
+    /**
+     * Moves one identity (by persona id, or [MAIN_ID]) to the cover rate
+     * for [metered] after a random 1 to 10 minutes, replacing any switch
+     * still pending for it.
+     */
+    private fun switchCoverLater(ctx: Context, id: String, metered: Boolean) {
+        val delayS = 60L + coverRng.nextInt(9 * 60 + 1)
+        coverSwitch.remove(id)?.cancel(false)
+        coverSwitch[id] = Threading.scheduleOnce(delayS, TimeUnit.SECONDS) {
+            // A later change has its own switch.
+            if (Privacy.metered != metered) return@scheduleOnce
+            coverMetered[id] = metered
+            val persona = id.takeIf { it != MAIN_ID }
+            val node = if (persona == null) instance else personaNodes[persona]
+            try {
+                node?.setCoverTraffic(coverMs(ctx, persona))
+            } catch (e: Exception) {
+                say("! cover traffic: ${e.message}")
+            }
+        }
     }
 
     /** The always-on relay, on the main identity only: a persona's address stays its own. */
@@ -249,8 +294,8 @@ object Threnody {
         }
     }
 
-    private fun applyPrivacyTo(ctx: Context, node: ThrenodyNode) {
-        node.setCoverTraffic(Privacy.coverMs(ctx))
+    private fun applyPrivacyTo(ctx: Context, node: ThrenodyNode, persona: String?) {
+        node.setCoverTraffic(coverMs(ctx, persona))
         node.setPaceMessages(Privacy.paceMessages(ctx))
         node.setOnionFirst(Privacy.onionFirst(ctx))
         node.setDefaultDisappearing(Privacy.defaultTimer(ctx))
@@ -563,17 +608,29 @@ object Threnody {
         })
     }
 
+    /** Whether the network's meteredness has been read since the start. */
+    @Volatile private var meteredKnown = false
+
     /**
      * Cover traffic stays on; on metered data it runs slower. Read from the
      * physical network: a VPN never says it is unmetered.
      */
     private fun checkMetered(ctx: Context, caps: NetworkCapabilities) {
         val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        if (metered != Privacy.metered) {
-            Privacy.metered = metered
-            applyPrivacy(ctx)
-            say("* ${if (metered) "metered" else "unmetered"} network: cover traffic every ${Privacy.coverMs(ctx) ?: "—"} ms")
-        }
+        // The first reading applies at once, to every identity.
+        val first = !meteredKnown
+        meteredKnown = true
+        if (metered == Privacy.metered) return
+        // Later ones reach each identity's cover rate after a delay of its
+        // own, so identities don't change rate together; until
+        // then each keeps the rate it has.
+        val ids = listOf(MAIN_ID) + personaNodes.keys
+        if (!first) for (id in ids) coverMetered.putIfAbsent(id, Privacy.metered)
+        Privacy.metered = metered
+        applyPrivacy(ctx)
+        if (!first) for (id in ids) switchCoverLater(ctx, id, metered)
+        say("* ${if (metered) "metered" else "unmetered"} network: cover traffic every " +
+            "${Privacy.coverMs(ctx) ?: "—"} ms" + if (first) "" else " within 10 minutes")
     }
 
     /**
@@ -588,7 +645,7 @@ object Threnody {
             Privacy.screenOff = off
             applyPrivacy(ctx)
             Bluetooth.screen(off)
-            say("* screen ${if (off) "off" else "on"}: cover traffic every ${Privacy.coverMs(ctx) ?: "—"} ms")
+            say("* screen ${if (off) "off" else "on"}: cover traffic every ${coverMs(ctx, null) ?: "—"} ms")
         }
         apply(pm?.isInteractive == false)
         val filter = android.content.IntentFilter().apply {
