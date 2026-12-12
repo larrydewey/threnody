@@ -2017,19 +2017,9 @@ impl Groups {
         }
         match wire {
             GroupWire::KeyPackageRequest { group, name } => {
-                // For a group we're in, an owner device's request for our
-                // key package is a re-add to bring us back in step: not
-                // taken while we haven't asked for one. Otherwise a signed
-                // request a member once got from us could have us removed
-                // and re-added later, in step. (Anyone else's, a successor's
-                // claim say, still needs consent; see the node.)
-                if let Some(g) = self.groups.get(&group)
-                    && let Some(roster) = g.roster()?
-                    && roster.owners.contains(&from)
-                    && !self.out_of_step(&group)
-                {
-                    return Ok(Output::default());
-                }
+                // For a group we're in, this is a re-add: the node takes it
+                // without asking only as the repair we asked for (see
+                // `out_of_step`), and asks the user otherwise.
                 Ok(Output {
                     send: vec![],
                     events: vec![GroupEvent::InviteRequested {

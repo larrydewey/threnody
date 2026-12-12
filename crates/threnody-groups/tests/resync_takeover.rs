@@ -15,6 +15,8 @@ struct Net {
     nodes: HashMap<PublicIdentity, Groups>,
     events: HashMap<PublicIdentity, Vec<GroupEvent>>,
     offline: Vec<PublicIdentity>,
+    /// Invitations left to the user: (who, group, from whom).
+    prompts: Vec<(PublicIdentity, GroupId, PublicIdentity)>,
 }
 
 impl Net {
@@ -22,6 +24,7 @@ impl Net {
         Self {
             nodes: ids.iter().map(|i| (i.public(), Groups::new(i))).collect(),
             events: HashMap::new(),
+            prompts: Vec::new(),
             offline: Vec::new(),
         }
     }
@@ -47,11 +50,25 @@ impl Net {
         };
         for e in &res.events {
             if let GroupEvent::InviteRequested { group, peer, .. } = e {
-                let reply = self.node(&o.to).accept_invite(group, *peer).unwrap();
-                self.deliver(o.to, reply);
+                if self.takes(&o.to, group, peer) {
+                    let reply = self.node(&o.to).accept_invite(group, *peer).unwrap();
+                    self.deliver(o.to, reply);
+                } else {
+                    self.prompts.push((o.to, *group, *peer));
+                }
             }
         }
         self.deliver(o.to, res);
+    }
+
+    /// What a node does with an invitation: takes it without asking for
+    /// a group it isn't in, or as the repair it asked for (out of step,
+    /// from an owner device); otherwise it is the user's to accept, and
+    /// stays a prompt here.
+    fn takes(&mut self, at: &PublicIdentity, group: &GroupId, peer: &PublicIdentity) -> bool {
+        let n = self.node(at);
+        n.epoch_state(group).is_none()
+            || (n.out_of_step(group) && n.roster(group).is_ok_and(|r| r.owners.contains(peer)))
     }
 
     fn take(&mut self, id: &PublicIdentity) -> Vec<GroupEvent> {
@@ -314,5 +331,35 @@ fn a_repair_survives_a_late_request() {
         net.node(&c).epoch_state(&g),
         net.node(&a2).epoch_state(&g),
         "c wasn't repaired"
+    );
+}
+
+/// A device removed while offline (it missed its removal and still holds
+/// the group) can be invited again: the invitation is the user's to accept.
+#[test]
+fn a_device_removed_while_offline_can_be_invited_again() {
+    let ids = people(4);
+    let (mut net, p, g) = team(&ids);
+    let (a, b, c) = (p[0], p[1], p[2]);
+    let out = net.node(&a).promote(&g, b).unwrap();
+    net.deliver(a, out);
+    net.offline.push(c);
+    let out = net.node(&a).remove(&g, &c).unwrap();
+    net.deliver(a, out);
+    net.offline.clear();
+    for q in &p {
+        net.take(q);
+    }
+    assert!(
+        net.node(&c).epoch_state(&g).is_some(),
+        "c missed its removal"
+    );
+    let out = net.node(&a).invite(&g, c).unwrap();
+    net.deliver(a, out);
+    assert!(
+        net.prompts
+            .iter()
+            .any(|(who, grp, from)| *who == c && *grp == g && *from == a),
+        "the invitation didn't reach c's user"
     );
 }

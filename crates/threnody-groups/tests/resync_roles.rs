@@ -15,6 +15,8 @@ type Answer = Option<(SyncHint, Option<[u8; 64]>)>;
 struct Net {
     nodes: HashMap<PublicIdentity, Groups>,
     events: HashMap<PublicIdentity, Vec<GroupEvent>>,
+    /// Invitations left to the user: (who, group, from whom).
+    prompts: Vec<(PublicIdentity, GroupId, PublicIdentity)>,
 }
 
 impl Net {
@@ -22,6 +24,7 @@ impl Net {
         Self {
             nodes: ids.iter().map(|i| (i.public(), Groups::new(i))).collect(),
             events: HashMap::new(),
+            prompts: Vec::new(),
         }
     }
 
@@ -47,11 +50,25 @@ impl Net {
         };
         for e in &res.events {
             if let GroupEvent::InviteRequested { group, peer, .. } = e {
-                let reply = self.node(&o.to).accept_invite(group, *peer).unwrap();
-                self.deliver(o.to, reply);
+                if self.takes(&o.to, group, peer) {
+                    let reply = self.node(&o.to).accept_invite(group, *peer).unwrap();
+                    self.deliver(o.to, reply);
+                } else {
+                    self.prompts.push((o.to, *group, *peer));
+                }
             }
         }
         self.deliver(o.to, res);
+    }
+
+    /// What a node does with an invitation: takes it without asking for
+    /// a group it isn't in, or as the repair it asked for (out of step,
+    /// from an owner device); otherwise it is the user's to accept, and
+    /// stays a prompt here.
+    fn takes(&mut self, at: &PublicIdentity, group: &GroupId, peer: &PublicIdentity) -> bool {
+        let n = self.node(at);
+        n.epoch_state(group).is_none()
+            || (n.out_of_step(group) && n.roster(group).is_ok_and(|r| r.owners.contains(peer)))
     }
 
     fn take(&mut self, id: &PublicIdentity) -> Vec<GroupEvent> {
@@ -308,4 +325,6 @@ fn a_hint_that_stood_for_the_grace_gets_no_re_add_later() {
         net.node(&c).epoch_state(&g).unwrap(),
         "c, in step, was brought back on a request it signed after the grace"
     );
+    // At most it asks c's user to accept being added again.
+    assert!(net.prompts.iter().all(|(who, ..)| *who == c));
 }
