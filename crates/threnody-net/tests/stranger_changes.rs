@@ -196,6 +196,36 @@ fn edits_and_reactions(senders: usize, edit: usize) -> (u64, Duration, bool) {
             charlie.connect(&bob_addr.to_string(), Some(bob_id.fingerprint())),
         )
         .await;
+        // Someone new, not accepted either, writes meanwhile: its request
+        // gets through while the others still send as fast as they can.
+        let (honest, _hrx) = mknode(&dirp, "honest");
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.250:0".parse().unwrap()).unwrap();
+        let stream = sock.connect(bob_addr).await.unwrap();
+        let id = honest
+            .connect_stream(
+                stream,
+                "tcp",
+                bob_addr.to_string(),
+                Some(bob_id.fingerprint()),
+            )
+            .await
+            .unwrap();
+        honest.send(&id, text(1, "hello".into())).unwrap();
+        let t = Instant::now();
+        let heard = timeout(Duration::from_secs(10), async {
+            loop {
+                match brx.recv().await {
+                    Some(Event::MessageRequest { peer, .. }) if peer == honest.identity() => break,
+                    Some(_) => {}
+                    None => panic!("closed"),
+                }
+            }
+        })
+        .await
+        .is_ok();
+        assert!(heard, "a new request didn't get through within 10 s");
+        eprintln!("a new request got through after {:?}", t.elapsed());
         stop.store(true, Ordering::Relaxed);
         (grown, worst, matches!(hs, Ok(Ok(_))))
     })

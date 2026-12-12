@@ -603,6 +603,8 @@ pub(crate) struct Shared {
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
     /// The pace at which message requests are stored.
     pub(crate) request_pace: Mutex<crate::history::RequestPace>,
+    /// The frame budget strangers' sessions share (see `pace`).
+    pub(crate) stranger_frames: Mutex<crate::pace::Bucket>,
     /// Admission frames already used, and when (see `first_admission`).
     pub(crate) admissions_seen: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// Our tunnel port and WireGuard public key, while tunnels are on.
@@ -1073,6 +1075,7 @@ impl Node {
             default_timer: std::sync::atomic::AtomicU32::new(0),
             request_pace: Mutex::default(),
             admissions_seen: Mutex::default(),
+            stranger_frames: Mutex::new(crate::pace::shared()),
             tunnel: Mutex::new(tunnel),
             tunnel_peers: Mutex::new(HashMap::new()),
             tunnel_io: Mutex::new(()),
@@ -2492,8 +2495,18 @@ where
     // Frame reads are not cancellation-safe, so they get their own task.
     let (in_tx, mut inbox) = mpsc::channel::<Result<Inbound>>(16);
     let reader_shared = node.shared.clone();
+    let reader_node = node.clone();
     let reader = tokio::spawn(async move {
+        // A stranger's frames are read at a pace (see `pace`): waiting
+        // here, holding nothing, backs its connection up.
+        let mut pace = crate::pace::SessionPace::default();
         loop {
+            if reader_node.is_stranger(&peer) {
+                let wait = pace.wait(&reader_shared.stranger_frames);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
             let r = read_inbound(&reader_shared, &mut rd, || reader_shared.mutual(&peer)).await;
             let stop = !matches!(r, Ok(Some(_)));
             let item = match r {
@@ -2922,7 +2935,7 @@ where
                                 }
                             }
                         }
-                        AppMessage::Transfer(bytes) => node.on_transfer(peer, &bytes),
+                        AppMessage::Transfer(bytes) => blocking(|| node.on_transfer(peer, &bytes)),
                         AppMessage::Approval { approved } => {
                             let changed = {
                                 let mut contacts = lock(&shared.contacts);
@@ -3026,7 +3039,8 @@ where
                                 early_chain = Some(payload);
                             }
                         }
-                        AppMessage::Mailbox(payload) => node.on_mailbox(peer, &payload),
+                        // Sealed messages it hands over are recorded as any.
+                        AppMessage::Mailbox(payload) => blocking(|| node.on_mailbox(peer, &payload)),
                         AppMessage::Onion(payload) => {
                             if via.is_none() {
                                 node.on_onion(peer, &payload);
