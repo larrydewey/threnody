@@ -872,9 +872,14 @@ object Threnody {
             // with it.
             try {
                 when (e) {
-                    is NodeEvent.Connected -> say("* connected ${short(e.peer)}" + (e.via?.let { " via ${short(it)}" } ?: ""))
+                    is NodeEvent.Connected -> {
+                        say("* connected ${short(e.peer)}" + (e.via?.let { " via ${short(it)}" } ?: ""))
+                        if (persona == null && e.via == null) WifiDirect.connected(e.peer)
+                    }
                     is NodeEvent.Disconnected -> {
                         say("* ${short(e.peer)} disconnected (${e.reason})")
+                        // A Wi-Fi Direct group goes when its session ends.
+                        if (persona == null) WifiDirect.disconnected(e.peer)
                         if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
                     }
                     is NodeEvent.Message -> {
