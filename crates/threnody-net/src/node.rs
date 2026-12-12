@@ -2501,7 +2501,10 @@ where
         // here, holding nothing, backs its connection up.
         let mut pace = crate::pace::SessionPace::default();
         loop {
-            if reader_node.is_stranger(&peer) {
+            // Not while it is in a call with us: a group call's members
+            // needn't be contacts, and audio alone is some 50 frames a
+            // second where datagrams can't carry it.
+            if reader_node.is_stranger(&peer) && !reader_node.in_call_with(&peer) {
                 let wait = pace.wait(&reader_shared.stranger_frames);
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
@@ -3769,6 +3772,25 @@ mod tests {
         })
         .unwrap();
         (dir, node)
+    }
+
+    #[tokio::test]
+    async fn a_group_calls_members_are_in_a_call_with_us() {
+        let (_d, node) = test_node();
+        let member = Identity::generate().public();
+        let other = Identity::generate().public();
+        assert!(!node.in_call_with(&member));
+        if !node.group_call_rang([1; 16], 7, member, [2; 32], None, false) {
+            // A build without call media doesn't ring.
+            return;
+        }
+        // Ringing isn't being in a call.
+        assert!(!node.in_call_with(&member));
+        node.join_group_call(7, false).unwrap();
+        assert!(node.in_call_with(&member));
+        assert!(!node.in_call_with(&other));
+        node.leave_group_call(7);
+        assert!(!node.in_call_with(&member));
     }
 
     #[test]
