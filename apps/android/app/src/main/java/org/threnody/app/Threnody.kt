@@ -34,7 +34,14 @@ object Threnody {
     fun running(): ThrenodyNode? = instance
     var listenAddr: String = ""
         private set
-    private val log = StringBuilder()
+    /**
+     * The diagnostic log's lines, oldest first, at most [MAX_LOG_CHARS]
+     * characters in all: the oldest lines go once it is over.
+     */
+    private val log = ArrayDeque<String>()
+    /** Characters in [log], one newline per line included. */
+    private var logChars = 0
+    private const val MAX_LOG_CHARS = 256 * 1024
     /** The diagnostics screen's log view, or null while it isn't open. */
     @Volatile private var logListener: ((String) -> Unit)? = null
     private val listeners = CopyOnWriteArrayList<(NodeEvent) -> Unit>()
@@ -707,7 +714,7 @@ object Threnody {
     /** Attaches a log view; returns everything logged so far. */
     fun watchLog(l: ((String) -> Unit)?): String = synchronized(log) {
         logListener = l
-        log.toString()
+        log.joinToString("") { it + "\n" }
     }
 
     /** Debug builds also copy the log to logcat, for testing over adb. */
@@ -758,7 +765,9 @@ object Threnody {
     fun say(line: String) {
         if (debuggable) android.util.Log.d("Threnody", line)
         val l = synchronized(log) {
-            log.append(line).append('\n')
+            log.addLast(line)
+            logChars += line.length + 1
+            while (logChars > MAX_LOG_CHARS && log.isNotEmpty()) logChars -= log.removeFirst().length + 1
             logListener
         }
         l?.invoke(line)

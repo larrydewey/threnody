@@ -117,7 +117,7 @@ class LogActivity : Activity() {
         Bluetooth.scanOnce(this, n) { found ->
             seen = found
             if (found.isEmpty()) say("* no Threnody devices nearby")
-            found.forEachIndexed { i, (d, psm) -> say("  ${i + 1}: ${d.address} psm $psm — dial with \"ble ${i + 1}\"") }
+            found.forEachIndexed { i, (d, psm) -> say("  ${i + 1}: psm $psm — dial with \"ble ${i + 1}\"") }
         }
     }
 

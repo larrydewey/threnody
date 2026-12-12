@@ -105,7 +105,6 @@ object Bluetooth {
         Thread {
             while (true) {
                 val sock = try { s.accept() } catch (e: Exception) { break }
-                Threnody.say("* Bluetooth link from ${sock.remoteDevice.address}")
                 attach(node, sock, outbound = false, expect = null)
             }
         }.apply { isDaemon = true }.start()
@@ -243,7 +242,7 @@ object Bluetooth {
      * that a few attempts are worth making.
      */
     fun dial(node: ThrenodyNode, device: BluetoothDevice, psm: Int, expect: String?) {
-        Threnody.say("* dialing ${device.address} psm $psm…")
+        Threnody.say("* dialing over Bluetooth, psm $psm…")
         for (attempt in 1..3) {
             try {
                 val sock = device.createInsecureL2capChannel(psm)

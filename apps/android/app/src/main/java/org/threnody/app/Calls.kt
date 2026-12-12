@@ -765,7 +765,7 @@ object Calls {
     private fun noteRoute(to: String) {
         if (to != routedTo) {
             routedTo = to
-            Threnody.say("* call audio: ${if (to.startsWith("dev:")) "headset" else to}")
+            Threnody.say("* call audio: ${if (to.startsWith("dev:")) "headset" else if (to.startsWith("bt:")) "Bluetooth" else to}")
         }
     }
 
