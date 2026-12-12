@@ -649,9 +649,10 @@ pub(crate) struct Shared {
     pub(crate) delivery: Mutex<Delivery>,
     /// What each peer's latest `Hello` said it supports.
     pub(crate) peer_features: Mutex<HashMap<PublicIdentity, u64>>,
-    /// When a session on a link last handed each peer our prekeys
-    /// (circuit sessions then leave them out, see `run_session`).
-    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, std::time::Instant>>,
+    /// When (wall-clock ms) a session on a link last handed each peer our
+    /// prekeys (circuit sessions then leave them out, see `run_session`).
+    /// Kept across restarts.
+    pub(crate) prekeys_given: Mutex<HashMap<PublicIdentity, u64>>,
     /// Tests only: loopback counts as local for admission.
     pub(crate) loopback_local: std::sync::atomic::AtomicBool,
     /// Delivery and read receipts waiting for their devices, and the
@@ -856,6 +857,16 @@ impl Shared {
         r
     }
 
+    /// Records that a link session handed `peer` our prekeys now, keeping
+    /// only entries still within [`PREKEYS_GIVEN_FOR_MS`].
+    pub(crate) fn prekeys_given_now(&self, peer: PublicIdentity) {
+        let now = now_ms();
+        let mut m = lock(&self.prekeys_given);
+        m.retain(|_, t| now.saturating_sub(*t) < PREKEYS_GIVEN_FOR_MS);
+        m.insert(peer, now);
+        self.save_state(PREKEYS_GIVEN_STATE, Ok(encode_prekeys_given(&m)));
+    }
+
     pub(crate) fn persist_prekeys(&self, p: &PrekeyStore) {
         self.save_state("prekeys", p.encode());
     }
@@ -955,6 +966,13 @@ impl Node {
             }
             None => MailboxStore::default(),
         };
+        let prekeys_given = decode_prekeys_given(
+            &cfg.home
+                .load_state(&cfg.identity, PREKEYS_GIVEN_STATE)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
         let folders = cfg
             .home
             .load_state(&cfg.identity, crate::folders::STATE)
@@ -1090,7 +1108,7 @@ impl Node {
             lists: Mutex::new(lists),
             schedule: crate::schedule::ScheduleState::new(schedule),
             peer_features: Mutex::new(HashMap::new()),
-            prekeys_given: Mutex::new(HashMap::new()),
+            prekeys_given: Mutex::new(prekeys_given),
             loopback_local: std::sync::atomic::AtomicBool::new(false),
             receipts: Mutex::new(receipts),
             receipt_delay: Mutex::new((
@@ -2648,10 +2666,10 @@ where
                 prekeys_sent = true;
                 if !inner {
                     pending.extend(node.prekeys_for(&peer));
-                    lock(&shared.prekeys_given).insert(peer, std::time::Instant::now());
+                    shared.prekeys_given_now(peer);
                 } else if !lock(&shared.prekeys_given)
                     .get(&peer)
-                    .is_some_and(|t| t.elapsed() < PREKEYS_GIVEN_FOR)
+                    .is_some_and(|&t| now_ms().saturating_sub(t) < PREKEYS_GIVEN_FOR_MS)
                 {
                     let wait = 60 + u64::from_le_bytes(threnody_core::crypto::random_bytes::<8>()) % 540;
                     prekeys_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait));
@@ -3259,7 +3277,30 @@ const RADIO_FIRST_FRAME: Duration = Duration::from_secs(5);
 
 /// How long prekeys handed over on a link spare circuit sessions with
 /// the same peer from sending them: a signed prekey's rotation period.
-const PREKEYS_GIVEN_FOR: Duration = Duration::from_millis(threnody_core::prekey::SPK_ROTATE_MS);
+const PREKEYS_GIVEN_FOR_MS: u64 = threnody_core::prekey::SPK_ROTATE_MS;
+/// Where `Shared::prekeys_given` is kept.
+const PREKEYS_GIVEN_STATE: &str = "prekeys-given";
+
+/// `Shared::prekeys_given` as kept: 40 bytes per peer, its key and the
+/// time (ms, little-endian).
+fn encode_prekeys_given(m: &HashMap<PublicIdentity, u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(m.len() * 40);
+    for (p, t) in m {
+        out.extend_from_slice(p.as_bytes());
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out
+}
+
+fn decode_prekeys_given(b: &[u8]) -> HashMap<PublicIdentity, u64> {
+    b.chunks_exact(40)
+        .filter_map(|c| {
+            let key: &[u8; 32] = c[..32].try_into().ok()?;
+            let t = u64::from_le_bytes(c[32..].try_into().ok()?);
+            Some((PublicIdentity::from_bytes(key).ok()?, t))
+        })
+        .collect()
+}
 
 /// Seals `m` for a session: inside a relay or onion circuit (`inner`)
 /// every frame but call media and other urgent traffic pads to
@@ -3690,6 +3731,31 @@ mod tests {
         })
         .unwrap();
         (dir, node)
+    }
+
+    #[test]
+    fn prekey_hand_overs_are_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let open = |identity: Identity| {
+            Node::new(NodeConfig {
+                home: Home::new(dir.path()),
+                identity,
+                policy: AcceptPolicy::Anyone,
+                constant_rate: None,
+                tunnel_port: None,
+            })
+            .unwrap()
+            .0
+        };
+        let peer = Identity::generate().public();
+        let node = open(home.load_identity(None).unwrap());
+        node.shared.prekeys_given_now(peer);
+        let at = lock(&node.shared.prekeys_given)[&peer];
+        drop(node);
+        let node = open(identity);
+        assert_eq!(lock(&node.shared.prekeys_given).get(&peer), Some(&at));
     }
 
     fn receipt(delivered: &[u64], read: &[u64]) -> AppMessage {
