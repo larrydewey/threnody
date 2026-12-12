@@ -229,12 +229,16 @@ object Privacy {
     /**
      * The cover interval to use now on a network that is [metered] or not,
      * or null when the user turned it off. With [followScreen] false (an
-     * anonymous identity) it never slows for the screen or a call.
+     * anonymous identity, and the main identity while one exists) it never
+     * slows for the screen or a call.
      */
     fun coverMs(ctx: Context, metered: Boolean = Privacy.metered, followScreen: Boolean = true): UInt? = when {
         !coverTraffic(ctx) -> null
-        // Not in a call: the proximity sensor turns the screen off at the ear.
-        followScreen && screenOff && Calls.current == null && slowCoverScreenOff(ctx) -> COVER_SCREEN_OFF_MS
+        // Not in a call: the proximity sensor turns the screen off at the
+        // ear. Only the main identity's calls count: an anonymous
+        // identity's must not show in the main identity's rate.
+        followScreen && screenOff && Calls.current.let { it == null || it.persona != null } &&
+            slowCoverScreenOff(ctx) -> COVER_SCREEN_OFF_MS
         metered -> COVER_METERED_MS
         else -> COVER_UNMETERED_MS
     }

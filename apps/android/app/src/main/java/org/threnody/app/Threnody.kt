@@ -138,7 +138,17 @@ object Threnody {
     }
 
     private fun refreshLabels(main: ThrenodyNode) {
+        val had = hasPersonas()
         personaLabels = try { main.personas().associate { it.id to it.label } } catch (_: Exception) { emptyMap() }
+        // The first anonymous identity stops the main identity following
+        // the screen; the last one gone lets it again.
+        if (had != hasPersonas()) app?.let { ctx ->
+            try {
+                main.setCoverTraffic(coverMs(ctx, null))
+            } catch (e: Exception) {
+                say("! cover traffic: ${e.message}")
+            }
+        }
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("personas", Context.MODE_PRIVATE)
@@ -255,10 +265,18 @@ object Threnody {
 
     /**
      * The cover interval for the main identity (`persona` null) or an
-     * anonymous one. Only the main identity's follows the screen and calls.
+     * anonymous one. Only the main identity's follows the screen and calls,
+     * and only while no anonymous identity exists: their rates would change
+     * together when the screen goes off and on, and an observer of both
+     * could tie them to one phone. So with one, the main identity keeps the
+     * screen-on rate, at some cost in battery.
      */
     private fun coverMs(ctx: Context, persona: String?): UInt? =
-        Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered, followScreen = persona == null)
+        Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered,
+            followScreen = persona == null && !hasPersonas())
+
+    /** Whether any anonymous identity exists (running or not). */
+    fun hasPersonas(): Boolean = personaLabels.isNotEmpty() || personaNodes.isNotEmpty()
 
     /**
      * Moves one identity (by persona id, or [MAIN_ID]) to the cover rate
