@@ -20,6 +20,29 @@ use crate::store::Home;
 
 /// Entries kept per conversation; the oldest are dropped first.
 pub const MAX_ENTRIES: usize = 10_000;
+/// Roughly how much of a conversation is kept: past it the oldest entries
+/// go too, so a conversation always fits in a stored file (at most
+/// [`crate::cbor::MAX_ENCODED`]) with room to spare. An entry larger than
+/// this alone keeps the start of its text.
+pub const MAX_STORED_BYTES: usize = 12 * 1024 * 1024;
+
+/// Roughly how many bytes `e` takes stored (at least as many, for all
+/// but its fixed fields).
+fn stored_bytes(e: &Entry) -> usize {
+    128 + e.text.len()
+        + e.file.as_ref().map_or(0, |f| {
+            64 + f.name.len() + f.location.as_ref().map_or(0, String::len)
+        })
+        + e.quote.as_ref().map_or(0, |q| 48 + q.text.len())
+        + e.preview.as_ref().map_or(0, |p| {
+            32 + p.url.len() + p.title.len() + p.description.len() + p.site.len() + p.image.len()
+        })
+        + e.reactions.iter().map(|(_, r)| 40 + r.len()).sum::<usize>()
+        + e.delivered_to.len() * 40
+        + e.mentions.len() * 48
+        + e.card.as_ref().map_or(0, |_| 16 * 1024)
+        + e.poll.as_ref().map_or(0, |_| 16 * 1024)
+}
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -532,97 +555,146 @@ fn decode_poll(d: &mut Decoder<'_>) -> Result<Poll> {
     })
 }
 
-/// The history lock is striped by conversation: each conversation's
-/// changes take one of these, so one busy conversation doesn't hold up
-/// the others; whole-store work takes them all.
-const STRIPES: usize = 32;
+/// The history lock: each conversation's changes take a lock of that
+/// conversation's own (and the store lock shared), so one busy
+/// conversation doesn't hold up any other; whole-store work (sweeps,
+/// scans, merges, backups) takes the store lock alone.
+static STORE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-static STRIPE_LOCKS: [std::sync::Mutex<()>; STRIPES] =
-    [const { std::sync::Mutex::new(()) }; STRIPES];
+/// Each conversation's lock, made the first time it is needed and kept
+/// for the life of the process (a few bytes for each conversation used).
+static CONVERSATIONS: std::sync::Mutex<
+    Option<std::collections::HashMap<ConversationId, &'static std::sync::Mutex<()>>>,
+> = std::sync::Mutex::new(None);
+
+/// What this thread holds: the store lock alone (depth), or shared with
+/// one conversation's (which, and depth).
+#[derive(Clone, Copy, Default)]
+struct Held {
+    store: u32,
+    conversation: Option<(ConversationId, u32)>,
+}
 
 thread_local! {
-    /// How deep this thread holds each stripe.
-    static HELD: std::cell::RefCell<[u32; STRIPES]> = const { std::cell::RefCell::new([0; STRIPES]) };
+    static HELD: std::cell::Cell<Held> = const {
+        std::cell::Cell::new(Held { store: 0, conversation: None })
+    };
 }
 
-fn stripe_of(c: ConversationId) -> usize {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    c.hash(&mut h);
-    (h.finish() % STRIPES as u64) as usize
-}
-
-fn take_stripes(stripes: impl Iterator<Item = usize>) -> HistoryLock {
-    let mut guards = Vec::new();
-    let mut taken = Vec::new();
-    for i in stripes {
-        let first = HELD.with(|h| {
-            let mut h = h.borrow_mut();
-            h[i] += 1;
-            h[i] == 1
-        });
-        if first {
-            guards.push(
-                STRIPE_LOCKS[i]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-        }
-        taken.push(i);
-    }
-    HistoryLock {
-        _guards: guards,
-        taken,
-    }
+fn conversation_lock(c: ConversationId) -> &'static std::sync::Mutex<()> {
+    let mut m = CONVERSATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.get_or_insert_with(Default::default)
+        .entry(c)
+        .or_insert_with(|| Box::leak(Box::new(std::sync::Mutex::new(()))))
 }
 
 /// Held while every conversation's history may be read, changed and
 /// written (a sweep, a scan, a merge of one into another). Re-entrant on
-/// one thread, also inside [`history_lock_for`] while holding all.
+/// one thread, and conversations' locks taken inside it are no-ops.
 pub fn history_lock() -> HistoryLock {
-    // Taken in order; a thread holding only some stripes (inside a
-    // conversation's lock) must not reach for the rest.
+    let held = HELD.get();
     debug_assert!(
-        HELD.with(|h| {
-            let h = h.borrow();
-            h.iter().all(|&d| d == 0) || h.iter().all(|&d| d > 0)
-        }),
+        held.conversation.is_none() || held.store > 0,
         "the whole history lock taken inside one conversation's"
     );
-    take_stripes(0..STRIPES)
+    let guard = (held.store == 0).then(|| {
+        Guard::Store(
+            STORE
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    });
+    HELD.set(Held {
+        store: held.store + 1,
+        ..held
+    });
+    HistoryLock {
+        guards: guard.into_iter().collect(),
+        kind: Kind::Store,
+    }
 }
 
 /// Held while `c`'s history is read, changed and written back, so
 /// concurrent changes (a message sent while an acknowledgement arrives)
 /// don't lose each other. Re-entrant on one thread.
 pub fn history_lock_for(c: ConversationId) -> HistoryLock {
-    let s = stripe_of(c);
-    // One conversation's lock at a time (or the whole one): two taken in
-    // different orders on two threads would wait on each other.
-    debug_assert!(
-        HELD.with(|h| {
-            let h = h.borrow();
-            h.iter().enumerate().all(|(i, &d)| i == s || d == 0) || h.iter().all(|&d| d > 0)
-        }),
-        "two conversations' history locks held at once"
-    );
-    take_stripes(std::iter::once(s))
+    let held = HELD.get();
+    if held.store > 0 {
+        // Inside the whole lock: nothing more to take.
+        HELD.set(Held {
+            store: held.store + 1,
+            ..held
+        });
+        return HistoryLock {
+            guards: Vec::new(),
+            kind: Kind::Store,
+        };
+    }
+    if let Some((h, depth)) = held.conversation {
+        // Two conversations' locks taken in different orders on two
+        // threads would wait on each other.
+        debug_assert!(h == c, "two conversations' history locks held at once");
+        HELD.set(Held {
+            conversation: Some((h, depth + 1)),
+            ..held
+        });
+        return HistoryLock {
+            guards: Vec::new(),
+            kind: Kind::Conversation,
+        };
+    }
+    let store = STORE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let own = conversation_lock(c)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HELD.set(Held {
+        conversation: Some((c, 1)),
+        ..held
+    });
+    HistoryLock {
+        // Released in this order: the conversation's, then the store's.
+        guards: vec![Guard::Conversation(own), Guard::Shared(store)],
+        kind: Kind::Conversation,
+    }
+}
+
+enum Guard {
+    Store(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Conversation(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Store,
+    Conversation,
 }
 
 /// See [`history_lock`].
 pub struct HistoryLock {
-    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
-    taken: Vec<usize>,
+    guards: Vec<Guard>,
+    kind: Kind,
 }
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
-        HELD.with(|h| {
-            let mut h = h.borrow_mut();
-            for &i in &self.taken {
-                h[i] -= 1;
+        let mut held = HELD.get();
+        match self.kind {
+            Kind::Store => held.store -= 1,
+            Kind::Conversation => {
+                held.conversation = match held.conversation {
+                    Some((c, d)) if d > 1 => Some((c, d - 1)),
+                    _ => None,
+                };
             }
-        });
+        }
+        HELD.set(held);
+        // The guards go after this, in order.
+        self.guards.clear();
     }
 }
 
@@ -892,7 +964,28 @@ impl History {
             let extra = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..extra);
         }
-        self.entries.len() != before
+        let mut cut = false;
+        let mut total: usize = self.entries.iter().map(stored_bytes).sum();
+        if total > MAX_STORED_BYTES {
+            let mut drop = 0;
+            while total > MAX_STORED_BYTES && drop + 1 < self.entries.len() {
+                total -= stored_bytes(&self.entries[drop]);
+                drop += 1;
+            }
+            self.entries.drain(..drop);
+            if total > MAX_STORED_BYTES
+                && let Some(e) = self.entries.first_mut()
+            {
+                let keep = e.text.len().saturating_sub(total - MAX_STORED_BYTES);
+                let mut end = keep;
+                while !e.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                e.text.truncate(end);
+                cut = true;
+            }
+        }
+        cut || self.entries.len() != before
     }
 
     /// Drops every disappearing entry, expired or not, and what quotes
@@ -2423,6 +2516,31 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_always_fits_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::store::Home::new(dir.path());
+        let id = home.create_identity(None).unwrap();
+        let c = ConversationId::Peer([3; 32]);
+        let now = crate::now_ms();
+        let long = "x".repeat(5 * 1024 * 1024);
+        for i in 0..5u64 {
+            home.append_history(&id, c, entry(now + i, &long, None), now)
+                .unwrap();
+        }
+        let h = home.load_history(&id, c, now).unwrap();
+        // The oldest went; the newest stayed.
+        assert!(h.entries().len() < 5);
+        assert_eq!(h.entries().last().unwrap().at_ms, now + 4);
+        // One alone past the bound keeps the start of its text.
+        let huge = "y".repeat(MAX_STORED_BYTES + 1024);
+        home.append_history(&id, c, entry(now + 10, &huge, None), now)
+            .unwrap();
+        let h = home.load_history(&id, c, now).unwrap();
+        assert_eq!(h.entries().len(), 1);
+        assert!(h.entries()[0].text.len() < MAX_STORED_BYTES);
+    }
 
     #[test]
     fn backups_leave_disappearing_messages_out() {

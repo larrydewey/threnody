@@ -1,7 +1,7 @@
-//! One contact changing its long conversation as fast as it can (edits and
-//! reactions, each rewriting that conversation) doesn't hold up another
-//! contact's messages. The receiving node runs on a 2-worker runtime, as
-//! the FFI's does.
+//! One contact reacting as fast as it can to a long message (each reaction
+//! rewrites that conversation) doesn't hold up another contact's messages:
+//! each conversation has a history lock of its own. The receiving node
+//! runs on a 2-worker runtime, as the FFI's does.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,8 +39,9 @@ fn text(id: u64, body: String) -> AppMessage {
     }
 }
 
-#[test]
-fn a_busy_contact_doesnt_hold_up_another() {
+/// The worst latency of alice's messages while `busy` reacts to its own
+/// long message.
+fn reactions() -> Duration {
     let dir = tempfile::tempdir().unwrap();
     let dirp = dir.path().to_path_buf();
     let bob_rt = tokio::runtime::Builder::new_multi_thread()
@@ -58,13 +59,13 @@ fn a_busy_contact_doesnt_hold_up_another() {
         .enable_all()
         .build()
         .unwrap();
-    let (alice, _arx) = {
-        let _g = drv.enter();
-        mknode(&dirp, "alice")
-    };
     let (busy, _crx) = {
         let _g = drv.enter();
         mknode(&dirp, "busy")
+    };
+    let (alice, _arx) = {
+        let _g = drv.enter();
+        mknode(&dirp, "alice")
     };
     let alice_addr = drv.block_on(alice.listen("127.0.0.1:0")).unwrap();
     let busy_addr = drv.block_on(busy.listen("127.0.0.1:0")).unwrap();
@@ -76,8 +77,7 @@ fn a_busy_contact_doesnt_hold_up_another() {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let _g = drv.enter();
-    let worst = drv.block_on(async {
-        // A long conversation: every change to it rewrites it all.
+    drv.block_on(async {
         busy.send(&bob_id, text(1, "A".repeat(8 * 1024 * 1024)))
             .unwrap();
         loop {
@@ -91,37 +91,31 @@ fn a_busy_contact_doesnt_hold_up_another() {
         {
             let (busy, stop) = (busy.clone(), stop.clone());
             tokio::spawn(async move {
-                let mut k = 0u64;
+                let mut add = true;
                 while !stop.load(Ordering::Relaxed) {
-                    let m = if k.is_multiple_of(2) {
+                    let _ = busy.send(
+                        &bob_id,
                         AppMessage::React {
                             conversation: Vec::new(),
                             id: 1,
                             emoji: "👍".into(),
-                            add: k.is_multiple_of(4),
-                        }
-                    } else {
-                        AppMessage::Edit {
-                            conversation: Vec::new(),
-                            id: 1,
-                            body: format!("edit {k}"),
-                        }
-                    };
-                    let _ = busy.send(&bob_id, m);
-                    k += 1;
+                            add,
+                        },
+                    );
+                    add = !add;
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             });
         }
         let mut worst = Duration::ZERO;
-        for round in 0..5u64 {
+        for round in 0..6u64 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let t = Instant::now();
             alice
                 .send(&bob_id, text(1000 + round, "hi".into()))
                 .unwrap();
             let lat = loop {
-                match timeout(Duration::from_secs(60), brx.recv()).await.unwrap() {
+                match timeout(Duration::from_secs(120), brx.recv()).await.unwrap() {
                     Some(Event::Message { peer, .. }) if peer == alice.identity() => {
                         break t.elapsed();
                     }
@@ -133,7 +127,12 @@ fn a_busy_contact_doesnt_hold_up_another() {
         }
         stop.store(true, Ordering::Relaxed);
         worst
-    });
+    })
+}
+
+#[test]
+fn a_contact_reacting_doesnt_hold_up_another() {
+    let worst = reactions();
     assert!(
         worst < Duration::from_secs(1),
         "a contact's message waited {worst:?}"

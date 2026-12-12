@@ -255,6 +255,15 @@ impl Node {
             })
     }
 
+    /// Whether `peer`'s message request has room for an entry of `adding`
+    /// bytes (see [`REQUEST_ENTRIES`]); true for anyone accepted.
+    pub(crate) fn request_has_room(&self, peer: &PublicIdentity, adding: usize) -> bool {
+        self.is_accepted(peer)
+            || self
+                .history(self.conversation_for(peer))
+                .is_ok_and(|h| request_room(&h, adding))
+    }
+
     /// Whether a change from `from` to its conversation may be written now:
     /// always for one we accepted; for a message request, at the pace
     /// requests are stored (see [`REQUESTS_PER_SECOND`]).
@@ -2133,12 +2142,18 @@ impl Node {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        node.shared.home.sweep_history(node.identity_ref(), now_ms());
-                        node.seal_expired_unacked(now_ms());
-                        node.sweep_mailbox(now_ms());
-                        node.shared.expire_saved_tunnels(now_ms());
-                        node.resume_fetches();
-                        node.sweep_transfers();
+                        // Every conversation's file is read: on a thread of
+                        // its own, not one that runs sessions.
+                        let n = node.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            n.shared.home.sweep_history(n.identity_ref(), now_ms());
+                            n.seal_expired_unacked(now_ms());
+                            n.sweep_mailbox(now_ms());
+                            n.shared.expire_saved_tunnels(now_ms());
+                            n.resume_fetches();
+                            n.sweep_transfers();
+                        })
+                        .await;
                     }
                     () = &mut closed => break,
                 }
