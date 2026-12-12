@@ -106,16 +106,18 @@ async fn a_requests_offers_grow_it_by_little() {
         m.send(&bob_id, AppMessage::Offer(o.encode().unwrap()))
             .unwrap();
     }
-    requests_for(&mut brx, 15).await;
+    let got = requests_for(&mut brx, 15).await;
     let grown = dir_bytes(&dir.path().join("bob")).saturating_sub(before);
+    assert!(got >= 5, "only {got} offers were kept");
     assert!(
         grown < 1024 * 1024,
         "offers grew the request by {grown} bytes"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_requests_cards_count_toward_what_it_keeps() {
+/// `n` texts from a request, each with a secret card of `fields` fields
+/// of `value` characters; how many came, and how much the request grew.
+async fn carded(n: u64, fields: usize, value: usize) -> (usize, u64) {
     use threnody_core::card::*;
     let dir = tempfile::tempdir().unwrap();
     let (bob, mut brx) = node(dir.path(), "bob");
@@ -126,15 +128,15 @@ async fn a_requests_cards_count_toward_what_it_keeps() {
         .await
         .unwrap();
     let before = dir_bytes(&dir.path().join("bob"));
-    for i in 0..30u64 {
+    for i in 0..n {
         let card = Card {
             item: CardItem::Secret(SecretCard {
                 kind: SecretKind::default(),
                 title: "t".into(),
-                fields: (0..16)
+                fields: (0..fields)
                     .map(|f| SecretField {
                         name: format!("f{f}"),
-                        value: "\u{20AC}".repeat(2000),
+                        value: "\u{20AC}".repeat(value),
                         hidden: false,
                     })
                     .collect(),
@@ -158,8 +160,27 @@ async fn a_requests_cards_count_toward_what_it_keeps() {
         )
         .unwrap();
     }
-    requests_for(&mut brx, 15).await;
+    let got = requests_for(&mut brx, 15).await;
     let grown = dir_bytes(&dir.path().join("bob")).saturating_sub(before);
+    (got, grown)
+}
+
+/// Large cards (each past what a request keeps) don't get in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requests_large_cards_count_toward_what_it_keeps() {
+    let (_, grown) = carded(30, 16, 2000).await;
+    assert!(
+        grown < 256 * 1024,
+        "cards grew the request by {grown} bytes"
+    );
+}
+
+/// Small cards (about 1 KiB each) do, until the request is full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requests_small_cards_get_in_until_it_is_full() {
+    let (got, grown) = carded(30, 1, 300).await;
+    assert!(got >= 5, "only {got} small cards got in");
+    assert!(got < 30, "all {got} cards got in");
     assert!(
         grown < 256 * 1024,
         "cards grew the request by {grown} bytes"

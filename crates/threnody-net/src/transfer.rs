@@ -876,6 +876,16 @@ impl Node {
             .into_iter()
             .filter(|p| !self.is_accepted(p))
             .collect();
+        // A message request with no room for it keeps nothing of it, and
+        // pushes out no other offer.
+        if !contact
+            && !self.request_has_room(
+                peer,
+                crate::history::bounded_request_text(&offer.caption).len() + offer.name.len(),
+            )
+        {
+            return false;
+        }
         // Room before anything is recorded: a stranger can't push out a
         // contact's offer, nor fill the list.
         {
