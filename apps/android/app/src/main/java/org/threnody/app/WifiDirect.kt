@@ -143,7 +143,9 @@ object WifiDirect {
     fun host(ctx: Context, node: ThrenodyNode, peer: String) {
         if (!permitted(ctx)) return Threnody.say("! Wi-Fi Direct needs the nearby-devices permission")
         val (m, c) = init(ctx) ?: return Threnody.say("! no Wi-Fi Direct on this device")
-        val ssid = "DIRECT-th-" + token(4)
+        // Random after "DIRECT-", like the names phones make up, so the
+        // network doesn't say it is Threnody's.
+        val ssid = "DIRECT-" + token(2) + "-" + token(6)
         val passphrase = token(20)
         val config = WifiP2pConfig.Builder()
             .setNetworkName(ssid)

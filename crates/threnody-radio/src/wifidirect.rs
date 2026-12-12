@@ -29,7 +29,7 @@ use tokio::process::Command;
 use crate::Log;
 
 /// Wi-Fi P2P group SSIDs always start with this (Android's are
-/// `DIRECT-th-xxxx`). Only such networks are joined, so a contact can't
+/// `DIRECT-` and random letters). Only such networks are joined, so a contact can't
 /// steer this computer onto an ordinary network.
 pub const SSID_PREFIX: &str = "DIRECT-";
 
