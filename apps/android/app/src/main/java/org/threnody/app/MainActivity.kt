@@ -1389,14 +1389,25 @@ class MainActivity : Activity() {
             extraHelp = nfcTapHint(hce, armed, NfcShare.on(this), link.toByteArray().size),
         )
         shown = dialog
-        if (armed) {
-            nfcInvite = dialog to link
-            dialog.setOnDismissListener {
+        // While the invite shows, this device answers people new to it on
+        // the local network and over Bluetooth, who can't show they are
+        // contacts yet (the node's discoverable mode); it ends with the
+        // dialog, a little later after a tap, so the tapper can connect.
+        Threading.background { n.setDiscoverable(INVITE_DISCOVERABLE_S) }
+        dialog.setOnDismissListener {
+            Threading.background { n.setDiscoverable(0u) }
+            if (armed) {
                 NfcShare.disarm(this)
                 nfcInvite = null
             }
         }
+        if (armed) nfcInvite = dialog to link
     }
+
+    /** How long "My invite" keeps the device discoverable at most (it ends when the dialog closes). */
+    private val INVITE_DISCOVERABLE_S = 15u * 60u
+    /** How long the device stays discoverable after a phone tapped it. */
+    private val TAPPED_DISCOVERABLE_S = 2u * 60u
 
     /** "My invite" while it shows, for serving it over NFC (Appendix T). */
     private var nfcInvite: Pair<android.app.AlertDialog, String>? = null
@@ -1409,6 +1420,8 @@ class MainActivity : Activity() {
     private fun onTapped(dialog: android.app.AlertDialog, fp: String) {
         // NfcShare turns the service off itself, once its last answer is out.
         dialog.setOnDismissListener(null)
+        // The tapper connects next: stay discoverable a little longer.
+        node?.let { n -> Threading.background { n.setDiscoverable(TAPPED_DISCOVERABLE_S) } }
         nfcInvite = null
         dialog.dismiss()
         tick(window.decorView)
