@@ -169,7 +169,11 @@ fn edits_and_reactions(senders: usize, edit: usize) -> (u64, Duration, bool) {
                         },
                     );
                     add = !add;
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    // 100 a second each, 16 times what all strangers may
+                    // send: more would only have this test's own senders
+                    // take the machine (on 2 cores in a debug build, faster
+                    // sending left the node itself idle and starved).
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             });
         }

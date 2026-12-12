@@ -20,16 +20,22 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// A stranger's session's frames per second at most, after its bursts.
+/// A stranger's session's frames per second at most, after its bursts
+/// (a session's setup is under 10 frames).
 pub(crate) const SESSION_RATE: f64 = 10.0;
-pub(crate) const SESSION_BURST: f64 = 30.0;
+pub(crate) const SESSION_BURST: f64 = 20.0;
 /// Frames a stranger's session may send without drawing on the shared
-/// budget, refilled at one every 3 s.
-pub(crate) const RESERVE: f64 = 20.0;
-pub(crate) const RESERVE_RATE: f64 = 1.0 / 3.0;
-/// Frames per second all strangers' sessions share beyond their reserves.
-pub(crate) const SHARED_RATE: f64 = 200.0;
-pub(crate) const SHARED_BURST: f64 = 400.0;
+/// budget (a setup and a request), refilled at one every 5 s (above
+/// cover traffic's one every 10 s on mobile data, below its one every 2 s
+/// on Wi-Fi, which then also draws on the shared budget).
+pub(crate) const RESERVE: f64 = 10.0;
+pub(crate) const RESERVE_RATE: f64 = 1.0 / 5.0;
+/// Frames per second all strangers' sessions share beyond their reserves:
+/// three times what the most strangers a node holds (64) send as cover
+/// on Wi-Fi, so their decryption takes a bounded share of the node even
+/// when they all send as fast as they can, bursts included.
+pub(crate) const SHARED_RATE: f64 = 100.0;
+pub(crate) const SHARED_BURST: f64 = 100.0;
 
 /// A token bucket.
 #[derive(Debug)]
