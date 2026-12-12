@@ -602,6 +602,39 @@ fn ask_current(app: &Rc<App>, kind: Option<LockKind>, title: &str, run: impl Fn(
     d.present(Some(&app.window));
 }
 
+/// Runs `run` with the current secret when the change makes the lock
+/// `looser` and a secret is set (asking for it first; cancelling puts the
+/// settings back as they were), else with none.
+fn with_current(
+    app: &Rc<App>,
+    rebuild: &Rc<dyn Fn()>,
+    kind: Option<LockKind>,
+    looser: bool,
+    run: impl Fn(Option<String>) + 'static,
+) {
+    if kind.is_none() || !looser {
+        run(None);
+        return;
+    }
+    let d = ui::alert(
+        "Make the lock looser",
+        "",
+        &[("cancel", "Cancel"), ("ok", "Continue")],
+    );
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    let e = secret_entry(&format!("Current {}", noun(kind)));
+    d.set_extra_child(Some(&e));
+    let rebuild = rebuild.clone();
+    d.connect_response(None, move |_, r| {
+        if r == "ok" {
+            run(Some(e.text().to_string()));
+        } else {
+            rebuild();
+        }
+    });
+    d.present(Some(&app.window));
+}
+
 /// Asks for a new secret of `kind`, twice.
 fn ask_new(app: &Rc<App>, kind: LockKind, title: &str, body: &str, run: impl Fn(String) + 'static) {
     let d = ui::alert(title, body, &[("cancel", "Cancel"), ("ok", "Save")]);
@@ -790,15 +823,20 @@ fn fill(app: &Rc<App>, rebuild: &Rc<dyn Fn()>, add: impl Fn(gtk::Widget)) {
             return;
         }
         let s = s2.clone();
-        change(&a, &rb, "", false, move |h, p| {
-            threnody_ffi::set_lock_policy(
-                h,
-                p,
-                s.biometric,
-                secs,
-                s.idle_secs,
-                s.erase_after_failures,
-            )
+        let (a2, rb2) = (a.clone(), rb.clone());
+        with_current(&a, &rb, kind, secs > s.away_secs, move |current| {
+            let s = s.clone();
+            change(&a2, &rb2, "", false, move |h, p| {
+                threnody_ffi::set_lock_policy(
+                    h,
+                    p,
+                    s.biometric,
+                    secs,
+                    s.idle_secs,
+                    s.erase_after_failures,
+                    current,
+                )
+            });
         });
     });
     add(away.upcast());
@@ -816,15 +854,25 @@ fn fill(app: &Rc<App>, rebuild: &Rc<dyn Fn()>, add: impl Fn(gtk::Widget)) {
             return;
         }
         let s = s2.clone();
-        change(&a, &rb, "", false, move |h, p| {
-            threnody_ffi::set_lock_policy(
-                h,
-                p,
-                s.biometric,
-                s.away_secs,
-                secs,
-                s.erase_after_failures,
-            )
+        let looser = match (secs, s.idle_secs) {
+            (None, Some(_)) => true,
+            (Some(new), Some(now)) => new > now,
+            _ => false,
+        };
+        let (a2, rb2) = (a.clone(), rb.clone());
+        with_current(&a, &rb, kind, looser, move |current| {
+            let s = s.clone();
+            change(&a2, &rb2, "", false, move |h, p| {
+                threnody_ffi::set_lock_policy(
+                    h,
+                    p,
+                    s.biometric,
+                    s.away_secs,
+                    secs,
+                    s.erase_after_failures,
+                    current,
+                )
+            });
         });
     });
     add(idle.upcast());
@@ -889,8 +937,20 @@ fn fill(app: &Rc<App>, rebuild: &Rc<dyn Fn()>, add: impl Fn(gtk::Widget)) {
                 return;
             }
             let s = s2.clone();
-            change(&a, &rb, "", false, move |h, p| {
-                threnody_ffi::set_lock_policy(h, p, s.biometric, s.away_secs, s.idle_secs, on)
+            let (a2, rb2) = (a.clone(), rb.clone());
+            with_current(&a, &rb, kind, !on, move |current| {
+                let s = s.clone();
+                change(&a2, &rb2, "", false, move |h, p| {
+                    threnody_ffi::set_lock_policy(
+                        h,
+                        p,
+                        s.biometric,
+                        s.away_secs,
+                        s.idle_secs,
+                        on,
+                        current,
+                    )
+                });
             });
         });
         add(erase_after.upcast());
