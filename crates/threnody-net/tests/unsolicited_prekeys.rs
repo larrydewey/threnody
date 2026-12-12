@@ -68,6 +68,8 @@ fn text(s: &str) -> AppMessage {
 /// the link (dropping it ends the session).
 async fn unknown_sends_bundle(bob: &Node, marker: &str) -> (Identity, DuplexStream) {
     let unknown = Identity::generate();
+    // Answering anyone over the radio, as when adding someone by hand.
+    bob.set_discoverable(Some(Duration::from_secs(60)));
     let (mut x, y) = tokio::io::duplex(1 << 20);
     let b = bob.clone();
     let accepted = tokio::spawn(async move { b.accept_stream(y, "ble", "unknown".into()).await });

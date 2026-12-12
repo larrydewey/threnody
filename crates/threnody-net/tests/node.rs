@@ -586,13 +586,25 @@ async fn a_bluetooth_session_keeps_the_tunnel_endpoint() {
     let (direct, psk) = entry();
     assert!(!direct.ip().is_unspecified());
 
-    // The same pair over a Bluetooth link replaces the TCP session.
+    // The same pair over a Bluetooth link replaces the TCP session: alice
+    // hears bob's advert and dials it, showing she is his contact.
+    timeout(Duration::from_secs(10), async {
+        while bob.contacts().iter().all(|c| c.discovery_key.is_none())
+            || alice.contacts().iter().all(|c| c.discovery_key.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let advert = bob.ble_beacon(0x81);
+    let _ = alice.ble_heard(&advert);
     let (a_end, b_end) = tokio::io::duplex(1 << 16);
     let bob2 = bob.clone();
     let accept =
         tokio::spawn(async move { bob2.accept_stream(b_end, "ble", "AA:BB".into()).await });
     alice
-        .connect_stream(a_end, "ble", "CC:DD".into(), None)
+        .connect_stream(a_end, "ble", "CC:DD".into(), Some(bob_id.fingerprint()))
         .await
         .unwrap();
     accept.await.unwrap().unwrap();
@@ -892,6 +904,8 @@ async fn sessions_run_over_any_byte_stream() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, _arx) = node(&dir, "alice", AcceptPolicy::Anyone, None);
     let (bob, mut brx) = node(&dir, "bob", AcceptPolicy::Anyone, None);
+    // Strangers: bob answers while discoverable.
+    bob.set_discoverable(Some(Duration::from_secs(60)));
     let (a_end, b_end) = tokio::io::duplex(1 << 16);
     let bob2 = bob.clone();
     let accept =
@@ -1385,6 +1399,7 @@ async fn constant_rate_frames_are_all_one_size() {
         let (mut r, mut w) = (b_rd, a_wr);
         let _ = tokio::io::copy(&mut r, &mut w).await;
     });
+    bob.set_discoverable(Some(Duration::from_secs(60)));
     let bob2 = bob.clone();
     let accept = tokio::spawn(async move { bob2.accept_stream(b_end, "ble", "AA".into()).await });
     let bid = alice

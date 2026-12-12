@@ -36,6 +36,21 @@ Bluetooth reception is often one-sided. For example, some controllers stop adver
 
 A scan lists every Threnody advert with the PSM read from the beacon's port field, which needs no key. A user can then connect to one of them, for example to meet a new contact. The scanner connects to the advertised PSM, and the two ends run the ordinary Threnody handshake and session over the channel's byte stream (Appendices A and B). The session is authenticated exactly as over TCP: by fingerprint pinning, trust on first use, or approval policy. It shows up as transport `ble`.
 
+The device dialed has to be *discoverable* for that (see *Admission* below): the Android app's Bluetooth diagnostics have "Let anyone nearby connect for 5 minutes", the CLI `/ble discoverable [minutes]` (default 5, at most 60, 0 stops), and the FFI `set_discoverable(seconds)`. Whoever connects meanwhile learns who the device is.
+
+### Admission
+
+The listener doesn't answer just anyone: before anything in the handshake reveals the device's identity (HS2 does), the initiator shows that it is a mutually approved contact. Its first frame on the channel is an admission frame, then comes HS1:
+
+```text
+admission = "thnadmt1" || tag
+tag       = BLAKE3-keyed(D, "threnody v1 2026-12-12 radio admission" || responder_id || nonce || BLAKE3(HS1))[0..16]
+```
+
+`D` is the discovery key the pair shares (Appendix E), `nonce` the nonce of the responder's beacon the initiator heard, and HS1 the handshake message that follows, which carries the initiator's ephemeral keys. The responder keeps the nonces of its beacons of the last 10 minutes (at most 16) and checks the tag against every mutually approved contact's keys, the same work as recognising a beacon. On no match it closes the channel without a word. It does this before the link takes one of the 16 radio handshake places (Appendix A, *Limits*), and gives a link 5 s for each of these first frames, so links that never admit themselves can't hold places. When the handshake finishes, the identity must be the contact the tag named. A replayed admission frame gets nowhere: it is good only with its HS1, whose reply only the holder of that HS1's ephemeral keys can read, and only while the responder still keeps that beacon's nonce.
+
+The responder also answers a channel that starts with a plain HS1, as before this, while it is discoverable, or while one of its mutually approved contacts isn't known to send admission frames: one whose last session's `Hello` lacked `FEATURE_ADMIT` (an older version, or one not heard from since upgrading). So with contacts on older versions the listener behaves as it did, until they upgrade; with none, only contacts get an answer. A dialer sends an admission frame only to a contact whose last `Hello` had `FEATURE_ADMIT` and whose beacon it heard within 10 minutes; to anyone else it dials as before. Nothing else on the wire changes.
+
 The Bluetooth channel itself is **insecure** at the Bluetooth layer (no pairing, no link-layer encryption). That is deliberate, because the Threnody handshake provides post-quantum, mutually authenticated encryption end to end, and Bluetooth pairing would add neither security nor convenience.
 
 ### Implementation notes
@@ -67,12 +82,13 @@ A Pixel 8a (Android API 37) and a Linux laptop (BlueZ 5.87), in both directions:
 
 ## Privacy
 
-To anyone without a discovery key, the advert shows only that *a* Threnody device is nearby, plus its PSM. A beacon's contents are unlinkable to another's, and the phone's Bluetooth address changes with each beacon. Only mutually approved contacts can recognise the device. Its presence is still visible: hiding that would mean dropping the fixed service UUID, so that scanners have to test every extended advert they hear.
+To anyone without a discovery key, the advert shows only that *a* Threnody device is nearby, plus its PSM. A beacon's contents are unlinkable to another's, and the phone's Bluetooth address changes with each beacon. Only mutually approved contacts can recognise the device, and the listener tells only them who it is (*Admission*). Before this, anyone could connect to the advertised PSM and read the device's identity from the handshake; that still holds while the device is discoverable, or while it has a mutually approved contact on an older version. Its presence is still visible: hiding that would mean dropping the fixed service UUID, so that scanners have to test every extended advert they hear.
 
 **What still links beacons, stated honestly:**
 - **The PSM.** It is assigned when the node starts listening and stays the same for as long as the process runs, so a scanner can follow it across address changes. It is one of about 128 dynamic values, so it identifies a device only together with timing and place. Rotating it would mean reopening the listener every refresh.
 - **Linux's address.** BlueZ advertises from the adapter's own fixed address unless LE privacy is on (`Privacy = device` in `/etc/bluetooth/main.conf`, off by default). Turning it on needs root, so `threnody run --ble` can't do it; users who want their laptop's beacons unlinkable should set it.
-- **Replays.** A beacon replayed within its epochs makes nearby contacts of its sender dial the replayer, after 45 s even the ones with the larger key (Appendix E, "Replays").
+- **Replays.** A beacon replayed within its epochs makes nearby contacts of its sender dial the replayer, after 45 s even the ones with the larger key (Appendix E, "Replays"). The replayer learns that a device nearby is a contact of the beacon's sender; with admission it no longer learns from that device's own listener who it is.
+- **Answering at all.** A listener that refuses an unadmitted channel still accepted the channel first, so a scanner learns that a Threnody device listens on the PSM, as the advert already says.
 
 Android starts listening and advertising whenever the node starts, once `BLUETOOTH_CONNECT` and `BLUETOOTH_ADVERTISE` have been granted, and scanning too once `BLUETOOTH_SCAN` has, so the foreground service brings Bluetooth back without the Activity. Linux runs Bluetooth only while `--ble` or the desktop app's switch asks for it.
 

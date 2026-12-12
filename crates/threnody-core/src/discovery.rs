@@ -152,10 +152,133 @@ pub fn recognise<'a>(
     found
 }
 
+/// The nonce of a beacon (its first 16 bytes).
+pub fn beacon_nonce(data: &[u8]) -> Option<[u8; NONCE_LEN]> {
+    data.get(..NONCE_LEN)?.try_into().ok()
+}
+
+// ----- Admission on radio links -----
+//
+// On a radio link the responder answers only an initiator that shows it is
+// a mutually approved contact, before anything reveals who the responder
+// is. The initiator's first frame is an admission frame:
+//
+// admission = "thnadmt1" || tag
+// tag       = BLAKE3-keyed(D, label || responder_id || nonce || BLAKE3(hs1))[0..16]
+//
+// `D` is the discovery key the two share, `nonce` that of a beacon the
+// responder sent lately (the one the initiator heard) and `hs1` the
+// handshake message that follows, which carries the initiator's ephemeral
+// keys. A tag is only good with that HS1, whose reply only the holder of
+// those ephemeral keys can read.
+
+const ADMIT_LABEL: &[u8] = b"threnody v1 2026-12-12 radio admission";
+const ADMIT_MAGIC: &[u8; 8] = b"thnadmt1";
+/// Length of an admission frame.
+pub const ADMIT_LEN: usize = ADMIT_MAGIC.len() + TAG_LEN;
+
+fn admit_tag(
+    key: &[u8; 32],
+    responder: &PublicIdentity,
+    nonce: &[u8; NONCE_LEN],
+    hs1: &[u8],
+) -> [u8; TAG_LEN] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(ADMIT_LABEL);
+    h.update(responder.as_bytes());
+    h.update(nonce);
+    h.update(blake3::hash(hs1).as_bytes());
+    let mut out = [0u8; TAG_LEN];
+    out.copy_from_slice(&h.finalize().as_bytes()[..TAG_LEN]);
+    out
+}
+
+/// The admission frame an initiator sends ahead of `hs1` to `responder`,
+/// whose beacon with `nonce` it recognised under the shared key `key`.
+pub fn admission(
+    key: &[u8; 32],
+    responder: &PublicIdentity,
+    nonce: &[u8; NONCE_LEN],
+    hs1: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ADMIT_LEN);
+    out.extend_from_slice(ADMIT_MAGIC);
+    out.extend_from_slice(&admit_tag(key, responder, nonce, hs1));
+    out
+}
+
+/// Whether `frame` is an admission frame (an HS1 is far longer).
+pub fn is_admission(frame: &[u8]) -> bool {
+    frame.len() == ADMIT_LEN && frame.starts_with(ADMIT_MAGIC)
+}
+
+/// Checks an admission frame for `hs1` sent to `responder` (us) against
+/// the nonces of our recent beacons and our contacts' shared keys. Returns
+/// the contact it shows the initiator to be.
+pub fn admitted<'a>(
+    frame: &[u8],
+    hs1: &[u8],
+    responder: &PublicIdentity,
+    nonces: &[[u8; NONCE_LEN]],
+    candidates: impl IntoIterator<Item = (&'a PublicIdentity, &'a [u8; 32])>,
+) -> Option<PublicIdentity> {
+    if !is_admission(frame) {
+        return None;
+    }
+    let got = &frame[ADMIT_MAGIC.len()..];
+    let mut found = None;
+    // Every candidate is tried, so the time taken doesn't show which matched.
+    for (peer, key) in candidates {
+        for nonce in nonces {
+            let want = admit_tag(key, responder, nonce, hs1);
+            let diff = want.iter().zip(got).fold(0u8, |d, (a, b)| d | (a ^ b));
+            if diff == 0 && found.is_none() {
+                found = Some(*peer);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::Identity;
+
+    #[test]
+    fn admission_needs_the_shared_key_the_nonce_and_the_same_hs1() {
+        let (alice, bob, carol) = (
+            Identity::generate().public(),
+            Identity::generate().public(),
+            Identity::generate().public(),
+        );
+        let (k_ab, k_ac) = ([1u8; 32], [2u8; 32]);
+        let b = beacon(&alice, &[k_ab], 0x0081, 1_791_000_000);
+        let nonce = beacon_nonce(&b).unwrap();
+        let hs1 = vec![7u8; 1300];
+        let frame = admission(&k_ab, &alice, &nonce, &hs1);
+        assert!(is_admission(&frame));
+        assert!(!is_admission(&hs1));
+        let contacts = [(&bob, &k_ab), (&carol, &k_ac)];
+        assert_eq!(
+            admitted(&frame, &hs1, &alice, &[[0; 16], nonce], contacts),
+            Some(bob)
+        );
+        // Another nonce, another HS1, another responder or no shared key.
+        assert_eq!(admitted(&frame, &hs1, &alice, &[[0; 16]], contacts), None);
+        assert_eq!(
+            admitted(&frame, &[8u8; 1300], &alice, &[nonce], contacts),
+            None
+        );
+        assert_eq!(admitted(&frame, &hs1, &carol, &[nonce], contacts), None);
+        assert_eq!(
+            admitted(&frame, &hs1, &alice, &[nonce], [(&carol, &k_ac)]),
+            None
+        );
+        let mut bad = frame.clone();
+        bad[ADMIT_LEN - 1] ^= 1;
+        assert_eq!(admitted(&bad, &hs1, &alice, &[nonce], contacts), None);
+    }
 
     #[test]
     fn approved_peers_recognise_and_others_do_not() {

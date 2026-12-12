@@ -1528,7 +1528,14 @@ impl Node {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let chan = handshake::initiate(&mut stream, &self.shared.identity, expect).await?;
+        // On a radio link, a contact that takes one gets our admission
+        // frame first, made from the beacon of its we heard.
+        let admit = (transport == RADIO)
+            .then(|| expect.and_then(|fp| self.contact_by_fingerprint(&fp)))
+            .flatten()
+            .and_then(|peer| self.radio_admission(&peer));
+        let chan =
+            handshake::initiate_admitted(&mut stream, &self.shared.identity, expect, admit).await?;
         let peer = *chan.peer();
         self.spawn_session(
             stream,
@@ -1538,6 +1545,14 @@ impl Node {
             Route::Link { transport, remote },
         );
         Ok(peer)
+    }
+
+    /// The mutually approved contact with fingerprint `fp`, if any.
+    fn contact_by_fingerprint(&self, fp: &Fingerprint) -> Option<PublicIdentity> {
+        lock(&self.shared.contacts)
+            .iter()
+            .find(|c| c.mutually_approved() && c.key.fingerprint() == *fp)
+            .map(|c| c.key)
     }
 
     /// Accepts a session over an already-connected byte stream (responder),
@@ -1551,12 +1566,46 @@ impl Node {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // On a radio link nothing that reveals who we are goes out before
+        // the initiator has shown it is a mutually approved contact (an
+        // admission frame, see `threnody_core::discovery`), unless we are
+        // discoverable or a contact on an older version may still dial
+        // without one. Otherwise the link closes without a word, before
+        // it takes a handshake place.
+        let mut claimed = None;
+        let hs1 = if transport == RADIO {
+            let first = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(&mut stream))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            if threnody_core::discovery::is_admission(&first) {
+                let hs1 = tokio::time::timeout(RADIO_FIRST_FRAME, handshake::next(&mut stream))
+                    .await
+                    .map_err(|_| NetError::Timeout)??;
+                claimed = Some(
+                    self.radio_admitted(&first, &hs1)
+                        .ok_or_else(|| NetError::Refused("not admitted".into()))?,
+                );
+                Some(hs1)
+            } else if self.discoverable() || self.radio_legacy() {
+                Some(first)
+            } else {
+                return Err(NetError::Refused("not admitted".into()));
+            }
+        } else {
+            None
+        };
         let _pass = self
             .shared
             .link_inbound
             .enter(Source::Link)
             .ok_or_else(|| NetError::Refused("too many links in their handshake".into()))?;
-        let chan = handshake::accept(&mut stream, &self.shared.identity).await?;
+        let chan = match hs1 {
+            Some(hs1) => handshake::accept_first(&mut stream, &self.shared.identity, &hs1).await?,
+            None => handshake::accept(&mut stream, &self.shared.identity).await?,
+        };
+        if claimed.is_some_and(|c| c != *chan.peer()) {
+            return Err(NetError::Refused("not the contact admitted".into()));
+        }
         let pass = self.admit(chan.peer(), Source::Link)?;
         let peer = *chan.peer();
         self.start_session(
@@ -3114,6 +3163,12 @@ fn unack(pending: &mut VecDeque<AppMessage>, id: u64) {
 /// onion cell's, so ticks carrying cells, messages or cover look the same
 /// (Appendix C, *Padding*). Urgent messages (calls, tunnel packets) are
 /// sealed plainly: they skip the ticks, so their size hides nothing.
+/// The transport label of Bluetooth LE links (`connect_stream`,
+/// `accept_stream`), where admission applies.
+const RADIO: &str = "ble";
+/// How long a radio link may take to send its first frames.
+const RADIO_FIRST_FRAME: Duration = Duration::from_secs(5);
+
 /// How long prekeys handed over on a link spare circuit sessions with
 /// the same peer from sending them: a signed prekey's rotation period.
 const PREKEYS_GIVEN_FOR: Duration = Duration::from_millis(threnody_core::prekey::SPK_ROTATE_MS);
