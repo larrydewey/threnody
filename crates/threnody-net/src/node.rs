@@ -1179,7 +1179,13 @@ impl Node {
     /// Sets the cover-traffic interval (`None` = off). Running sessions
     /// switch to it at once.
     pub fn set_constant_rate(&self, rate: Option<Duration>) {
-        self.shared.constant_rate.send_replace(rate);
+        // Sessions hear only of a real change: the apps apply the rate
+        // again on many events, and a session acts on each change.
+        self.shared.constant_rate.send_if_modified(|r| {
+            let changed = *r != rate;
+            *r = rate;
+            changed
+        });
     }
 
     /// Whether contacts are reached through onion circuits first, when two
@@ -2394,10 +2400,14 @@ where
     // first message. Until then, tracked messages wait.
     let mut peer_acks: Option<bool> = None;
 
-    let make_ticker = |rate: Option<Duration>| {
+    // `now`: the first tick at once (a new session); otherwise one period
+    // from now, so a change of rate doesn't send anything off the grid.
+    let make_ticker = |rate: Option<Duration>, now: bool| {
         rate.map(|d| {
             // No slower than the longest heartbeat a lease allows.
-            let mut t = tokio::time::interval(d.min(crate::recover::MAX_BEAT));
+            let d = d.min(crate::recover::MAX_BEAT);
+            let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { d };
+            let mut t = tokio::time::interval_at(start, d);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t
         })
@@ -2409,7 +2419,7 @@ where
     // without end. For the same reason its heartbeat is slow (see
     // `inner_beat_for`).
     let inner = via.is_some();
-    let mut ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner));
+    let mut ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner), true);
 
     let mut offered = false;
     // Whether we took an offer of theirs this session (see TunnelOffer).
@@ -2439,12 +2449,14 @@ where
         .is_some_and(|p| p.linking)
         .then(|| *lock(&shared.link_grace));
     let mut last_app = last_rx;
-    let make_heartbeat = || {
-        let mut t = tokio::time::interval(node.beat_for(inner));
+    let make_heartbeat = |beat: Duration, now: bool| {
+        let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { beat };
+        let mut t = tokio::time::interval_at(start, beat);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     };
-    let mut heartbeat = make_heartbeat();
+    let mut beat = node.beat_for(inner);
+    let mut heartbeat = make_heartbeat(beat, true);
     let mut discovery_keyed = false;
     let mut prekeys_sent = false;
     let mut push_sent = false;
@@ -2984,11 +2996,16 @@ where
                     }
                 }
                 Ok(()) = rate.changed() => {
+                    let new_beat = node.beat_for(inner);
                     // The peer's lease follows the heartbeat our `Paths`
-                    // announced: announce the new one at once, before
+                    // announced: announce a new one at once, before
                     // sending less often, or a slower rate would outlast
                     // the old lease and the peer would end the session.
-                    if paths_sent && shared.mutual(&peer) && node.supports(&peer, FEATURE_PATHS) {
+                    if new_beat != beat
+                        && paths_sent
+                        && shared.mutual(&peer)
+                        && node.supports(&peer, FEATURE_PATHS)
+                    {
                         if chan.can_send() {
                             if let Some(m) = node.paths_message(inner) {
                                 // Padded if either rate paces the link.
@@ -2999,8 +3016,17 @@ where
                             paths_sent = false;
                         }
                     }
-                    ticker = make_ticker(rate.borrow_and_update().filter(|_| !inner));
-                    heartbeat = make_heartbeat();
+                    // The new rate takes over from a period from now, and
+                    // an unchanged heartbeat keeps its grid.
+                    let new_rate = rate.borrow_and_update().filter(|_| !inner);
+                    let new_period = new_rate.map(|d| d.min(crate::recover::MAX_BEAT));
+                    if new_period != ticker.as_ref().map(tokio::time::Interval::period) {
+                        ticker = make_ticker(new_rate, false);
+                    }
+                    if new_beat != beat {
+                        beat = new_beat;
+                        heartbeat = make_heartbeat(beat, false);
+                    }
                 }
                 () = tick(&mut ticker) => {
                     if chan.can_send() {
