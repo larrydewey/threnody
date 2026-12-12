@@ -1252,7 +1252,11 @@ impl Groups {
 
     /// Whether we asked to be brought back in step and haven't been yet.
     pub fn out_of_step(&self, group: &GroupId) -> bool {
-        self.groups.get(group).is_some_and(|g| g.resync.is_some())
+        // Asked at the epoch and term we're at: any change since (a
+        // commit, a takeover, a claim) has us in step until we ask again.
+        self.groups
+            .get(group)
+            .is_some_and(|g| g.resync.is_some() && g.resync == g.sync().map(|s| (s.epoch, s.term)))
     }
 
     /// The group's epoch and epoch authenticator: equal on two members
@@ -2022,7 +2026,7 @@ impl Groups {
                 if let Some(g) = self.groups.get(&group)
                     && let Some(roster) = g.roster()?
                     && roster.owners.contains(&from)
-                    && g.resync.is_none()
+                    && !self.out_of_step(&group)
                 {
                     return Ok(Output::default());
                 }
@@ -4376,7 +4380,8 @@ mod tests {
         }
         // Dave's own (he asked to be brought back): he is asked for a key
         // package and brought back.
-        net.node(&d).groups.get_mut(&g).unwrap().resync = Some((0, 0));
+        let now = net.node(&d).groups[&g].sync().map(|s| (s.epoch, s.term));
+        net.node(&d).groups.get_mut(&g).unwrap().resync = now;
         let daves = ids[3].sign(&s);
         let before = epoch(&mut net, &d, &g);
         let out = net.node(&a).handle(c, relay(Some(daves))).unwrap();
