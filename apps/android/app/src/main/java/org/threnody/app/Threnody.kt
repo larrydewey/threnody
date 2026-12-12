@@ -696,6 +696,7 @@ object Threnody {
         val app = ctx.applicationContext
         wiping = true
         Push.forget(app)
+        runCatching { Scheduled.cancel(app) }
         runCatching { Calls.forget(app) }
         try {
             app.stopService(android.content.Intent(app, ThrenodyVpn::class.java))
