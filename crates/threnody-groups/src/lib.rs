@@ -758,6 +758,9 @@ pub struct Groups {
     legacy: bool,
     /// Working through the future-epoch buffer.
     draining: bool,
+    /// How long a member's outranking hint must stand before we ask to be
+    /// brought back ([`FORK_GRACE`]; tests shorten it).
+    fork_grace: std::time::Duration,
 }
 
 /// Whether `who` is revoked, by `known` or by one of `chains`.
@@ -861,7 +864,15 @@ impl Groups {
             known_revoked: Vec::new(),
             legacy: false,
             draining: false,
+            fork_grace: FORK_GRACE,
         }
+    }
+
+    /// Tests only: how long a member's outranking hint must stand before
+    /// [`Groups::check_forks`] asks to be brought back.
+    #[doc(hidden)]
+    pub fn set_fork_grace(&mut self, grace: std::time::Duration) {
+        self.fork_grace = grace;
     }
 
     /// A manager that behaves like a version of Threnody without group
@@ -2350,7 +2361,23 @@ impl Groups {
             && h.epoch <= ours
             && (h.epoch < ours || h.auth != g.auth())
         {
-            return self.ask_resync(from, &group);
+            // The hint is unauthenticated: from the coordinator or an owner
+            // device we ask at once; from anyone else only once it has
+            // stood for [`FORK_GRACE`] without a commit of ours (see
+            // `check_forks`), so a member can't have our signed request
+            // whenever it likes.
+            let trusted = g
+                .roster()?
+                .is_some_and(|r| r.lead == from || r.role(&from) == MemberRole::Owner);
+            if trusted {
+                return self.ask_resync(from, &group);
+            }
+            if let Some(g) = self.groups.get_mut(&group)
+                && g.outranked.is_none()
+            {
+                g.outranked = Some((from, std::time::Instant::now()));
+            }
+            return Ok(Output::default());
         }
         if epoch > ours {
             if epoch - ours > MAX_FUTURE_EPOCHS {
@@ -2544,7 +2571,7 @@ impl Groups {
             .groups
             .iter()
             .filter_map(|(id, g)| match g.outranked {
-                Some((from, at)) if at.elapsed() >= FORK_GRACE => Some((*id, from)),
+                Some((from, at)) if at.elapsed() >= self.fork_grace => Some((*id, from)),
                 _ => None,
             })
             .collect();
@@ -3513,13 +3540,13 @@ impl Groups {
             });
         }
         // Passed on by a member: only the stale device's own signed word
-        // counts (from an owner device or admin, which could remove and
-        // re-add it anyway, its word is enough). Otherwise any member could
-        // have anyone removed and re-added, dropping what it held for
-        // older epochs.
+        // counts (from one that could remove and re-add it anyway, its
+        // word is enough: an owner device, or an admin about a plain
+        // member). Otherwise any member could have anyone removed and
+        // re-added, dropping what it held for older epochs.
         let g = self.group(&group)?;
         let vouched = member.is_none()
-            || roster.role(&from).can_manage_members()
+            || authorize_proposal(&roster, &from, &ProposalKind::Remove(stale)).is_ok()
             || signature.is_some_and(|s| signed_resync(&g.mls, &stale, &sync, &s));
         // Only a member really behind us, once per term: a forged or
         // replayed request about one in step changes nothing.

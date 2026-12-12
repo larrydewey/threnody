@@ -96,6 +96,17 @@ impl Net {
         self.events.remove(id).unwrap_or_default()
     }
 
+    /// The fork grace passes: every device whose branch a member's
+    /// messages outrank asks to be brought back (see `check_forks`).
+    fn grace_passes(&mut self) {
+        let ids: Vec<PublicIdentity> = self.nodes.keys().copied().collect();
+        for id in ids {
+            self.node(&id).set_fork_grace(std::time::Duration::ZERO);
+            let out = self.node(&id).check_forks();
+            self.deliver(id, out);
+        }
+    }
+
     /// Restarts `id` from its exported state.
     fn restart(&mut self, ident: &Identity) {
         let id = ident.public();
@@ -1172,10 +1183,12 @@ fn fork_after_takeover_is_repaired() {
     for x in &p {
         net.take(x);
     }
-    // Dave writes: Carol sees she's behind and is brought back.
+    // Dave writes: Carol sees she may be behind and, once no commit has
+    // explained it for the grace, asks to be brought back.
     net.lenient = true;
     let out = net.node(&d).send_text(&g, "hello?").unwrap();
     net.deliver_only(d, out, &[c]);
+    net.grace_passes();
     assert!(net.take(&c).contains(&GroupEvent::OutOfStep { group: g }));
     assert!(in_step(&mut net, &g, &[a2, c, d]));
     assert!(!net.node(&c).out_of_step(&g));
@@ -1211,6 +1224,7 @@ fn simultaneous_takeovers_converge() {
     net.deliver(c, out);
     let out = net.node(&d).send_text(&g, "from d").unwrap();
     net.deliver(d, out);
+    net.grace_passes();
     let everyone = [a1, a2, a3, c, d];
     assert!(in_step(&mut net, &g, &everyone), "{:?}", net.errors);
     for x in everyone {
