@@ -853,6 +853,10 @@ impl Node {
         if self.large_store().is_none() {
             return false;
         }
+        // A message request's offers come at the pace its texts do.
+        if !self.request_may_write(peer) {
+            return false;
+        }
         let conv = self.conversation_for(peer);
         let contact = self.is_accepted(peer);
         self.rekey_transfers();
