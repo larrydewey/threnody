@@ -140,6 +140,8 @@ class ThrenodyService : Service() {
         /** Started by the scheduled-message alarm or at boot ([Scheduled]). */
         const val ACTION_SCHEDULED = "org.threnody.app.SCHEDULED"
         @Volatile private var running: ThrenodyService? = null
+        /** The call state the privacy settings were last applied for. */
+        @Volatile private var callApplied = false
 
         /**
          * A call started (`on`, while the app is in front, as Android
@@ -147,6 +149,11 @@ class ThrenodyService : Service() {
          * microphone, or lets go.
          */
         fun inCall(ctx: Context, on: Boolean) {
+            // Cover traffic keeps its full rate during a call (see Privacy.coverMs).
+            if (on != callApplied) {
+                callApplied = on
+                Threading.background { Threnody.applyPrivacy(ctx) }
+            }
             val s = running
             if (s != null) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post { s.foreground(on) }

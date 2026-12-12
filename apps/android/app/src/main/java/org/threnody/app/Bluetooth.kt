@@ -123,8 +123,11 @@ object Bluetooth {
             .setLegacyMode(false) // the beacon needs more than 31 bytes
             .setConnectable(true)
             .setScannable(false)
-            .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
-            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+            // Every 250 ms at medium power rather than every 100 ms at high,
+            // around the clock: a scanning phone still hears it within
+            // seconds, at a fraction of the radio time.
+            .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
             .build()
         fun data() = AdvertiseData.Builder()
             .addServiceData(uuid, node.bleBeacon(psm.toUShort()))
@@ -156,18 +159,48 @@ object Bluetooth {
         next(null)
     }
 
-    private fun settings() = ScanSettings.Builder()
+    private fun settings(dark: Boolean) = ScanSettings.Builder()
         .setLegacy(false)
         .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
-        .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+        .setScanMode(if (dark) ScanSettings.SCAN_MODE_LOW_POWER else ScanSettings.SCAN_MODE_BALANCED)
         .build()
+
+    /** The continuous scan's scanner and callback, once [watch] started it. */
+    private var watching: Pair<android.bluetooth.le.BluetoothLeScanner, ScanCallback>? = null
+    /** The screen is off: the continuous scan runs in low power. */
+    @Volatile private var dark = false
+    /** The scan mode the continuous scan last started with. */
+    private var scanningDark = false
+    /**
+     * Android stops delivering results to an app that starts more than five
+     * scans in 30 s, so a mode change waits for the screen to settle.
+     */
+    private const val RESCAN_AFTER_MS = 10_000L
+    private val rescan = Runnable {
+        val (scanner, cb) = watching ?: return@Runnable
+        if (scanningDark == dark) return@Runnable
+        try {
+            scanner.stopScan(cb)
+            scanningDark = dark
+            scanner.startScan(listOf(filter()), settings(dark), cb)
+        } catch (e: Exception) {
+            Threnody.say("! Bluetooth rescan: ${e.message}")
+        }
+    }
+
+    /** The screen went off or on: scan in low power while it is off. */
+    fun screen(off: Boolean) {
+        dark = off
+        main.removeCallbacks(rescan)
+        main.postDelayed(rescan, RESCAN_AFTER_MS)
+    }
 
     private fun filter() = ScanFilter.Builder().setServiceData(uuid, ByteArray(0), ByteArray(0)).build()
 
     /** Scans for as long as the process lives, dialing recognised contacts. */
     private fun watch(adapter: BluetoothAdapter, node: ThrenodyNode) {
         val scanner = adapter.bluetoothLeScanner ?: return Threnody.say("! no Bluetooth scanner")
-        scanner.startScan(listOf(filter()), settings(), object : ScanCallback() {
+        val cb = object : ScanCallback() {
             override fun onScanResult(type: Int, r: ScanResult) {
                 val data = r.scanRecord?.getServiceData(uuid) ?: return
                 val dial = node.bleHeard(data) ?: return
@@ -175,7 +208,10 @@ object Bluetooth {
                 Threading.io { dial(node, r.device, dial.psm.toInt(), dial.peer) }
             }
             override fun onScanFailed(code: Int) = Threnody.say("! Bluetooth scan failed ($code)")
-        })
+        }
+        scanningDark = dark
+        scanner.startScan(listOf(filter()), settings(dark), cb)
+        watching = scanner to cb
     }
 
     /** Lists every Threnody advert heard for 8 seconds (for manual connects). */

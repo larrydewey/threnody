@@ -47,13 +47,24 @@ object Privacy {
     private const val TUNNELS = "wireguard_tunnels"
     private const val NOTIFY_PRIVATE = "private_notifications"
     private const val AUTO_FETCH = "fetch_from_own_devices"
+    private const val SLOW_DARK = "slow_cover_screen_off"
 
     /** Cover interval on Wi-Fi and other unmetered networks. */
     const val COVER_UNMETERED_MS = 2_000u
     /** On metered (mobile) data: ~110 MB a day per connected contact. */
     const val COVER_METERED_MS = 10_000u
 
+    /**
+     * While the screen is off (with [slowCoverScreenOff]): a frame every 2 s
+     * per session kept the radio and CPU from ever sleeping, and the app
+     * used most of the battery. Peers learn the new beat at once (`Paths`),
+     * so sessions survive the change.
+     */
+    const val COVER_SCREEN_OFF_MS = 30_000u
+
     @Volatile var metered = false
+    /** The screen is off (kept by [Threnody]). */
+    @Volatile var screenOff = false
 
     private const val TIMER = "default_timer"
     private const val SECRET_ONCE = "secrets_view_once"
@@ -83,6 +94,12 @@ object Privacy {
      * the difference between a second and a minute).
      */
     fun paceMessages(ctx: Context) = prefs(ctx).getBoolean(PACE, false)
+    /**
+     * Cover traffic slows to [COVER_SCREEN_OFF_MS] while the screen is off
+     * (on unless turned off). The cost: an observer can tell when the
+     * screen is off.
+     */
+    fun slowCoverScreenOff(ctx: Context) = prefs(ctx).getBoolean(SLOW_DARK, true)
     fun onionFirst(ctx: Context) = prefs(ctx).getBoolean(ONION, true)
     fun stripMetadata(ctx: Context) = prefs(ctx).getBoolean(STRIP, true)
     /**
@@ -194,6 +211,11 @@ object Privacy {
         Threnody.applyPrivacy(ctx)
     }
 
+    fun setSlowCoverScreenOff(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(SLOW_DARK, on).apply()
+        Threnody.applyPrivacy(ctx)
+    }
+
     fun setPaceMessages(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(PACE, on).apply()
         Threnody.applyPrivacy(ctx)
@@ -207,6 +229,8 @@ object Privacy {
     /** The cover interval to use now, or null when the user turned it off. */
     fun coverMs(ctx: Context): UInt? = when {
         !coverTraffic(ctx) -> null
+        // Not in a call: the proximity sensor turns the screen off at the ear.
+        screenOff && Calls.current == null && slowCoverScreenOff(ctx) -> COVER_SCREEN_OFF_MS
         metered -> COVER_METERED_MS
         else -> COVER_UNMETERED_MS
     }
