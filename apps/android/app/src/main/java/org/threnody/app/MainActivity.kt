@@ -1078,8 +1078,13 @@ class MainActivity : Activity() {
                     "about 110 MB a day per contact on mobile data"
                 else "An observer can see when messages are sent"
             }) { Privacy.setCoverTraffic(ctx, it) }
+            toggle("Save battery with the screen off", { Privacy.slowCoverScreenOff(ctx) }, {
+                if (it) "Cover traffic slows to one beat every 30 s while the screen is off, so the phone can sleep. " +
+                    "An observer can tell when your screen is off"
+                else "Cover traffic keeps its full rate with the screen off: it hides more, but uses much more battery"
+            }) { Privacy.setSlowCoverScreenOff(ctx, it) }
             toggle("Hide when I send", { Privacy.paceMessages(ctx) }, {
-                if (it) "Messages wait for the next cover-traffic beat (up to 2 s on Wi-Fi, 10 s on mobile data), so sending looks like idling"
+                if (it) "Messages wait for the next cover-traffic beat (up to 2 s on Wi-Fi, 10 s on mobile data, 30 s with the screen off), so sending looks like idling"
                 else "Messages go at once and arrive faster, but an observer can see when you send"
             }) { Privacy.setPaceMessages(ctx, it) }
             toggle("Onion routing first", { Privacy.onionFirst(ctx) }, {

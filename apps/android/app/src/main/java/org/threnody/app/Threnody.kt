@@ -98,6 +98,7 @@ object Threnody {
         Handles.resume(ctx.applicationContext, it)
         redialOnNetwork(ctx.applicationContext, it)
         keepStandby(ctx.applicationContext, it)
+        watchScreen(ctx.applicationContext)
         nameThisDevice(it)
         sweepMedia(ctx.applicationContext, it)
     }
@@ -566,6 +567,32 @@ object Threnody {
             applyPrivacy(ctx)
             say("* ${if (metered) "metered" else "unmetered"} network: cover traffic every ${Privacy.coverMs(ctx) ?: "—"} ms")
         }
+    }
+
+    /**
+     * Follows the screen: with it off, cover traffic slows (if allowed,
+     * see [Privacy.slowCoverScreenOff]) and Bluetooth scans in low power,
+     * so the phone can sleep between beats.
+     */
+    private fun watchScreen(ctx: Context) {
+        val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+        fun apply(off: Boolean) {
+            if (off == Privacy.screenOff) return
+            Privacy.screenOff = off
+            applyPrivacy(ctx)
+            Bluetooth.screen(off)
+            say("* screen ${if (off) "off" else "on"}: cover traffic every ${Privacy.coverMs(ctx) ?: "—"} ms")
+        }
+        apply(pm?.isInteractive == false)
+        val filter = android.content.IntentFilter().apply {
+            addAction(android.content.Intent.ACTION_SCREEN_ON)
+            addAction(android.content.Intent.ACTION_SCREEN_OFF)
+        }
+        ctx.registerReceiver(object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: android.content.Intent) {
+                apply(i.action == android.content.Intent.ACTION_SCREEN_OFF)
+            }
+        }, filter)
     }
 
     /** Where the main identity's node keeps its files. */
