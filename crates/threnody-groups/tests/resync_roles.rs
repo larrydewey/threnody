@@ -10,6 +10,8 @@ use threnody_groups::{
     GroupEvent, GroupId, GroupWire, Groups, Outgoing, Output, RosterChange, SyncHint,
 };
 
+type Answer = Option<(SyncHint, Option<[u8; 64]>)>;
+
 struct Net {
     nodes: HashMap<PublicIdentity, Groups>,
     events: HashMap<PublicIdentity, Vec<GroupEvent>>,
@@ -145,11 +147,14 @@ fn an_admin_may_still_pass_on_a_plain_members_request() {
     for q in &p {
         net.take(q);
     }
-    let e0 = epoch(&mut net, &c, &g);
-    net.deliver(b, passed_on(a, g, &c));
+    // The coordinator takes the admin's word and asks c for a key package
+    // (which c answers once it has asked to be brought back itself).
+    let wire = passed_on(a, g, &c).send.remove(0).wire;
+    let out = net.node(&a).handle(b, wire).unwrap();
     assert!(
-        epoch(&mut net, &c, &g) > e0,
-        "an admin passing on a member's request still brings it back"
+        matches!(&out.send[..], [o] if o.to == c
+            && matches!(o.wire, GroupWire::KeyPackageRequest { .. })),
+        "an admin passing on a member's request is taken"
     );
 }
 
@@ -224,5 +229,87 @@ fn a_members_unconfirmed_hint_gets_no_signed_request() {
         before,
         net.node(&c).epoch_state(&g).unwrap(),
         "c, in step, was brought back on d's word"
+    );
+}
+
+/// Even once a member's hint has stood for the grace (nothing but a commit
+/// clears it), the request a device then signs can't have it, in step,
+/// brought back after the coordinator changes.
+#[test]
+fn a_hint_that_stood_for_the_grace_gets_no_re_add_later() {
+    let ids = people(5);
+    let (mut net, p, g) = team(&ids);
+    let (a, a2, c, d) = (p[0], p[1], p[2], p[3]);
+    let out = net
+        .node(&a)
+        .change_roster(&g, &[RosterChange::AddOwners(vec![a2])])
+        .unwrap();
+    net.deliver(a, out);
+    let out = net.node(&a).promote(&g, c).unwrap();
+    net.deliver(a, out);
+    for q in &p {
+        net.take(q);
+    }
+    // d's text to c carries a hint that doesn't match the group's state.
+    let mut out = net.node(&d).send_text(&g, "hi").unwrap();
+    out.send.retain(|o| o.to == c);
+    let mut hint = None;
+    for o in &mut out.send {
+        if let GroupWire::Message { sync: Some(h), .. } = &mut o.wire {
+            h.term += 7;
+            h.auth = [0x55; 8];
+            hint = Some(*h);
+        }
+    }
+    let capture = |res: Output, answered: &mut Answer| {
+        for s in res.send {
+            if let (
+                true,
+                GroupWire::Resync {
+                    sync, signature, ..
+                },
+            ) = (s.to == d, s.wire)
+            {
+                *answered = Some((sync, signature));
+            }
+        }
+    };
+    let mut answered = None;
+    for o in out.send {
+        let wire = GroupWire::decode(&o.wire.encode().unwrap()).unwrap();
+        let res = net.node(&c).handle(d, wire).unwrap();
+        capture(res, &mut answered);
+    }
+    // No commit comes; the grace passes and a peer connects.
+    net.node(&c).set_fork_grace(std::time::Duration::ZERO);
+    let res = net.node(&c).check_forks();
+    capture(res, &mut answered);
+    let (sync, signature) = answered.unwrap_or((hint.expect("a hint"), None));
+    let out = net
+        .node(&a)
+        .change_roster(&g, &[RosterChange::Lead(a2)])
+        .unwrap();
+    net.deliver(a, out);
+    for q in &p {
+        net.take(q);
+    }
+    let before = net.node(&c).epoch_state(&g).unwrap();
+    let out = Output {
+        send: vec![Outgoing {
+            to: a2,
+            wire: GroupWire::Resync {
+                group: g,
+                member: Some(*c.as_bytes()),
+                sync,
+                signature,
+            },
+        }],
+        events: vec![],
+    };
+    net.deliver(d, out);
+    assert_eq!(
+        before,
+        net.node(&c).epoch_state(&g).unwrap(),
+        "c, in step, was brought back on a request it signed after the grace"
     );
 }

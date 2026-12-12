@@ -1275,7 +1275,8 @@ fn forged_resync_causes_no_churn() {
         assert!(net.node(&a2).handle(c, relayed).unwrap().send.is_empty());
     }
     // A Dave really behind, asking himself, is brought back once per term,
-    // not twice.
+    // not twice: asking again while that waits for his key package only
+    // has him asked again.
     let stale = GroupWire::Resync {
         group: g,
         member: None,
@@ -1287,7 +1288,13 @@ fn forged_resync_causes_no_churn() {
         &first.send[..],
         [o] if o.to == d && matches!(o.wire, GroupWire::KeyPackageRequest { .. })
     ));
-    assert!(net.node(&a2).handle(d, stale).unwrap().send.is_empty());
+    let again = net.node(&a2).handle(d, stale).unwrap();
+    assert!(
+        again
+            .send
+            .iter()
+            .all(|o| o.to == d && matches!(o.wire, GroupWire::KeyPackageRequest { .. }))
+    );
 }
 
 #[test]

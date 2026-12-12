@@ -2012,14 +2012,29 @@ impl Groups {
             ));
         }
         match wire {
-            GroupWire::KeyPackageRequest { group, name } => Ok(Output {
-                send: vec![],
-                events: vec![GroupEvent::InviteRequested {
-                    group,
-                    name: truncate(&name),
-                    peer: from,
-                }],
-            }),
+            GroupWire::KeyPackageRequest { group, name } => {
+                // For a group we're in, an owner device's request for our
+                // key package is a re-add to bring us back in step: not
+                // taken while we haven't asked for one. Otherwise a signed
+                // request a member once got from us could have us removed
+                // and re-added later, in step. (Anyone else's, a successor's
+                // claim say, still needs consent; see the node.)
+                if let Some(g) = self.groups.get(&group)
+                    && let Some(roster) = g.roster()?
+                    && roster.owners.contains(&from)
+                    && g.resync.is_none()
+                {
+                    return Ok(Output::default());
+                }
+                Ok(Output {
+                    send: vec![],
+                    events: vec![GroupEvent::InviteRequested {
+                        group,
+                        name: truncate(&name),
+                        peer: from,
+                    }],
+                })
+            }
             GroupWire::KeyPackage { group, key_package } => {
                 self.on_key_package(from, group, &key_package)
             }
@@ -3555,12 +3570,28 @@ impl Groups {
             || self.is_revoked(&stale)
             || !members.contains(&stale)
             || sync.rank() >= roster.rank()
-            || self
-                .repairs
-                .iter()
-                .any(|(g, p, t)| *g == group && *p == stale && *t == roster.term)
         {
             return Ok(Output::default());
+        }
+        let repaired = self
+            .repairs
+            .iter()
+            .any(|(g, p, t)| *g == group && *p == stale && *t == roster.term);
+        // Once a term; but while that repair still waits for the device's
+        // key package (it ignored our request, not having asked then), a
+        // new request of its own has us ask again. Nothing is removed
+        // until the key package comes.
+        if repaired {
+            if !self.pending_adds.contains(&(group, stale)) {
+                return Ok(Output::default());
+            }
+            return Ok(Output {
+                send: vec![Outgoing {
+                    to: stale,
+                    wire: GroupWire::KeyPackageRequest { group, name },
+                }],
+                events: vec![],
+            });
         }
         self.repairs.push((group, stale, roster.term));
         if !self.pending_adds.contains(&(group, stale)) {
@@ -4343,7 +4374,9 @@ mod tests {
         for sig in [None, Some(carols)] {
             assert!(net.node(&a).handle(c, relay(sig)).unwrap().send.is_empty());
         }
-        // Dave's own: he is asked for a key package and brought back.
+        // Dave's own (he asked to be brought back): he is asked for a key
+        // package and brought back.
+        net.node(&d).groups.get_mut(&g).unwrap().resync = Some((0, 0));
         let daves = ids[3].sign(&s);
         let before = epoch(&mut net, &d, &g);
         let out = net.node(&a).handle(c, relay(Some(daves))).unwrap();
