@@ -80,10 +80,6 @@ fn team(ids: &[Identity]) -> (Net, Vec<PublicIdentity>, GroupId) {
     (net, p, g)
 }
 
-fn epoch(net: &mut Net, p: &PublicIdentity, g: &GroupId) -> u64 {
-    net.node(p).epoch_state(g).unwrap().0
-}
-
 const BEHIND: SyncHint = SyncHint {
     epoch: 0,
     term: 0,
