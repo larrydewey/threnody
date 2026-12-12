@@ -1539,7 +1539,7 @@ impl Node {
             self.seek(peer);
             self.hold(peer, msg, tag);
         }
-        self.append_file(
+        let _ = self.append_file(
             peer,
             true,
             FileNote {
@@ -1842,7 +1842,7 @@ impl Node {
     /// disappearing-message timer. Sending through [`Node::send_file`]
     /// records it already.
     pub fn record_file(&self, peer: &PublicIdentity, outgoing: bool, file: FileNote) {
-        self.append_file(peer, outgoing, file, "", 0, 0);
+        let _ = self.append_file(peer, outgoing, file, "", 0, 0);
     }
 
     /// Records a received file, with its caption and the sender's id for
@@ -1855,7 +1855,7 @@ impl Node {
         caption: &str,
         remote_id: u64,
     ) {
-        self.append_file(peer, false, file, caption, 0, remote_id);
+        let _ = self.append_file(peer, false, file, caption, 0, remote_id);
     }
 
     pub(crate) fn append_file(
@@ -1866,7 +1866,7 @@ impl Node {
         caption: &str,
         local_id: u64,
         remote_id: u64,
-    ) {
+    ) -> bool {
         let conv = self.conversation_for(peer);
         // A message request's file is noted within the same bounds as its
         // texts: its caption cut, and only while the request has room.
@@ -1882,7 +1882,7 @@ impl Node {
                 .history(conv)
                 .is_ok_and(|h| request_room(&h, caption.len() + file.name.len()));
             if !room {
-                return;
+                return false;
             }
         }
         let timer = self.effective_timer(conv);
@@ -1893,7 +1893,7 @@ impl Node {
             *peer.as_bytes()
         };
         if !outgoing && remote_id != 0 && self.fill_in_received(conv, device, remote_id, &file) {
-            return;
+            return true;
         }
         // A contact's file reaches only this device: our others hear of
         // it from us. A message request's stays here, as its texts do.
@@ -1932,6 +1932,7 @@ impl Node {
         if let Some(e) = received {
             self.push_received_file(conv, &e);
         }
+        true
     }
 
     /// For a file `device` sent us under `remote_id`: if another of our

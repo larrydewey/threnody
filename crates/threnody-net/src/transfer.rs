@@ -816,7 +816,7 @@ impl Node {
                 self.hold(peer, msg, tag);
             }
         }
-        self.append_file(
+        let _ = self.append_file(
             peer,
             true,
             FileNote {
@@ -891,7 +891,7 @@ impl Node {
                 self.save_incoming(&t);
             }
         }
-        self.append_file(
+        let noted = self.append_file(
             peer,
             false,
             FileNote {
@@ -907,8 +907,17 @@ impl Node {
             0,
             offer.id,
         );
+        // A message request's offer past what the request keeps is
+        // dropped, as its texts are; one kept holds no more caption than
+        // its history does.
+        if !contact && !noted {
+            return false;
+        }
         let auto = wants_auto(&offer, contact, self.on_mobile());
         let mut offer = offer;
+        if !contact {
+            offer.caption = crate::history::bounded_request_text(&offer.caption).into_owned();
+        }
         // Kept on its own, not with the offers (rewritten as downloads go).
         let thumbnail = clean_thumbnail(std::mem::take(&mut offer.thumbnail));
         {
