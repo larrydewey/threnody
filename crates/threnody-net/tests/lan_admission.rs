@@ -144,3 +144,47 @@ async fn a_contact_from_a_local_address_is_admitted() {
         assert_eq!(got.unwrap(), bob.identity(), "quic: {quic}");
     }
 }
+
+/// What a throwaway identity learns over TCP from `src`.
+async fn tcp_probe_from(
+    src: std::net::IpAddr,
+    dst: std::net::SocketAddr,
+) -> Option<threnody_core::PublicIdentity> {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(std::net::SocketAddr::new(src, 0)).unwrap();
+    let mut s = sock.connect(dst).await.unwrap();
+    let me = Identity::generate();
+    let (ini, hs1) = Initiator::start(&me).unwrap();
+    write_frame(&mut s, &hs1).await.ok()?;
+    let hs2 = timeout(Duration::from_secs(5), read_frame(&mut s))
+        .await
+        .ok()?
+        .ok()??;
+    ini.authenticate(&hs2).ok().map(|a| *a.peer())
+}
+
+/// A source on one of the device's own networks counts as local whatever
+/// its address range (here the address of the interface the default route
+/// uses; nothing is tested where that is already a private address).
+#[tokio::test]
+async fn an_unknown_initiator_on_the_same_network_learns_nothing_whatever_its_range() {
+    let u = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    if u.connect("198.51.100.1:9").is_err() {
+        eprintln!("skipped: no route");
+        return;
+    }
+    let on_link = u.local_addr().unwrap().ip();
+    if on_link.is_loopback() || threnody_core::discovery::is_local_address(on_link) {
+        eprintln!("skipped: interface address {on_link} is private already");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (n, _rx) = node(dir.path(), "n");
+    let bound = n.listen("0.0.0.0:0").await.unwrap();
+    let dst = std::net::SocketAddr::new(on_link, bound.port());
+    assert_eq!(
+        tcp_probe_from(on_link, dst).await,
+        None,
+        "an unknown initiator on the same network ({on_link}) learned who the device is"
+    );
+}

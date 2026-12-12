@@ -202,7 +202,7 @@ impl Node {
     /// connected, and at most once per [`REDIAL_AFTER`], backing off while
     /// dials bring no session (see [`redial_after`]).
     fn should_dial(&self, peer: &PublicIdentity, last_dial: &mut Dials) -> bool {
-        self.should_dial_with(peer, last_dial, false, Instant::now())
+        self.should_dial_with(peer, last_dial, false)
     }
 
     fn should_dial_with(
@@ -210,7 +210,6 @@ impl Node {
         peer: &PublicIdentity,
         last_dial: &mut Dials,
         fallback: bool,
-        now: Instant,
     ) -> bool {
         let connected = self.sessions().iter().any(|s| s.peer == *peer);
         if connected {
@@ -220,14 +219,13 @@ impl Node {
         }
         let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
         let last = last_dial.get(peer).copied();
-        let recently =
-            last.is_some_and(|(t, failed)| now.saturating_duration_since(t) < redial_after(failed));
+        let recently = last.is_some_and(|(t, failed)| t.elapsed() < redial_after(failed));
         if !we_dial || recently {
             return false;
         }
         // Not connected since the last dial: that one brought no session.
         let failed = last.map_or(0, |(_, f)| f.saturating_add(1));
-        last_dial.insert(*peer, (now, failed));
+        last_dial.insert(*peer, (Instant::now(), failed));
         true
     }
 
@@ -453,7 +451,7 @@ impl Node {
             *last = now;
             let since = *since;
             let fallback = now.saturating_duration_since(since) >= BLE_FALLBACK_AFTER;
-            self.should_dial_with(peer, dials, fallback, now)
+            self.should_dial_with(peer, dials, fallback)
         })
     }
 
