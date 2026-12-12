@@ -819,7 +819,10 @@ impl Node {
             knock.seal_to(&rk, &rec.id)
         }
         .map_err(|e| NetError::NotAllowed(e.to_string()))?;
-        put(&dht, &rk, &value, now_ms())
+        // Knock slots are shared by finders of every version, whose
+        // sequence numbers are millisecond times.
+        let seq = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        put(&dht, &rk, &value, seq)
             .await
             .map_err(|e| NetError::NoRoute(format!("knocking failed: {e}")))
     }
@@ -895,7 +898,8 @@ impl Node {
             return;
         }
         let Ok(value) = record.seal(&rk) else { return };
-        let note = match put(dht, &rk, &value, record.candidates.issued_ms).await {
+        let seq = threnody_core::rendezvous::dht_seq(record.candidates.issued_ms / 1000, ep);
+        let note = match put(dht, &rk, &value, seq).await {
             Ok(()) => {
                 if let Some(o) = lock(slot).as_mut()
                     && o.spot == spot
@@ -1011,10 +1015,9 @@ async fn put(
     dht: &AsyncDht,
     rk: &RecordKeys,
     value: &[u8],
-    seq_ms: u64,
+    seq: i64,
 ) -> std::result::Result<(), String> {
     let signer = SigningKey::from_bytes(&rk.signing_seed);
-    let seq = i64::try_from(seq_ms).unwrap_or(i64::MAX);
     let item = MutableItem::new(signer, value, seq, Some(&rk.salt));
     dht.put_mutable(item, None)
         .await

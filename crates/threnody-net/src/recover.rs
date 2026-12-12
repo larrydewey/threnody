@@ -700,7 +700,7 @@ impl Node {
                     let rk = slot_key(&slot, &me);
                     let value = rendezvous::seal_record(&rk, &record).ok()?;
                     let signer = SigningKey::from_bytes(&rk.signing_seed);
-                    let seq = i64::try_from(record.issued_ms).unwrap_or(i64::MAX);
+                    let seq = rendezvous::steady_dht_seq(record.issued_ms / 1000);
                     let item = MutableItem::new(signer, &value, seq, Some(&rk.salt));
                     Some((peer, dht.put_mutable(item, None).await.is_ok()))
                 });
