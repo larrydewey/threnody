@@ -923,4 +923,68 @@ mod tests {
         }
         assert!(RelayMsg::decode(&[0xa1, 0x00, 0x01]).is_err());
     }
+
+    /// A session channel pair, as a handshake makes it, warmed up both ways.
+    fn channel_pair() -> (threnody_core::SecureChannel, threnody_core::SecureChannel) {
+        use threnody_core::handshake::{Initiator, Responder};
+        let a = threnody_core::Identity::generate();
+        let b = threnody_core::Identity::generate();
+        let (ini, m1) = Initiator::start(&a).unwrap();
+        let (resp, m2) = Responder::respond(&b, &m1).unwrap();
+        let (m3, ea) = ini.finish(&m2).unwrap();
+        let mut ca = threnody_core::SecureChannel::from(ea);
+        let mut cb = threnody_core::SecureChannel::from(resp.finish(&m3).unwrap());
+        let f = ca.seal(&AppMessage::Cover).unwrap();
+        cb.open(&f).unwrap();
+        let f = cb.seal(&AppMessage::Cover).unwrap();
+        ca.open(&f).unwrap();
+        (ca, cb)
+    }
+
+    // Texts of up to about 4 KB in a relay circuit go at one size on the
+    // link, whether it paces (pads to at least PAD_LINK) or not, and the
+    // circuit's own cover goes at that size too.
+    #[test]
+    fn relayed_texts_up_to_4kb_go_at_one_size() {
+        use threnody_core::message::PAD_LINK;
+        let (mut inner_a, _inner_b) = channel_pair();
+        let (mut link_a, _link_b) = channel_pair();
+        let relayed = |link: &mut threnody_core::SecureChannel, inner: Vec<u8>, paced: bool| {
+            let data = RelayMsg::Data {
+                circ: u64::MAX,
+                frame: inner,
+            }
+            .encode()
+            .unwrap();
+            crate::node::seal_link(link, &AppMessage::Relay(data), paced)
+                .unwrap()
+                .len()
+        };
+        let cover = crate::node::seal_frame(true, &mut inner_a, &AppMessage::Cover, false).unwrap();
+        let mut sizes = Vec::new();
+        for paced in [true, false] {
+            let want = relayed(&mut link_a, cover.clone(), paced);
+            for chars in [10usize, 500, 900, 1000, 2000, 4000] {
+                let text = AppMessage::Text {
+                    sent_ms: 1_700_000_000_000,
+                    body: "x".repeat(chars),
+                    expires_in_s: None,
+                    id: 0x1234_5678_9abc_def0,
+                    quote: None,
+                    forwarded: false,
+                    preview: None,
+                    card: None,
+                };
+                let inner = crate::node::seal_frame(true, &mut inner_a, &text, false).unwrap();
+                assert_eq!(inner.len(), cover.len(), "{chars} chars");
+                let outer = relayed(&mut link_a, inner, paced);
+                if outer != want {
+                    sizes.push((paced, chars, outer, want));
+                }
+            }
+        }
+        assert!(sizes.is_empty(), "relayed texts at another size: {sizes:?}");
+        // The 8 KiB bucket on the link.
+        assert!(relayed(&mut link_a, cover, true) < 2 * 2 * PAD_LINK);
+    }
 }

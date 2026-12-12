@@ -645,6 +645,14 @@ final class NodeStore: ObservableObject {
         return conversation(device, persona: persona)?.title ?? Self.short(device)
     }
 
+    /// For `seconds` (0 stops it), the main identity's node answers people
+    /// new to it on the local network, not only contacts that show who they
+    /// are first (discoverable mode, Appendix E).
+    func setDiscoverable(seconds: UInt32) {
+        guard let n = node else { return }
+        Task.detached(priority: .userInitiated) { n.setDiscoverable(seconds: seconds) }
+    }
+
     /// Our invite on this device's current address, if it has one.
     func invite() -> String? {
         guard let n = node else { return nil }

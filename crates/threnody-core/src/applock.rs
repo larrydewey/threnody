@@ -381,6 +381,24 @@ fn mono_wait(dir: &std::path::Path) -> Option<std::time::Duration> {
     w.iter().find(|(d, _)| d == dir).map(|(_, t)| *t - now)
 }
 
+/// Data directories this process has checked an entry for. The first
+/// check after a start re-arms the monotonic wait from the saved failure
+/// count, so restarting the app (and setting the clock forward) doesn't
+/// clear the back-off.
+static MONO_SEEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this is the first time this process looks at `dir`'s lock.
+fn first_look(dir: &std::path::Path) -> bool {
+    let mut seen = MONO_SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.iter().any(|d| d == dir) {
+        return false;
+    }
+    seen.push(dir.to_path_buf());
+    true
+}
+
 fn set_mono_wait(dir: &std::path::Path, wait: Option<std::time::Duration>) {
     let mut w = MONO_WAIT
         .lock()
@@ -653,6 +671,14 @@ impl Home {
             return Ok(Verdict::Wait {
                 retry_at_ms: body.retry_at_ms,
             });
+        }
+        // A new process doesn't know how long ago the last wrong entry
+        // was on the monotonic clock: it waits out the current delay again.
+        if first_look(self.dir()) && mono_wait(self.dir()).is_none() {
+            let delay = delay_ms(body.failures);
+            if delay > 0 {
+                set_mono_wait(self.dir(), Some(std::time::Duration::from_millis(delay)));
+            }
         }
         if now_ms < body.retry_at_ms {
             return Ok(Verdict::Wait {
@@ -1357,8 +1383,68 @@ mod tests {
             check(&h, PIN, T + 86_400_000),
             Verdict::Wait { .. }
         ));
+        // Restarting the app doesn't skip it either: the new process waits
+        // out the current delay again.
+        simulate_restart(h.dir());
+        assert!(matches!(
+            check(&h, PIN, T + 86_400_000),
+            Verdict::Wait { .. }
+        ));
+        // Once that wait has passed on the monotonic clock, the PIN works.
         set_mono_wait(h.dir(), None);
         assert_eq!(check(&h, PIN, T + 86_400_000), Verdict::Unlock);
         MONO_ON.with(|c| c.set(false));
+    }
+
+    /// Stands in for the app being stopped and opened again: drops this
+    /// process's in-memory back-off state for `dir`.
+    fn simulate_restart(dir: &std::path::Path) {
+        set_mono_wait(dir, None);
+        MONO_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|d| d != dir);
+    }
+
+    // Stopping the app and setting the wall clock to the saved retry time
+    // before every entry doesn't skip the back-off: right after a restart,
+    // with no monotonic time having passed, an entry is refused unchecked
+    // and not counted.
+    #[test]
+    fn restart_plus_clock_forward_does_not_skip_the_wait() {
+        MONO_ON.with(|c| c.set(true));
+        let (_t, h) = home();
+        pin_lock(&h);
+        let mut now = T;
+        let mut retry = 0;
+        for _ in 0..FREE_ATTEMPTS {
+            match check(&h, "0000", now) {
+                Verdict::Wrong { retry_at_ms } => retry = retry_at_ms,
+                v => panic!("{v:?}"),
+            }
+        }
+        assert!(retry > now);
+        assert_eq!(failures(&h), FREE_ATTEMPTS);
+
+        let mut checked = 0;
+        for i in 0..50u32 {
+            simulate_restart(h.dir());
+            now = now.max(retry) + 1;
+            match check(&h, &format!("{:04}", 1000 + i), now) {
+                Verdict::Wrong { retry_at_ms } => {
+                    checked += 1;
+                    retry = retry_at_ms;
+                }
+                Verdict::Wait { retry_at_ms } => retry = retry.max(retry_at_ms),
+                v => panic!("{v:?}"),
+            }
+        }
+        let fails = failures(&h);
+        MONO_ON.with(|c| c.set(false));
+        assert_eq!(
+            checked, 0,
+            "{checked} entries were checked during the wait after restarts"
+        );
+        assert_eq!(fails, FREE_ATTEMPTS);
     }
 }

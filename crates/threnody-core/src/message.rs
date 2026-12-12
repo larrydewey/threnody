@@ -22,6 +22,13 @@ pub const PAD_STEP_MAX: usize = 64 * 1024;
 /// cells and short messages on such a link are then one size, so an
 /// observer can't tell ticks that carry circuit traffic from idle ones.
 pub const PAD_LINK: usize = 4096;
+/// Padded plaintext of every frame a session inside a relay or onion
+/// circuit sends (call media aside, and anything larger). With the
+/// ratchet header (2,415 bytes) and the relay's wrapping it makes a link
+/// frame of the 8 KiB bucket, the smallest that holds a text of about
+/// 4 KB: so on every hop texts up to that size, cover and control
+/// messages are one size.
+pub const PAD_CIRCUIT: usize = 5632;
 /// Largest file a single message may carry.
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 /// `File` flag (key 6): the sender marked it sensitive.
@@ -125,6 +132,9 @@ pub const FEATURE_LARGE_FILES: u64 = 524288;
 pub const FEATURE_CARDS: u64 = 1_048_576;
 /// `Hello` feature bit: this side takes `Theme` (Appendix W).
 pub const FEATURE_THEMES: u64 = 2_097_152;
+/// The peer sends an admission frame before its handshake on radio links,
+/// and its radio listener answers only admitted contacts (Appendix K).
+pub const FEATURE_ADMIT: u64 = 4_194_304;
 
 /// What a deletion leaves where the messages were (`Delete`'s flags).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,6 +173,7 @@ impl DeleteMode {
 }
 pub const FEATURES: u64 = FEATURE_CARDS
     | FEATURE_THEMES
+    | FEATURE_ADMIT
     | FEATURE_ACKS
     | FEATURE_DELETE
     | FEATURE_EDIT
@@ -1202,6 +1213,7 @@ mod tests {
             FEATURE_LARGE_FILES,
             FEATURE_CARDS,
             FEATURE_THEMES,
+            FEATURE_ADMIT,
         ];
         let mut all = 0;
         for b in bits {

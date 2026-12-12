@@ -226,11 +226,15 @@ object Privacy {
         Threnody.applyPrivacy(ctx)
     }
 
-    /** The cover interval to use now, or null when the user turned it off. */
-    fun coverMs(ctx: Context): UInt? = when {
+    /**
+     * The cover interval to use now on a network that is [metered] or not,
+     * or null when the user turned it off. With [followScreen] false (an
+     * anonymous identity) it never slows for the screen or a call.
+     */
+    fun coverMs(ctx: Context, metered: Boolean = Privacy.metered, followScreen: Boolean = true): UInt? = when {
         !coverTraffic(ctx) -> null
         // Not in a call: the proximity sensor turns the screen off at the ear.
-        screenOff && Calls.current == null && slowCoverScreenOff(ctx) -> COVER_SCREEN_OFF_MS
+        followScreen && screenOff && Calls.current == null && slowCoverScreenOff(ctx) -> COVER_SCREEN_OFF_MS
         metered -> COVER_METERED_MS
         else -> COVER_UNMETERED_MS
     }

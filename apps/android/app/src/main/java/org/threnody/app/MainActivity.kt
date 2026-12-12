@@ -1389,14 +1389,25 @@ class MainActivity : Activity() {
             extraHelp = nfcTapHint(hce, armed, NfcShare.on(this), link.toByteArray().size),
         )
         shown = dialog
-        if (armed) {
-            nfcInvite = dialog to link
-            dialog.setOnDismissListener {
+        // While the invite shows, this device answers people new to it on
+        // the local network and over Bluetooth, who can't show they are
+        // contacts yet (the node's discoverable mode); it ends with the
+        // dialog, a little later after a tap, so the tapper can connect.
+        Threading.background { n.setDiscoverable(INVITE_DISCOVERABLE_S) }
+        dialog.setOnDismissListener {
+            Threading.background { n.setDiscoverable(0u) }
+            if (armed) {
                 NfcShare.disarm(this)
                 nfcInvite = null
             }
         }
+        if (armed) nfcInvite = dialog to link
     }
+
+    /** How long "My invite" keeps the device discoverable at most (it ends when the dialog closes). */
+    private val INVITE_DISCOVERABLE_S = 15u * 60u
+    /** How long the device stays discoverable after a phone tapped it. */
+    private val TAPPED_DISCOVERABLE_S = 2u * 60u
 
     /** "My invite" while it shows, for serving it over NFC (Appendix T). */
     private var nfcInvite: Pair<android.app.AlertDialog, String>? = null
@@ -1409,6 +1420,8 @@ class MainActivity : Activity() {
     private fun onTapped(dialog: android.app.AlertDialog, fp: String) {
         // NfcShare turns the service off itself, once its last answer is out.
         dialog.setOnDismissListener(null)
+        // The tapper connects next: stay discoverable a little longer.
+        node?.let { n -> Threading.background { n.setDiscoverable(TAPPED_DISCOVERABLE_S) } }
         nfcInvite = null
         dialog.dismiss()
         tick(window.decorView)
@@ -2030,7 +2043,11 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** `threnody://` invites, `threnody-link://` codes and `threnody-dir://` directories, from a tapped link. */
+    /**
+     * `threnody://` invites and `threnody-dir://` directories, from a tapped
+     * link. Device-link codes come only from an in-app scan or paste, so a
+     * tapped `threnody-link://` code only says where to enter it.
+     */
     private fun handleLink(intent: Intent?) {
         val uri = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
         // Handle each link once, not again after rotation.
@@ -2039,7 +2056,11 @@ class MainActivity : Activity() {
             ?: return Toast.makeText(this, "That isn't a Threnody link", Toast.LENGTH_LONG).show()
         when (info.kind) {
             LinkKind.INVITE -> addContact(info.link)
-            LinkKind.DEVICE_LINK -> joinAccount(info.link)
+            LinkKind.DEVICE_LINK -> failed(
+                "A link code can't be opened from a link. To join that account, open Settings, " +
+                    "“Join another device's account”, and scan or paste the code from " +
+                    "“Link a new device” on the other device."
+            )
             LinkKind.DIRECTORY -> DirectoryUi.add(this, info.link)
         }
     }

@@ -230,6 +230,11 @@ pub async fn connect(
         .await?)
 }
 
+/// The first wait before accepting again after an error; it doubles up to
+/// [`ACCEPT_RETRY_MAX`] while accepting keeps failing.
+const ACCEPT_RETRY_MIN: Duration = Duration::from_secs(2);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(60);
+
 /// Keeps advertising, accepting and auto-dialing for as long as it lives.
 pub struct Listening {
     pub psm: u16,
@@ -311,11 +316,26 @@ pub async fn listen(node: &Node, log: Log) -> Result<Listening> {
         }
     }));
 
-    let n = node.clone();
+    // Accepting can fail (the adapter powered off, say): try again after
+    // a wait that grows while it keeps failing, rather than stop.
+    let (n, l) = (node.clone(), log.clone());
     tasks.push(tokio::spawn(async move {
+        let mut wait = ACCEPT_RETRY_MIN;
         loop {
-            let Ok((stream, sa)) = listener.accept().await else {
-                break;
+            let (stream, sa) = match listener.accept().await {
+                Ok(accepted) => {
+                    wait = ACCEPT_RETRY_MIN;
+                    accepted
+                }
+                Err(e) => {
+                    l(format!(
+                        "Bluetooth accept: {e}; trying again in {} s",
+                        wait.as_secs()
+                    ));
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(ACCEPT_RETRY_MAX);
+                    continue;
+                }
             };
             remember(sa.addr);
             let node = n.clone();

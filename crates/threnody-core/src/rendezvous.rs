@@ -83,6 +83,22 @@ pub fn epoch(now_secs: u64) -> u64 {
     now_secs / EPOCH_SECS
 }
 
+/// The BEP 44 sequence number for a value written at `now_secs` under a
+/// key of epoch `key_epoch`: seconds since the start of the hour before
+/// the key's, so a small number that still grows with every write under
+/// that key (DHT nodes and readers keep the highest).
+pub fn dht_seq(now_secs: u64, key_epoch: u64) -> i64 {
+    let since = now_secs.saturating_sub(key_epoch.saturating_sub(1) * EPOCH_SECS);
+    i64::try_from(since).unwrap_or(i64::MAX)
+}
+
+/// The BEP 44 sequence number for a value written at `now_secs` under a
+/// key that doesn't change with the hour: seconds since 2026-01-01.
+pub fn steady_dht_seq(now_secs: u64) -> i64 {
+    const BASE_SECS: u64 = 1_767_225_600;
+    i64::try_from(now_secs.saturating_sub(BASE_SECS)).unwrap_or(i64::MAX)
+}
+
 /// Keys for `sender`'s records in `epoch`, under discovery key `d`. Both
 /// contacts can derive both directions.
 pub fn record_keys(d: &[u8; 32], sender: &PublicIdentity, epoch: u64) -> RecordKeys {
@@ -478,6 +494,21 @@ pub fn recognise_timed_probe<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dht_sequence_numbers_are_small_and_grow() {
+        let ep = epoch(1_800_000_000);
+        let start = ep * EPOCH_SECS;
+        // Under this hour's key, through the hour.
+        assert_eq!(dht_seq(start, ep), 3600);
+        assert!(dht_seq(start + 1, ep) > dht_seq(start, ep));
+        assert_eq!(dht_seq(start + 3599, ep), 7199);
+        // Written ahead under next hour's key, still positive and growing.
+        assert_eq!(dht_seq(start + 10, ep + 1), 10);
+        assert!(dht_seq(start + 11, ep + 1) > dht_seq(start + 10, ep + 1));
+        assert!(steady_dht_seq(1_800_000_000) < 100_000_000);
+        assert!(steady_dht_seq(1_800_000_001) > steady_dht_seq(1_800_000_000));
+    }
     use crate::Identity;
 
     fn sample() -> Candidates {

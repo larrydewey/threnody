@@ -235,6 +235,11 @@ pub(crate) struct Inner {
     /// Our address as each pinged DHT node sees it.
     reflected: HashMap<SocketAddr, SocketAddr>,
     published: HashMap<PublicIdentity, Published>,
+    /// Each contact's own point in the republish period (seconds), chosen
+    /// at random: its record is republished (and moves to a new hour's
+    /// key) when the clock passes that point, so the records don't all go
+    /// out at once every period or when the hour turns.
+    phase: HashMap<PublicIdentity, u64>,
     /// Contacts we want to reach, until (ms).
     seeking: HashMap<PublicIdentity, u64>,
     /// The newest record acted on, per contact.
@@ -987,13 +992,28 @@ impl Node {
             }
             inner.seeking.retain(|_, until| *until > now);
             let flags = if inner.symmetric { FLAG_SYMMETRIC } else { 0 };
-            for (peer, keys) in self.approved() {
+            let approved = self.approved();
+            inner
+                .phase
+                .retain(|p, _| approved.iter().any(|(a, _)| a == p));
+            let period = cfg.republish.as_secs().max(1);
+            let now_s = now / 1000;
+            for (peer, keys) in approved {
                 let seeking = inner.seeking.get(&peer).copied();
                 let digest = (inner.candidates.clone(), flags, seeking, ep, keys[0]);
-                let fresh = inner
-                    .published
-                    .get(&peer)
-                    .is_some_and(|p| p.digest == digest && p.at.elapsed() < cfg.republish);
+                let phase = *inner
+                    .phase
+                    .entry(peer)
+                    .or_insert_with(|| u64::from_le_bytes(random_bytes::<8>()) % period);
+                let fresh = inner.published.get(&peer).is_some_and(|p| {
+                    // The record says the same (the hour aside), and the
+                    // contact's point in the period hasn't come round since.
+                    let (c, f, s, _, k) = &p.digest;
+                    let same = (c, *f, *s, k) == (&digest.0, flags, seeking, &digest.4);
+                    let at_s = now_s.saturating_sub(p.at.elapsed().as_secs());
+                    let round = |t: u64| (t + period - phase) / period;
+                    same && round(now_s) == round(at_s)
+                });
                 if fresh {
                     continue;
                 }
@@ -1019,7 +1039,7 @@ impl Node {
                     let rk = record_keys(&d, &me, ep);
                     let value = rendezvous::seal_record(&rk, &record).ok()?;
                     let signer = SigningKey::from_bytes(&rk.signing_seed);
-                    let seq = i64::try_from(record.issued_ms).unwrap_or(i64::MAX);
+                    let seq = rendezvous::dht_seq(record.issued_ms / 1000, ep);
                     let item = MutableItem::new(signer, &value, seq, Some(&rk.salt));
                     let r = dht.put_mutable(item, None).await.map_err(|e| e.to_string());
                     Some((peer, r.map(|_| record.list.len())))

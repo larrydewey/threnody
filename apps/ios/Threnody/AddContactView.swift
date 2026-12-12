@@ -125,7 +125,14 @@ struct AddContactView: View {
             } message: {
                 Text("Invite links you've shared stop finding this device across the internet. They still work at the addresses they carry while this device is there, so someone on the same network could still use one. Contacts you've already added aren't affected.")
             }
-            .onAppear { invite = store.invite() }
+            .onAppear {
+                invite = store.invite()
+                // While the invite shows, this iPhone answers people new to
+                // it on the local network, who can't show they are contacts
+                // yet (the node's discoverable mode), until the view closes.
+                store.setDiscoverable(seconds: 15 * 60)
+            }
+            .onDisappear { store.setDiscoverable(seconds: 0) }
         }
     }
 

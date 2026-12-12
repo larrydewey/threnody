@@ -18,13 +18,20 @@ begin
  *   the link's fingerprint; for a handle it is a record's key whose code
  *   matches the handle's. code/1 is an ideal one-way function, so brute
  *   forcing Argon2 is not modelled.
+ * - A handle's record is signed by the owner, bound to its meeting place,
+ *   and says whether the owner opens knocks sealed to it ('sealed') or
+ *   only the older, readable ones ('plain'). Anyone with the handle can
+ *   write unsigned records there. A finder dials only a signed record's
+ *   addresses, and leaves a readable knock only when the owner's signed
+ *   record asks for one; otherwise it seals the knock to the record's key
+ *   (X25519 in the code, public-key encryption here).
  * - An invite link reaches the finder out of band; it can also leak.
  *   Epochs and knock slots only partition the DHT and are not modelled;
  *   neither is unlinkability of records across epochs (an equivalence
  *   property).
  */
 
-builtins: hashing, signing, symmetric-encryption
+builtins: hashing, signing, symmetric-encryption, asymmetric-encryption
 
 functions: code/1
 
@@ -96,20 +103,62 @@ rule Make_Handle:
   [ !Pk(A, pkA) ] --[ HandleMade(A, $name, code(pkA)) ]-> [ !Handle(A, $name, code(pkA)), Out(<$name, code(pkA)>) ]
 
 rule Handle_Publish:
-  let ek = h(<'enc', h(<'handle', name, c>)>)
+  let base = h(<'handle', name, c>)
+      ek = h(<'enc', base>)
+      pkA = pk(ltk)
   in
-  [ !Handle(A, name, c), !Pk(A, pkA), Fr(~addr) ]
+  [ !Handle(A, name, c), !Ltk(A, ltk), Fr(~addr) ]
   --[ HandlePublished(A, ~addr) ]->
-  [ Out(senc(<'rec', pkA, ~addr>, ek)) ]
+  [ Out(senc(<'rec', pkA, ~addr, 'sealed', sign(<'rec', pkA, ~addr, 'sealed', base>, ltk)>, ek)) ]
+
+// An owner may still ask for readable knocks in its own signed record.
+rule Handle_Publish_Readable:
+  let base = h(<'handle', name, c>)
+      ek = h(<'enc', base>)
+      pkA = pk(ltk)
+  in
+  [ !Handle(A, name, c), !Ltk(A, ltk), Fr(~addr) ]
+  --[ HandlePublished(A, ~addr), AskedReadable(A) ]->
+  [ Out(senc(<'rec', pkA, ~addr, 'plain', sign(<'rec', pkA, ~addr, 'plain', base>, ltk)>, ek)) ]
 
 // A finder who typed the handle accepts a record only if its key matches
-// the code, then dials and expects that key.
+// the code and it carries that key's signature, then dials and expects
+// that key.
 rule Handle_Find:
+  let base = h(<'handle', name, c>)
+      ek = h(<'enc', base>)
+  in
+  [ !Handle(A, name, c), In(senc(<'rec', id, addr, flag, sig>, ek)), Fr(~n) ]
+  --[ Eq(code(id), c), Eq(verify(sig, <'rec', id, addr, flag, base>, id), true),
+      HandleDialed($F, addr) ]->
+  [ Out(~n), HandleWait($F, A, id, ~n) ]
+
+// A finder knocks sealed to the key any record names, signed or not, as
+// long as it matches the code.
+rule Handle_Knock_Sealed:
   let ek = h(<'enc', h(<'handle', name, c>)>)
   in
-  [ !Handle(A, name, c), In(senc(<'rec', id, addr>, ek)), Fr(~n) ]
-  --[ Eq(code(id), c), HandleDialed($F, addr) ]->
-  [ Out(~n), HandleWait($F, A, id, ~n) ]
+  [ !Handle(A, name, c), In(senc(<'rec', id, addr, flag, sig>, ek)), Fr(~faddr) ]
+  --[ Eq(code(id), c), HandleKnocked($F, A, ~faddr) ]->
+  [ Out(senc(<'knock', aenc(<'knock', ~faddr>, id)>, ek)) ]
+
+// The readable knock: only under a record the owner signed asking for it.
+rule Handle_Knock_Readable:
+  let base = h(<'handle', name, c>)
+      ek = h(<'enc', base>)
+  in
+  [ !Handle(A, name, c), In(senc(<'rec', id, addr, 'plain', sig>, ek)), Fr(~faddr) ]
+  --[ Eq(code(id), c), Eq(verify(sig, <'rec', id, addr, 'plain', base>, id), true),
+      HandleKnocked($F, A, ~faddr) ]->
+  [ Out(senc(<'knock', ~faddr>, ek)) ]
+
+// The owner opens a sealed knock and punches toward it.
+rule Handle_Answer:
+  let ek = h(<'enc', h(<'handle', name, c>)>)
+  in
+  [ !Handle(A, name, c), !Ltk(A, ltk), In(senc(<'knock', aenc(<'knock', faddr>, pk(ltk))>, ek)) ]
+  --[ HandleAnswered(A, faddr) ]->
+  [ ]
 
 rule Handle_Accept:
   [ HandleWait(F, A, id, n), In(s) ]
@@ -142,6 +191,29 @@ lemma handle_finder_authentication:
   "All F A n #i. HandleAccept(F, A, n) @ #i ==>
      (Ex #j. Respond(A, n) @ #j & #j < #i)
      | (Ex #r. LtkRevealed(A) @ #r & #r < #i)"
+
+// A sealed knock reaches its owner.
+lemma handle_knock_executable:
+  exists-trace
+  "Ex F A faddr #i #j. HandleKnocked(F, A, faddr) @ #i & HandleAnswered(A, faddr) @ #j
+     & not (Ex #r. LtkRevealed(A) @ #r)
+     & not (Ex #r. AskedReadable(A) @ #r)"
+
+// Who knocks on a public handle, and from where, stays between the finder
+// and the owner, even though anyone can write records at the handle's
+// meeting place: only the owner's own signed record can ask for a readable
+// knock.
+lemma handle_knock_secrecy:
+  "All F A faddr #i #j. HandleKnocked(F, A, faddr) @ #i & K(faddr) @ #j ==>
+     (Ex #r. LtkRevealed(A) @ #r)
+     | (Ex #r. AskedReadable(A) @ #r)"
+
+// Sanity: an owner that asks for readable knocks gets them, and then
+// anyone with the handle reads them.
+lemma sanity_readable_knock_is_readable:
+  exists-trace
+  "Ex F A faddr #i #j. HandleKnocked(F, A, faddr) @ #i & K(faddr) @ #j
+     & not (Ex #r. LtkRevealed(A) @ #r)"
 
 // The owner's addresses at an invite's meeting place are known only to
 // those holding the link, unless it leaked.

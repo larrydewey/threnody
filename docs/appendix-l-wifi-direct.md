@@ -41,6 +41,7 @@ Both messages are only sent to, and only honoured from, **mutually approved peer
   - An incoming request is answered by hosting a group and offering it. An offer is joined at once, without asking; the node has already checked that it comes from a mutually approved peer over a nearby link. The app checks the offer again before building the `WifiP2pConfig`, which throws on a name it won't take: the name must be `DIRECT-` and two letters or digits, at most 32 bytes; the passphrase 8 to 63 printable ASCII characters; the address an IP literal and port. A bad offer is ignored and logged.
   - Hosting first removes any group left over, since a new one would otherwise fail as busy.
   - *Leave Wi-Fi Direct* under *Diagnostics* removes the group, hosted or joined.
+  - The group is also removed on its own: when the session that started over it ends (the peer is reported disconnected), and after 10 minutes without a session over it (the peer not connected, or, for a group it hosts, nobody joined to it). Before a session has run over it, a disconnection only starts the 10 minutes.
 - **Linux joins.**
   - `threnody run --wifi-direct` joins offered groups as an ordinary Wi-Fi client through NetworkManager. It joins at once only a group it asked that peer for in the last two minutes (`/wifi-direct request`); an offer nobody asked for waits for `/wifi-direct join`.
   - The desktop app does the same once Preferences → Nearby → *Join Wi-Fi Direct links* is on (off by default): *Faster link (Wi-Fi Direct)* in a contact's chat menu asks the contact to host, and the group offered back within two minutes is joined; the latest unasked offer is kept, and *Faster link* takes it if it came from that contact within two minutes. Turning the switch off, *Leave Wi-Fi Direct* in Diagnostics, or quitting (bounded to 10 s) leaves the group, or the one being joined. Quitting with nothing joined or joining doesn't run `nmcli` (the CLI as well).
@@ -72,5 +73,4 @@ For comparison, 400 kB over Bluetooth LE took under 50 s.
 ## Not yet done
 
 - **Automatic upgrade.** For example, request Wi-Fi Direct when a large file is queued for a Bluetooth peer.
-- **Releasing the group on Android** when the upgraded session ends. Android keeps a group it hosts or joins until *Leave Wi-Fi Direct*, or until it hosts another; Linux joiners leave on their own (above).
 - **Phone-to-phone test.** Both phones would use the same Android code, but only one phone was available.

@@ -45,6 +45,11 @@ object Bluetooth {
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var server: BluetoothServerSocket? = null
+    /** The L2CAP channel we listen on, as the beacon gives it. */
+    @Volatile private var psm = 0
+    /** Waits before listening again after accepting fails, doubling up to the second. */
+    private const val RELISTEN_MIN_MS = 2_000L
+    private const val RELISTEN_MAX_MS = 60_000L
 
     val running get() = server != null
 
@@ -102,21 +107,49 @@ object Bluetooth {
         val s = try { adapter.listenUsingInsecureL2capChannel() }
             catch (e: Exception) { return Threnody.say("! L2CAP listen: ${e.message}") }
         server = s
-        Thread {
-            while (true) {
-                val sock = try { s.accept() } catch (e: Exception) { break }
-                Threnody.say("* Bluetooth link from ${sock.remoteDevice.address}")
-                attach(node, sock, outbound = false, expect = null)
-            }
-        }.apply { isDaemon = true }.start()
-        main.post { advertise(adapter, node, s.psm) }
+        psm = s.psm
+        Thread { accept(adapter, node, s) }.apply { isDaemon = true }.start()
+        main.post { advertise(adapter, node) }
         if (canScan(ctx)) {
             scanBlocked(ctx)?.let { Threnody.say("* $it") }
             main.post { watch(adapter, node) }
         } else Threnody.say("* Bluetooth: not scanning (no permission); contacts can still reach us")
     }
 
-    private fun advertise(adapter: BluetoothAdapter, node: ThrenodyNode, psm: Int) {
+    /**
+     * Accepts links for as long as the process lives. When accepting fails
+     * (Bluetooth turned off, say), listens again on a new channel after a
+     * wait that grows while it keeps failing; the beacon's next refresh
+     * carries the new channel.
+     */
+    private fun accept(adapter: BluetoothAdapter, node: ThrenodyNode, first: BluetoothServerSocket) {
+        var s = first
+        var wait = RELISTEN_MIN_MS
+        while (true) {
+            val sock = try {
+                s.accept()
+            } catch (e: Exception) {
+                Threnody.say("! Bluetooth accept: ${e.message}; listening again in ${wait / 1000} s")
+                try { s.close() } catch (_: Exception) {}
+                Thread.sleep(wait)
+                wait = minOf(wait * 2, RELISTEN_MAX_MS)
+                try {
+                    s = adapter.listenUsingInsecureL2capChannel()
+                    server = s
+                    psm = s.psm
+                } catch (e: Exception) {
+                    // Tried again after the next wait: accepting on the
+                    // closed socket fails at once.
+                    Threnody.say("! L2CAP listen: ${e.message}")
+                }
+                continue
+            }
+            wait = RELISTEN_MIN_MS
+            attach(node, sock, outbound = false, expect = null)
+        }
+    }
+
+    private fun advertise(adapter: BluetoothAdapter, node: ThrenodyNode) {
         val advertiser = adapter.bluetoothLeAdvertiser ?: return Threnody.say("! BLE advertising not supported")
         if (!adapter.isLeExtendedAdvertisingSupported) return Threnody.say("! no BLE extended advertising")
         val params = AdvertisingSetParameters.Builder()
@@ -243,7 +276,7 @@ object Bluetooth {
      * that a few attempts are worth making.
      */
     fun dial(node: ThrenodyNode, device: BluetoothDevice, psm: Int, expect: String?) {
-        Threnody.say("* dialing ${device.address} psm $psm…")
+        Threnody.say("* dialing over Bluetooth, psm $psm…")
         for (attempt in 1..3) {
             try {
                 val sock = device.createInsecureL2capChannel(psm)

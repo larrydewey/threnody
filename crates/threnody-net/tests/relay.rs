@@ -239,6 +239,8 @@ async fn bluetooth_only_device_reaches_ip_peer_through_a_relay() {
     // phone <-> laptop over a non-IP byte stream (as over Bluetooth).
     let (p_end, l_end) = tokio::io::duplex(1 << 16);
     let l = laptop.node.clone();
+    // Not contacts yet: the laptop answers while discoverable.
+    l.set_discoverable(Some(Duration::from_secs(60)));
     tokio::spawn(async move { l.accept_stream(l_end, "ble", "AA:BB".into()).await });
     let lid = phone
         .node

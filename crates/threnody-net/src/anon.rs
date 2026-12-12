@@ -304,14 +304,17 @@ where
     // so anonymous links can't tell builds apart.
     let _ = pending.push(AppMessage::Hello { features: FEATURES });
     let mut rate = node.shared.constant_rate.subscribe();
-    let make_ticker = |r: Option<Duration>| {
+    // `now`: the first tick at once (a new link); otherwise one period from
+    // now, so a change of rate doesn't send anything off the grid.
+    let make_ticker = |r: Option<Duration>, now: bool| {
         r.map(|d| {
-            let mut t = tokio::time::interval(d);
+            let start = tokio::time::Instant::now() + if now { Duration::ZERO } else { d };
+            let mut t = tokio::time::interval_at(start, d);
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             t
         })
     };
-    let mut ticker = make_ticker(*rate.borrow_and_update());
+    let mut ticker = make_ticker(*rate.borrow_and_update(), true);
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     let mut last_use = tokio::time::Instant::now();
     let result: Result<()> = async {
@@ -357,7 +360,7 @@ where
                     }
                     None => return Ok(()),
                 },
-                Ok(()) = rate.changed() => ticker = make_ticker(*rate.borrow_and_update()),
+                Ok(()) = rate.changed() => ticker = make_ticker(*rate.borrow_and_update(), false),
                 () = tick(&mut ticker) => {
                     if chan.can_send() {
                         let m = pending.pop().unwrap_or(AppMessage::Cover);

@@ -16,6 +16,9 @@ import uniffi.threnody_ffi.ThrenodyNode
  * Diagnostics: identities, the node's event log, and manual Bluetooth and
  * Wi-Fi Direct controls for testing transports.
  */
+/** How long "Let anyone nearby connect" lasts. */
+private const val DISCOVERABLE_SECONDS = 300u
+
 class LogActivity : Activity() {
     private var node: ThrenodyNode? = null
     private lateinit var log: TextView
@@ -49,6 +52,17 @@ class LogActivity : Activity() {
             addView(button("Dial") { dial(target.text.toString().trim()) }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(button("Leave Wi-Fi Direct") { WifiDirect.leave(applicationContext) }, LinearLayout.LayoutParams(0, -2, 1f))
         }
+        // Over Bluetooth this device answers only contacts that show who
+        // they are first; connecting to someone new needs this, for a while.
+        val row3 = LinearLayout(this).apply {
+            addView(button("Let anyone nearby connect for 5 minutes") {
+                val n = node ?: return@button
+                Threading.background {
+                    n.setDiscoverable(DISCOVERABLE_SECONDS)
+                    say("* Bluetooth: anyone nearby can connect for 5 minutes, and learns who this device is")
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
         log = TextView(this).apply {
             movementMethod = ScrollingMovementMethod()
             setTextIsSelectable(true)
@@ -56,7 +70,7 @@ class LogActivity : Activity() {
             typeface = Typeface.MONOSPACE
             setTextColor(color(R.color.text))
         }
-        for (v in listOf(header, row1, target, row2)) body.addView(v, matchWrap)
+        for (v in listOf(header, row1, target, row2, row3)) body.addView(v, matchWrap)
         body.addView(log, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         root.addView(bar, matchWrap)
         root.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -117,7 +131,7 @@ class LogActivity : Activity() {
         Bluetooth.scanOnce(this, n) { found ->
             seen = found
             if (found.isEmpty()) say("* no Threnody devices nearby")
-            found.forEachIndexed { i, (d, psm) -> say("  ${i + 1}: ${d.address} psm $psm — dial with \"ble ${i + 1}\"") }
+            found.forEachIndexed { i, (d, psm) -> say("  ${i + 1}: psm $psm — dial with \"ble ${i + 1}\"") }
         }
     }
 

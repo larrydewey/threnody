@@ -444,7 +444,15 @@ impl Node {
             .map_err(|_| NetError::Io(io::ErrorKind::TimedOut.into()))?
             .map_err(quic_error)?;
         let mut stream = tokio::io::join(recv, send);
-        let chan = handshake::accept(&mut stream, self.identity_ref()).await?;
+        let first =
+            tokio::time::timeout(handshake::HANDSHAKE_TIMEOUT, handshake::next(&mut stream))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+        let (hs1, claimed) = self.listener_admission(&mut stream, addr, first).await?;
+        let chan = handshake::accept_first(&mut stream, self.identity_ref(), &hs1).await?;
+        if claimed.is_some_and(|c| c != *chan.peer()) {
+            return Err(NetError::Refused("not the contact admitted".into()));
+        }
         let pass = self.admit(chan.peer(), Source::ip(addr.ip()))?;
         self.start_session(stream, chan, addr, false, Route::Quic(conn), pass);
         Ok(())
@@ -486,7 +494,10 @@ impl Node {
         let addr = canonical(conn.remote_address());
         let (send, recv) = conn.open_bi().await.map_err(quic_error)?;
         let mut stream = tokio::io::join(recv, send);
-        let chan = handshake::initiate(&mut stream, self.identity_ref(), expect).await?;
+        // A contact at a local address gets our admission frame first.
+        let admit = self.lan_admission_for(addr, expect);
+        let chan =
+            handshake::initiate_admitted(&mut stream, self.identity_ref(), expect, admit).await?;
         let peer = *chan.peer();
         let route = if standby {
             Route::QuicStandby(conn)

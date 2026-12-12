@@ -116,6 +116,7 @@ Type a line to send it to the current peer. Commands:
   /keepalive <secs>                     gap between keepalives on contacts' standby paths
   /devices   /device add [host:port]   /device rename <name> <new>   /device remove <name>
   /ble scan [secs]   /ble connect <n|address>   Bluetooth LE (Linux)
+  /ble discoverable [minutes]   let anyone nearby connect (default 5, 0 stops)
   /wifi-direct [request|join|leave]     ask the current peer for a Wi-Fi Direct link
                                         (join: take a link offered unasked)
   /history [peer] [n]                   recent messages (stored encrypted)
@@ -2560,7 +2561,23 @@ impl Ui {
                     }
                 });
             }
-            _ => say!("! usage: /ble scan [secs] | /ble connect <n|address>"),
+            (Some("discoverable"), mins) => {
+                let mins = mins.and_then(|m| m.parse::<u64>().ok()).unwrap_or(5);
+                if mins == 0 {
+                    self.node.set_discoverable(None);
+                    say!("* Bluetooth: answering only contacts again");
+                } else {
+                    self.node
+                        .set_discoverable(Some(std::time::Duration::from_secs(mins.min(60) * 60)));
+                    say!(
+                        "* Bluetooth: anyone nearby can connect for {} minute(s), and learns who this device is",
+                        mins.min(60)
+                    );
+                }
+            }
+            _ => say!(
+                "! usage: /ble scan [secs] | /ble connect <n|address> | /ble discoverable [minutes]"
+            ),
         }
     }
 

@@ -2361,7 +2361,23 @@ impl App {
                             .unwrap_or_default(),
                     ),
                 };
-                ui::show_code(&self.window, &heading, body, &link, &caption, false);
+                let d = ui::show_code_dialog(&self.window, &heading, body, &link, &caption, false);
+                // While the main identity's invite shows, this computer
+                // answers people new to it on the local network and over
+                // Bluetooth, who can't show they are contacts yet (the
+                // node's discoverable mode), until the dialog closes.
+                if persona.is_none() {
+                    let main = self.core.main.clone();
+                    bg(
+                        move || main.set_discoverable(INVITE_DISCOVERABLE_S),
+                        |()| {},
+                    );
+                    let main = self.core.main.clone();
+                    d.connect_closed(move |_| {
+                        let main = main.clone();
+                        bg(move || main.set_discoverable(0), |()| {});
+                    });
+                }
             }
             Err(e) => self.toast(&e),
         }
@@ -3782,6 +3798,43 @@ impl App {
             let main = self.core.main.clone();
             state((main.bluetooth_running(), main.bluetooth_error()));
         }
+        // Over Bluetooth this computer answers only contacts that show who
+        // they are first: connecting to someone new needs this, for a while.
+        let open = adw::SwitchRow::builder()
+            .title("Let anyone nearby connect for 5 minutes")
+            .subtitle(
+                "For adding someone new over Bluetooth or the local network.                  Whoever connects meanwhile learns who this computer is",
+            )
+            .active(false)
+            .build();
+        {
+            let main = self.core.main.clone();
+            let off_later: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+            open.connect_active_notify(move |r| {
+                if let Some(id) = off_later.borrow_mut().take() {
+                    id.remove();
+                }
+                let secs = if r.is_active() {
+                    NEARBY_DISCOVERABLE_S
+                } else {
+                    0
+                };
+                let m = main.clone();
+                bg(move || m.set_discoverable(secs), |()| {});
+                if r.is_active() {
+                    let r = r.downgrade();
+                    let slot = off_later.clone();
+                    let id =
+                        glib::timeout_add_seconds_local_once(NEARBY_DISCOVERABLE_S, move || {
+                            slot.borrow_mut().take();
+                            if let Some(r) = r.upgrade() {
+                                r.set_active(false);
+                            }
+                        });
+                    *off_later.borrow_mut() = Some(id);
+                }
+            });
+        }
         for (row, key) in [(&bt, settings::BLUETOOTH), (&wd, settings::WIFI_DIRECT)] {
             let (core, apply, state) = (self.core.clone(), apply.clone(), state.clone());
             row.connect_active_notify(move |r| {
@@ -3793,6 +3846,7 @@ impl App {
             });
             nearby.add(row);
         }
+        nearby.add(&open);
         nearby
     }
 
@@ -4956,3 +5010,9 @@ mod expiry_tests {
         assert!(super::expiry_note(20_146).contains("isn't the end of a month"));
     }
 }
+
+/// How long "Your invite" keeps the computer discoverable at most (it ends
+/// when the dialog closes).
+const INVITE_DISCOVERABLE_S: u32 = 15 * 60;
+/// How long "Let anyone nearby connect" lasts.
+const NEARBY_DISCOVERABLE_S: u32 = 5 * 60;

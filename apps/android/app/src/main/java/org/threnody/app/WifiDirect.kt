@@ -7,6 +7,7 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import java.security.SecureRandom
 import uniffi.threnody_ffi.ThrenodyNode
@@ -23,6 +24,81 @@ object WifiDirect {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private val rng = SecureRandom()
+    private val main = Handler(Looper.getMainLooper())
+
+    /**
+     * The group we host or joined, while we have one: the peer it was for,
+     * whether we host it, whether a session to that peer started after it
+     * (the one over the group), whether that peer is connected, and since
+     * when the group has carried nothing. Only touched on the main thread.
+     */
+    private class Group(val peer: String, val hosting: Boolean) {
+        var used = false
+        var connected = true
+        var idleSince: Long? = null
+    }
+    private var group: Group? = null
+
+    /** A group that carries no session for this long is removed. */
+    private const val IDLE_MS = 10 * 60_000L
+    private const val CHECK_MS = 60_000L
+
+    private val check = object : Runnable {
+        override fun run() {
+            val g = group ?: return
+            val (m, c) = manager to channel
+            if (m == null || c == null) return
+            fun idle(now: Boolean) {
+                if (group !== g) return
+                if (!now) g.idleSince = null
+                else if (g.idleSince == null) g.idleSince = System.currentTimeMillis()
+                val since = g.idleSince
+                if (since != null && System.currentTimeMillis() - since >= IDLE_MS) {
+                    remove("idle")
+                    return
+                }
+                main.postDelayed(this, CHECK_MS)
+            }
+            if (!g.hosting) return idle(!g.connected)
+            // A group we host with nobody in it carries nothing either.
+            m.requestGroupInfo(c) { info -> idle(!g.connected || info == null || info.clientList.isEmpty()) }
+        }
+    }
+
+    /** Starts watching a group made or joined for `peer`. */
+    private fun track(peer: String, hosting: Boolean) {
+        group = Group(peer, hosting)
+        main.removeCallbacks(check)
+        main.postDelayed(check, CHECK_MS)
+    }
+
+    /** Removes our group, if we have one, and stops watching it. */
+    private fun remove(why: String) {
+        group = null
+        main.removeCallbacks(check)
+        val (m, c) = manager to channel
+        if (m == null || c == null) return
+        m.removeGroup(c, listener("leave") { Threnody.say("* Wi-Fi Direct group closed ($why)") })
+    }
+
+    /** A session with `peer` started (the main identity's). */
+    fun connected(peer: String) = main.post {
+        val g = group ?: return@post
+        if (g.peer != peer) return@post
+        g.used = true
+        g.connected = true
+    }
+
+    /**
+     * `peer` disconnected (the main identity's): once a session ran over
+     * the group, it has ended, and the group goes with it.
+     */
+    fun disconnected(peer: String) = main.post {
+        val g = group ?: return@post
+        if (g.peer != peer) return@post
+        g.connected = false
+        if (g.used) remove("session ended")
+    }
 
     val permission: String =
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
@@ -76,7 +152,9 @@ object WifiDirect {
         val port = Threnody.listenAddr.substringAfterLast(':')
         // A leftover group would make createGroup fail as busy.
         m.removeGroup(c, null)
+        main.post { group = null }
         m.createGroup(c, config, listener("create group") {
+            track(peer, hosting = true)
             whenFormed(m, c) { info ->
                 val addr = "${info.groupOwnerAddress.hostAddress}:$port"
                 Threnody.say("* Wi-Fi Direct group $ssid up at $addr; offering it to ${Threnody.short(peer)}")
@@ -110,6 +188,7 @@ object WifiDirect {
         }
         Threnody.say("* joining ${Threnody.short(peer)}'s Wi-Fi Direct group $ssid…")
         m.connect(c, config, listener("join") {
+            track(peer, hosting = false)
             whenFormed(m, c) {
                 Thread {
                     try {
@@ -126,6 +205,10 @@ object WifiDirect {
     /** Leaves (or dissolves) our Wi-Fi Direct group. */
     fun leave(ctx: Context) {
         val (m, c) = init(ctx) ?: return
+        main.post {
+            group = null
+            main.removeCallbacks(check)
+        }
         m.removeGroup(c, listener("leave") { Threnody.say("* Wi-Fi Direct group closed") })
     }
 

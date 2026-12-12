@@ -47,6 +47,11 @@ object Scheduled {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /** Cancels the scheduled-message alarm, if one is set. */
+    fun cancel(ctx: Context) {
+        ctx.getSystemService(AlarmManager::class.java)?.cancel(intent(ctx))
+    }
+
     /** Exact alarms are allowed (always below Android 12). */
     fun exactAllowed(ctx: Context): Boolean {
         if (Build.VERSION.SDK_INT < 31) return true
