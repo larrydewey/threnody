@@ -2880,9 +2880,11 @@ where
                         }
                         AppMessage::Ack(ids) => {
                             let (tags, mail) = shared.delivery(|d| d.acked(&peer, &ids));
-                            for tag in tags {
-                                node.mark_delivered(&peer, tag);
-                            }
+                            blocking(|| {
+                                for tag in tags {
+                                    node.mark_delivered(&peer, tag);
+                                }
+                            });
                             for m in mail {
                                 shared.mail_delivered(&peer, &m);
                             }
@@ -2896,14 +2898,14 @@ where
                     let contact = node.is_accepted(&peer);
                     shared.delivery(|d| d.seen_change(&peer, &msg, contact));
                     match msg {
-                        AppMessage::Delete { conversation, ids, mode } => node.on_delete(&peer, &conversation, &ids, mode),
-                        AppMessage::Edit { conversation, id, body } => node.on_edit(&peer, &conversation, id, &body),
-                        AppMessage::Theme { conversation, theme } => node.on_theme(&peer, &conversation, &theme),
+                        AppMessage::Delete { conversation, ids, mode } => blocking(|| node.on_delete(&peer, &conversation, &ids, mode)),
+                        AppMessage::Edit { conversation, id, body } => blocking(|| node.on_edit(&peer, &conversation, id, &body)),
+                        AppMessage::Theme { conversation, theme } => blocking(|| node.on_theme(&peer, &conversation, &theme)),
                         AppMessage::Identity(payload) => node.on_identity(peer, &payload),
-                        AppMessage::React { conversation, id, emoji, add } => node.on_react(&peer, &conversation, id, &emoji, add),
-                        AppMessage::Pin { conversation, id, pin } => node.on_pin(&peer, &conversation, id, pin),
-                        AppMessage::List(bytes) => node.on_list_message(peer, &bytes),
-                        AppMessage::Read { conversation, ids } => node.on_read(&peer, &conversation, &ids),
+                        AppMessage::React { conversation, id, emoji, add } => blocking(|| node.on_react(&peer, &conversation, id, &emoji, add)),
+                        AppMessage::Pin { conversation, id, pin } => blocking(|| node.on_pin(&peer, &conversation, id, pin)),
+                        AppMessage::List(bytes) => blocking(|| node.on_list_message(peer, &bytes)),
+                        AppMessage::Read { conversation, ids } => blocking(|| node.on_read(&peer, &conversation, &ids)),
                         AppMessage::Hello { .. }
                         | AppMessage::Cover
                         | AppMessage::Tracked { .. }
@@ -2911,7 +2913,7 @@ where
                         AppMessage::Offer(bytes) => {
                             // Recorded in history by the node itself: the
                             // app downloads it when it wants it.
-                            if node.on_file_offer(&peer, &bytes) {
+                            if blocking(|| node.on_file_offer(&peer, &bytes)) {
                                 let msg = AppMessage::Offer(bytes);
                                 if node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
@@ -3015,7 +3017,7 @@ where
                         }
                         AppMessage::Prekeys(payload) => node.on_prekeys(peer, &payload),
                         AppMessage::Push(payload) => node.on_push(peer, &payload),
-                        AppMessage::Receipt(payload) => node.on_receipt(&peer, &payload),
+                        AppMessage::Receipt(payload) => blocking(|| node.on_receipt(&peer, &payload)),
                         AppMessage::Credential(payload) => node.on_credential(peer, &payload),
                         // Directory traffic belongs on anonymous links only.
                         AppMessage::Directory(_) => {}
@@ -3050,7 +3052,7 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let recorded = node.record_incoming(&peer, &msg, false);
+                            let recorded = blocking(|| node.record_incoming(&peer, &msg, false));
                             if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
@@ -3665,6 +3667,18 @@ async fn lease_expired(lease: Option<Duration>, last_rx: tokio::time::Instant) {
 }
 
 /// Waits for the next constant-rate tick, or forever when rate limiting is off.
+/// Runs `f`, which reads and writes history (blocking file I/O under the
+/// history lock), so that it doesn't hold up the runtime's other tasks:
+/// on a multi-threaded runtime, the worker's other tasks move to another
+/// thread meanwhile. One busy conversation then can't stall every other
+/// session.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 /// A change of cover rate that takes effect at the session's next tick.
 #[derive(Clone, Copy, Debug)]
 struct RateChange {

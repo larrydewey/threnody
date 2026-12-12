@@ -532,38 +532,97 @@ fn decode_poll(d: &mut Decoder<'_>) -> Result<Poll> {
     })
 }
 
-/// Held while a conversation's history is read, changed and written
-/// back, so concurrent changes (a message sent while an acknowledgement
-/// arrives) don't lose each other. Re-entrant on one thread.
-pub fn history_lock() -> HistoryLock {
-    use std::cell::Cell;
-    use std::sync::Mutex;
-    static LOCK: Mutex<()> = Mutex::new(());
-    thread_local!(static DEPTH: Cell<u32> = const { Cell::new(0) });
-    let guard = if DEPTH.get() == 0 {
-        Some(
-            LOCK.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    } else {
-        None
-    };
-    DEPTH.set(DEPTH.get() + 1);
-    HistoryLock {
-        _guard: guard,
-        depth: &DEPTH,
+/// The history lock is striped by conversation: each conversation's
+/// changes take one of these, so one busy conversation doesn't hold up
+/// the others; whole-store work takes them all.
+const STRIPES: usize = 32;
+
+static STRIPE_LOCKS: [std::sync::Mutex<()>; STRIPES] =
+    [const { std::sync::Mutex::new(()) }; STRIPES];
+
+thread_local! {
+    /// How deep this thread holds each stripe.
+    static HELD: std::cell::RefCell<[u32; STRIPES]> = const { std::cell::RefCell::new([0; STRIPES]) };
+}
+
+fn stripe_of(c: ConversationId) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.hash(&mut h);
+    (h.finish() % STRIPES as u64) as usize
+}
+
+fn take_stripes(stripes: impl Iterator<Item = usize>) -> HistoryLock {
+    let mut guards = Vec::new();
+    let mut taken = Vec::new();
+    for i in stripes {
+        let first = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h[i] += 1;
+            h[i] == 1
+        });
+        if first {
+            guards.push(
+                STRIPE_LOCKS[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+        taken.push(i);
     }
+    HistoryLock {
+        _guards: guards,
+        taken,
+    }
+}
+
+/// Held while every conversation's history may be read, changed and
+/// written (a sweep, a scan, a merge of one into another). Re-entrant on
+/// one thread, also inside [`history_lock_for`] while holding all.
+pub fn history_lock() -> HistoryLock {
+    // Taken in order; a thread holding only some stripes (inside a
+    // conversation's lock) must not reach for the rest.
+    debug_assert!(
+        HELD.with(|h| {
+            let h = h.borrow();
+            h.iter().all(|&d| d == 0) || h.iter().all(|&d| d > 0)
+        }),
+        "the whole history lock taken inside one conversation's"
+    );
+    take_stripes(0..STRIPES)
+}
+
+/// Held while `c`'s history is read, changed and written back, so
+/// concurrent changes (a message sent while an acknowledgement arrives)
+/// don't lose each other. Re-entrant on one thread.
+pub fn history_lock_for(c: ConversationId) -> HistoryLock {
+    let s = stripe_of(c);
+    // One conversation's lock at a time (or the whole one): two taken in
+    // different orders on two threads would wait on each other.
+    debug_assert!(
+        HELD.with(|h| {
+            let h = h.borrow();
+            h.iter().enumerate().all(|(i, &d)| i == s || d == 0) || h.iter().all(|&d| d > 0)
+        }),
+        "two conversations' history locks held at once"
+    );
+    take_stripes(std::iter::once(s))
 }
 
 /// See [`history_lock`].
 pub struct HistoryLock {
-    _guard: Option<std::sync::MutexGuard<'static, ()>>,
-    depth: &'static std::thread::LocalKey<std::cell::Cell<u32>>,
+    _guards: Vec<std::sync::MutexGuard<'static, ()>>,
+    taken: Vec<usize>,
 }
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
-        self.depth.with(|d| d.set(d.get() - 1));
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            for &i in &self.taken {
+                h[i] -= 1;
+            }
+        });
     }
 }
 
@@ -1448,7 +1507,7 @@ impl Home {
         c: ConversationId,
         now_ms: u64,
     ) -> Result<History> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.read_history(identity, c)?.unwrap_or_default();
         if h.prune(now_ms) {
             self.save_history(identity, c, &h)?;
@@ -1482,7 +1541,7 @@ impl Home {
         if !self.state_path(&old)?.exists() {
             return Ok(false);
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let Some(b) = self.load_state(identity, &old)? else {
             return Ok(false);
         };
@@ -1622,7 +1681,7 @@ impl Home {
         e: Entry,
         now_ms: u64,
     ) -> Result<History> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         self.append_loaded(identity, c, &mut h, e, now_ms)?;
         Ok(h)
@@ -1657,7 +1716,7 @@ impl Home {
         device: [u8; 32],
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         if local_id == 0 {
             return Ok(false);
         }
@@ -1696,7 +1755,7 @@ impl Home {
         if matches!(c, ConversationId::Group(_)) || ids.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut changed = Vec::new();
@@ -1722,7 +1781,7 @@ impl Home {
         entries: Vec<Entry>,
         now_ms: u64,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let added = h.merge(entries, now_ms);
         if added > 0 {
@@ -1770,7 +1829,7 @@ impl Home {
         now_ms: u64,
         t: u64,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let gone: Vec<Entry> = h.entries.iter().filter(|e| e.at_ms <= t).cloned().collect();
         h.entries.retain(|e| e.at_ms > t);
@@ -1793,7 +1852,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let gone: Vec<Entry> = h.entries.iter().filter(|e| pick(e)).cloned().collect();
         if gone.is_empty() {
@@ -1817,7 +1876,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let before = h.entries.len();
         let gone: Vec<Entry> = h.entries.iter().filter(|e| pick(e)).cloned().collect();
@@ -1848,7 +1907,7 @@ impl Home {
         if mode == DeleteMode::Remove {
             return self.delete_entries(identity, c, now_ms, pick);
         }
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let picked: Vec<Entry> = h
             .entries
@@ -1886,7 +1945,7 @@ impl Home {
         add: bool,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let n = h
             .entries
@@ -1912,7 +1971,7 @@ impl Home {
         who: [u8; 32],
         choices: &[u32],
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h
             .entries
@@ -1936,7 +1995,7 @@ impl Home {
         id: u64,
         author: impl Fn(&[u8; 32]) -> bool,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h
             .entries
@@ -1952,7 +2011,7 @@ impl Home {
 
     /// Notes that the user looked at `c` now: its messages are read.
     pub fn mark_seen(&self, identity: &Identity, c: ConversationId, now_ms: u64) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.unread().next().is_some() {
             h.seen_ms = now_ms;
@@ -1969,7 +2028,7 @@ impl Home {
         now_ms: u64,
         draft: &str,
     ) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.draft != draft {
             h.draft = draft.to_owned();
@@ -1986,7 +2045,7 @@ impl Home {
         now_ms: u64,
         n: Notify,
     ) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         if h.notify != n {
             h.notify = n;
@@ -2005,7 +2064,7 @@ impl Home {
         id: u64,
         pin: bool,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let changed = h.pin(id, pin);
         if changed {
@@ -2024,7 +2083,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<Option<crate::card::Card>> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let Some(e) = h.entries.iter_mut().rev().find(|e| pick(e)) else {
             return Ok(None);
@@ -2048,7 +2107,7 @@ impl Home {
         body: &str,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut n = 0;
         // A deleted message's placeholder stays one: a late edit doesn't
@@ -2079,7 +2138,7 @@ impl Home {
         now_ms: u64,
         pick: impl Fn(&Entry) -> bool,
     ) -> Result<usize> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut n = 0;
         for e in h.entries.iter_mut().filter(|e| pick(e) && e.read_ms == 0) {
@@ -2106,7 +2165,7 @@ impl Home {
         ticks: &[Tick],
         now_ms: u64,
     ) -> Result<(usize, Vec<Tick>)> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let group = matches!(c, ConversationId::Group(_));
         let (mut n, mut unmatched) = (0, Vec::new());
@@ -2144,7 +2203,7 @@ impl Home {
         location: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let Some(f) = h
             .entries
@@ -2170,7 +2229,7 @@ impl Home {
         to: &str,
         now_ms: u64,
     ) -> Result<bool> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         let mut h = self.load_history(identity, c, now_ms)?;
         let mut moved = false;
         for f in h.entries.iter_mut().filter_map(|e| e.file.as_mut()) {
@@ -2200,7 +2259,7 @@ impl Home {
 
     /// Deletes a conversation's history.
     pub fn delete_history(&self, identity: &Identity, c: ConversationId) -> Result<()> {
-        let _lock = history_lock();
+        let _lock = history_lock_for(c);
         self.remove_state(&c.legacy_state_name())?;
         self.remove_state(&c.state_name(identity))
     }

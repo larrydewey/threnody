@@ -25,7 +25,7 @@ impl Node {
     /// Keeps (or stops keeping) the user's own plain look in `conv`, on
     /// this device; never sent to anyone.
     pub fn set_own_look(&self, conv: ConversationId, own: bool) -> Result<()> {
-        let _lock = threnody_core::history::history_lock();
+        let _lock = threnody_core::history::history_lock_for(conv);
         let mut h = self.history(conv)?;
         h.own_look = own;
         self.shared
@@ -76,7 +76,7 @@ impl Node {
         outgoing: bool,
     ) -> bool {
         let before = {
-            let _lock = threnody_core::history::history_lock();
+            let _lock = threnody_core::history::history_lock_for(conv);
             let Ok(mut h) = self.history(conv) else {
                 return false;
             };
