@@ -146,11 +146,14 @@ Anyone may hold relay credentials: directories limit them per network, not per i
 | `handle_finder_authentication` | The same for a handle, which is public by design: a record counts only if its key matches the handle's code. |
 | `invite_record_secrecy` | The owner's addresses at an invite's meeting place stay secret from everyone without the link, unless the link leaked. |
 | `knock_secrecy` | A finder's addresses in a knock likewise. |
-| `sanity_*` | A leaked link really does expose the owner's addresses and lets an attacker send finders to an address of its own (where they fail authentication), and a leaked long-term key really does allow impersonation. |
+| `handle_knock_executable` | A finder's knock sealed to a handle's owner reaches the owner. |
+| `handle_knock_secrecy` | A finder's addresses in a knock on a public handle stay secret from everyone but the owner, even though anyone can write records at the handle's meeting place, unless the owner's long-term key leaked or the owner's own signed record asked for readable knocks. |
+| `sanity_*` | A leaked link really does expose the owner's addresses and lets an attacker send finders to an address of its own (where they fail authentication), a leaked long-term key really does allow impersonation, and an owner that asks for readable knocks really does get knocks anyone with the handle can read. |
 
 Abstractions specific to this model:
 
 - The session handshake is abstracted to a signed challenge. Its real guarantees are proved in `handshake.spthy`.
+- Sealing a knock to the owner (X25519 with the owner's identity key, Appendix S) is abstracted to public-key encryption under that key.
 - `code/1` is an ideal one-way function. Brute-forcing a handle's Argon2 code is not modelled.
 - Epochs and knock slots only partition the DHT and are not modelled. Neither is unlinkability of records across epochs, which is an equivalence property.
 
