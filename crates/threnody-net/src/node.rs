@@ -855,6 +855,14 @@ impl Shared {
         self.save_state("bundles", b.encode());
     }
 
+    /// Forgets `peer`'s prekey bundle, if we kept one.
+    pub(crate) fn drop_bundle(&self, peer: &PublicIdentity) {
+        let mut book = lock(&self.bundles);
+        if book.remove(peer) {
+            self.persist_bundles(&book);
+        }
+    }
+
     pub(crate) fn persist_mailbox(&self, m: &MailboxStore) {
         self.save_state("mailbox", m.encode());
     }
@@ -879,10 +887,12 @@ impl Node {
             Some(b) => PrekeyStore::decode(&b)?,
             None => PrekeyStore::new(now),
         };
-        let bundles = match cfg.home.load_state(&cfg.identity, "bundles")? {
+        let mut bundles = match cfg.home.load_state(&cfg.identity, "bundles")? {
             Some(b) => BundleBook::decode(&b)?,
             None => BundleBook::default(),
         };
+        // Saved again with the next bundle that arrives.
+        bundles.sweep(now);
         let persona = threnody_core::persona::is_persona(&cfg.home);
         let profile = cfg
             .home
@@ -1850,6 +1860,8 @@ impl Node {
     /// drops what we kept for it.
     pub(crate) fn forget_peer(&self, peer: &PublicIdentity) {
         self.shared.delivery(|d| d.forget_peer(peer));
+        self.shared.drop_bundle(peer);
+        lock(&self.shared.peer_features).remove(peer);
         self.forget_push(peer);
         self.forget_held(peer);
     }
@@ -1979,8 +1991,10 @@ impl Node {
             self.send_chain(&[*peer]);
         } else {
             self.shared.tunnel_down(peer);
-            // No longer mutual: its wake-up endpoint goes (Appendix R).
+            // No longer mutual: its wake-up endpoint goes (Appendix R),
+            // and so does its prekey bundle.
             self.forget_push(peer);
+            self.shared.drop_bundle(peer);
         }
         let _ = self.send(peer, AppMessage::Approval { approved });
         if !approved {
@@ -2001,8 +2015,10 @@ impl Node {
         // It knew our deposit key: a new one for those still approved.
         self.rotate_deposit_key();
         lock(&self.shared.deposit_keys).remove(peer);
-        // No longer mutual: its wake-up endpoint goes (Appendix R).
+        // No longer mutual: its wake-up endpoint goes (Appendix R), and so
+        // does its prekey bundle.
         self.forget_push(peer);
+        self.shared.drop_bundle(peer);
         let _ = self.send(peer, AppMessage::Approval { approved: false });
     }
 
@@ -2293,6 +2309,11 @@ impl Node {
             // A replaced session (e.g. Bluetooth upgraded to Wi-Fi Direct)
             // is not a disconnection: the peer is still connected.
             if current {
+                // What a stranger said it supports is kept only while its
+                // session lasts (contacts keep theirs with the contact).
+                if !node.is_accepted(&peer) && !node.shared.mutual(&peer) {
+                    lock(&node.shared.peer_features).remove(&peer);
+                }
                 node.shared.emit(Event::Disconnected { peer, reason });
                 if via.is_none() && failed {
                     node.on_session_lost(peer);

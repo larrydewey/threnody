@@ -11,9 +11,12 @@ const INS_GIVE: u8 = 0xD4;
 #[test]
 fn card_gives_its_link_once_per_arming_even_without_give() {
     let owner = Identity::generate().public();
-    let link: InviteLink = format!("threnody://{}@192.0.2.1:7450", owner.fingerprint().compact())
-        .parse()
-        .unwrap();
+    let link: InviteLink = format!(
+        "threnody://{}@192.0.2.1:7450",
+        owner.fingerprint().compact()
+    )
+    .parse()
+    .unwrap();
     let mut card = Card::new(&link).unwrap();
     let mut reads = 0;
     for _ in 0..5 {
