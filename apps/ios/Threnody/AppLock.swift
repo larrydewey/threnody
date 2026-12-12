@@ -579,8 +579,13 @@ struct AppLockSection: View {
             }))
             if AppLock.deviceSecure { Button("Use Face ID or passcode instead…") { asking = .toDevice(kind) } }
         } else {
-            Button("Use an app PIN instead…") { asking = .turnOn(.digits) }
-            Button("Use an app passphrase instead…") { asking = .turnOn(.passphrase) }
+            // Replacing the device's lock needs the device's authentication.
+            Button("Use an app PIN instead…") {
+                Task { if await AppLock.confirmDevice() { asking = .turnOn(.digits) } }
+            }
+            Button("Use an app passphrase instead…") {
+                Task { if await AppLock.confirmDevice() { asking = .turnOn(.passphrase) } }
+            }
         }
         Button("Lock now") { lock.lockNow() }
         Button("Turn app lock off…", role: .destructive) {

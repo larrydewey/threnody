@@ -247,8 +247,9 @@ object AppLock {
 
         override fun onActivityResumed(a: Activity) {
             resumed = a
-            // The small call window was opened full size again.
-            backFromPip(a)
+            // The small call window was opened full size again (not just
+            // resumed while still small).
+            if (!(isExempt(a) && a.isInPictureInPictureMode)) backFromPip(a)
             // The picker came back, or was one of our own screens.
             expecting = false
             if (isExempt(a)) return

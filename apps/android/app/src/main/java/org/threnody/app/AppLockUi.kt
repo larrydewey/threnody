@@ -217,8 +217,9 @@ object AppLockUi {
             }
             if (deviceSecure(a)) items += "Use the phone's screen lock instead…" to { toDevice(a, kind!!) }
         } else {
-            items += "Use an app PIN instead…" to { turnOnSecret(a, LockKind.DIGITS) }
-            items += "Use an app passphrase instead…" to { turnOnSecret(a, LockKind.PASSPHRASE) }
+            // Replacing the device's lock needs the device's authentication.
+            items += "Use an app PIN instead…" to { confirmDevice(a) { turnOnSecret(a, LockKind.DIGITS) } }
+            items += "Use an app passphrase instead…" to { confirmDevice(a) { turnOnSecret(a, LockKind.PASSPHRASE) } }
         }
         items += "Turn app lock off…" to { turnOff(a, s) }
         val what = if (device) "your phone's screen lock" else "an app ${noun(kind)}"
