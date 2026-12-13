@@ -247,3 +247,72 @@ async fn rotating_or_many_copies_still_let_the_contact_through() {
         "16 copies in random order held the contact back {w} s"
     );
 }
+
+/// Real-time relay. The contact (Android) sends a new beacon from a new
+/// address every 60 s. A relayer re-advertises each from a new address of
+/// its own; with probability `p` the dialer looks at the relayed copy first
+/// (it wins that nonce's first-heard), and then the contact's own beacon is
+/// the copy. The relayer keeps playing the nonces it won (good ~10 min)
+/// from their addresses, plus `k` copy addresses. `first`: the relayer's
+/// adverts are looked at before the contact's each second. Returns the
+/// contact's wait (horizon = never).
+async fn relay_wait(p_percent: u64, k: usize, first: bool, seed0: u64, horizon: u64) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (dialer, contact) = pair(dir.path()).await;
+    let mut rnd = rng(seed0);
+    let t0 = Instant::now();
+    let arrive = 60u64;
+    let mut won: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_won = false;
+    for s in 0..arrive + horizon {
+        let now = t0 + Duration::from_secs(s);
+        let m = s / 60;
+        let mut fresh = false;
+        if s % 60 == 0 {
+            cur = contact.ble_beacon(0x81);
+            cur_won = rnd() % 100 < p_percent;
+            if cur_won {
+                won.push((m, cur.clone()));
+            }
+            fresh = true;
+        }
+        won.retain(|(wm, _)| m - wm < 10);
+        let mut looks: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        for (wm, b) in &won {
+            looks.push((format!("RELAY:{wm}"), b.clone(), false));
+        }
+        for i in 0..k {
+            looks.push((format!("COPY:{i}"), cur.clone(), false));
+        }
+        let contact_look = (format!("CONTACT:{m}"), cur.clone(), true);
+        if first || (fresh && cur_won) {
+            looks.push(contact_look);
+        } else if fresh {
+            looks.insert(0, contact_look);
+        } else {
+            let pos = (rnd() % (looks.len() as u64 + 1)) as usize;
+            looks.insert(pos, contact_look);
+        }
+        for (j, (a, b, is_contact)) in looks.iter().enumerate() {
+            let at = now + Duration::from_micros(j as u64);
+            if heard(&dialer, b, a, at).is_some() && *is_contact && s >= arrive {
+                return s - arrive;
+            }
+        }
+    }
+    horizon
+}
+
+/// The known limit of Appendix E, *Replays*: a relayer that wins every
+/// nonce's first look holds the contact off for as long as it relays.
+/// Only binding beacons to their sender's address would end it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "known limit: a live relay (Appendix E, Replays)"]
+async fn a_real_time_relay_holds_the_contact_off() {
+    let w = relay_wait(100, 6, true, 1, 1800).await;
+    assert!(
+        w <= 300,
+        "relay held the contact back {w} s (1800 = whole run)"
+    );
+}
