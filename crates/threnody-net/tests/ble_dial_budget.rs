@@ -1,0 +1,150 @@
+//! Automatic Bluetooth dials: beacons heard again from other addresses
+//! never hold back the contact's own, and a dial the platform skips
+//! keeps the back-off.
+
+use std::time::{Duration, Instant};
+
+use threnody_core::identity::PublicIdentity;
+use threnody_core::store::Home;
+use threnody_net::{AcceptPolicy, Node, NodeConfig};
+use tokio::time::timeout;
+
+fn node(dir: &std::path::Path, name: &str) -> Node {
+    let home = Home::new(dir.join(name));
+    let identity = home.create_identity(None).unwrap();
+    Node::new(NodeConfig {
+        home,
+        identity,
+        policy: AcceptPolicy::Anyone,
+        constant_rate: None,
+        tunnel_port: None,
+    })
+    .unwrap()
+    .0
+}
+
+/// Two contacts, mutually approved, discovery keys exchanged, disconnected.
+/// Returns (dialer, contact) by the smaller-key rule.
+async fn pair(dir: &std::path::Path) -> (Node, Node) {
+    let (a, b) = (node(dir, "a"), node(dir, "b"));
+    let addr = b.listen("127.0.0.1:0").await.unwrap();
+    a.connect(&addr.to_string(), None).await.unwrap();
+    b.accept_contact(&a.identity());
+    a.set_approval(&b.identity(), true).unwrap();
+    b.set_approval(&a.identity(), true).unwrap();
+    timeout(Duration::from_secs(30), async {
+        while b.contacts().iter().all(|c| c.discovery_key.is_none())
+            || a.contacts().iter().all(|c| c.discovery_key.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    a.disconnect(&b.identity());
+    b.disconnect(&a.identity());
+    timeout(Duration::from_secs(30), async {
+        while !a.sessions().is_empty() || !b.sessions().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if a.identity().as_bytes() < b.identity().as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn heard(n: &Node, data: &[u8], addr: &str, now: Instant) -> Option<(PublicIdentity, u16)> {
+    n.ble_heard_from_at(data, addr, now)
+}
+
+/// Four other addresses fill the per-peer address budget, and
+/// the contact's own (new) address is then refused for 5 minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn four_replay_addresses_exhaust_the_budget_and_block_the_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dialer, contact) = pair(dir.path()).await;
+    let cid = contact.identity();
+    let rec = contact.ble_beacon(0x81);
+    let t0 = Instant::now();
+    for i in 0..4u64 {
+        assert_eq!(
+            heard(&dialer, &rec, &format!("REPLAY:{i}"), t0 + Duration::from_millis(i)),
+            Some((cid, 0x81))
+        );
+    }
+    assert_eq!(
+        heard(&dialer, &contact.ble_beacon(0x81), "CONTACT:02", t0 + Duration::from_secs(1)),
+        Some((cid, 0x81)),
+        "four other addresses used up the budget and held back the contact's own beacon"
+    );
+}
+
+/// Sustained: someone keeps its 4 addresses advertising.
+/// Each second (as Android's once-a-second look), the copies
+/// are looked at before the contact's. The contact is never dialed in 30
+/// minutes (the replay dials all fail: they reach no one).
+#[tokio::test(flavor = "multi_thread")]
+async fn four_replay_addresses_hold_the_contact_off_indefinitely() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dialer, contact) = pair(dir.path()).await;
+    let rec = contact.ble_beacon(0x81);
+    let genuine = contact.ble_beacon(0x81);
+    let t0 = Instant::now();
+    let (mut replay_dials, mut genuine_dials) = (0, 0);
+    for s in 0..1800u64 {
+        let now = t0 + Duration::from_secs(s);
+        for i in 0..4 {
+            if heard(&dialer, &rec, &format!("REPLAY:{i}"), now).is_some() {
+                replay_dials += 1;
+            }
+        }
+        if heard(&dialer, &genuine, "CONTACT:02", now + Duration::from_millis(10)).is_some() {
+            genuine_dials += 1;
+        }
+    }
+    eprintln!("replay dials {replay_dials}, genuine dials {genuine_dials}");
+    assert!(genuine_dials > 0, "contact never dialed in 30 min ({replay_dials} replay dials)");
+}
+
+/// Android calls bleDialSkipped when a
+/// dial to the same peer|address is still in flight. A silent address
+/// (a copy elsewhere, or a contact out of connect range) holds a dial ~31 s
+/// (3 x 10 s watchdog + 2 x 0.5 s), longer than the first 30 s window, so
+/// the look at 30 s is "skipped", and ble_dial_skipped deletes the record
+/// (and its failure count) instead of restoring it. The back-off never
+/// grows: the address is dialed every ~32 s for as long as it advertises.
+/// This models Bluetooth.kt's watch() exactly, with injected time.
+#[tokio::test(flavor = "multi_thread")]
+async fn skipped_in_flight_dials_erase_the_back_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dialer, contact) = pair(dir.path()).await;
+    let cid = contact.identity();
+    let rec = contact.ble_beacon(0x81);
+    let addr = "REPLAY:01";
+    let t0 = Instant::now();
+    let dial_lasts = Duration::from_millis(31_100);
+    let mut in_flight_until: Option<Instant> = None;
+    let mut dials = Vec::new();
+    for s in 0..900u64 {
+        let now = t0 + Duration::from_secs(s);
+        if in_flight_until.is_some_and(|u| now >= u) {
+            in_flight_until = None; // finally { inFlight.remove(key) }
+        }
+        let Some((peer, _)) = heard(&dialer, &rec, addr, now) else { continue };
+        assert_eq!(peer, cid);
+        if in_flight_until.is_some() {
+            dialer.ble_dial_skipped(&peer, addr); // !inFlight.add(key) -> skipped()
+            continue;
+        }
+        in_flight_until = Some(now + dial_lasts);
+        dials.push(s);
+    }
+    eprintln!("dials made at {dials:?}");
+    // Intended back-off (dials 0, 30, 90, 210, 450, 750 s, give or take the
+    // in-flight second): about 6 in 15 minutes.
+    assert!(dials.len() <= 8, "back-off defeated: {} dials in 15 min: {dials:?}", dials.len());
+}
