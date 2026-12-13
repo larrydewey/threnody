@@ -21,6 +21,47 @@ import uniffi.threnody_ffi.ThrenodyNode
 import uniffi.threnody_ffi.TransferState
 
 /**
+ * The app's started screens, and whether the main identity counts as in
+ * the foreground (its contacts are then looked for more often). Only the
+ * main identity's screens bring it to the foreground, so an anonymous
+ * identity's chat opened from a notification doesn't; and it leaves the
+ * foreground only when the whole app does, so moving between the chat
+ * list and an anonymous identity's chat changes nothing it shows.
+ * Activities overlap (the next starts before the last stops), hence one
+ * count of all and one of the main identity's, changed together.
+ */
+internal class Screens {
+    /** What a change means: the main identity's new foreground, if it changed, and whether the app just went to the background. */
+    data class Change(val foreground: Boolean?, val background: Boolean)
+
+    var visible = 0
+        private set
+    private var main = 0
+    private var foreground = false
+
+    @Synchronized
+    fun started(persona: Boolean): Change {
+        visible++
+        if (!persona) main++
+        return settle(wasVisible = visible > 1)
+    }
+
+    @Synchronized
+    fun stopped(persona: Boolean): Change {
+        visible = maxOf(0, visible - 1)
+        if (!persona) main = maxOf(0, main - 1)
+        return settle(wasVisible = true)
+    }
+
+    private fun settle(wasVisible: Boolean): Change {
+        val fg = main > 0 || (foreground && visible > 0)
+        val changed = if (fg != foreground) fg else null
+        foreground = fg
+        return Change(changed, wasVisible && visible == 0)
+    }
+}
+
+/**
  * Whether the main identity's cover rate follows the screen (Appendix M):
  * not while an anonymous identity exists, and when the last one goes with
  * the screen off (burned, or expired overnight), not until the screen next
@@ -89,37 +130,24 @@ object Threnody {
      * nobody sees it.
      */
     private fun onScreen(ctx: Context, id: String) = visible > 0 && id in visibleChat && !AppLock.covered(ctx)
+    /** Started screens, and what the main identity is told of them (see [Screens]). */
+    private val screens = Screens()
     /** Number of started Activities; zero means the app is in the background. */
-    @Volatile var visible = 0
-        set(v) {
-            val was = field > 0
-            field = v
-            followForeground()
-            // Woken by pushes: sleep once the app has been gone a while.
-            if ((v > 0) != was && v == 0) app?.let(Push::backgrounded)
-        }
-    /**
-     * Of [visible], an anonymous identity's chats. They don't count as the
-     * main identity's app being open: its DHT reads would speed up with a
-     * persona's chat, tying the two together.
-     */
-    @Volatile var visiblePersona = 0
-        set(v) {
-            field = v
-            followForeground()
-        }
-    /** What the main identity was last told of the app being open. */
-    @Volatile private var mainForeground = false
+    val visible: Int get() = screens.visible
 
-    /** Contacts are looked for more often while the main identity's screens are open. */
-    @Synchronized
-    private fun followForeground() {
-        val fg = visible - visiblePersona > 0
-        if (fg != mainForeground) {
-            mainForeground = fg
-            instance?.setForeground(fg)
-        }
+    /** A screen started: an anonymous identity's chat ([persona]) or any other. */
+    fun started(persona: Boolean) = screensChanged(screens.started(persona))
+
+    /** A screen stopped (as it was started). */
+    fun stopped(persona: Boolean) = screensChanged(screens.stopped(persona))
+
+    private fun screensChanged(c: Screens.Change) {
+        // Contacts are looked for more often while the main identity's screens are open.
+        c.foreground?.let { instance?.setForeground(it) }
+        // Woken by pushes: sleep once the app has been gone a while.
+        if (c.background) app?.let(Push::backgrounded)
     }
+
     /** The application context, once the node has started. */
     @Volatile private var app: Context? = null
 

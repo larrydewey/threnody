@@ -958,10 +958,9 @@ class ChatActivity : Activity() {
         super.onStart()
         started = true
         callBanner.start()
-        // Before `visible`: a persona's chat never counts as the main
-        // identity's app being open.
-        if (persona != null) Threnody.visiblePersona++
-        Threnody.visible++
+        // An anonymous identity's chat never brings the main identity
+        // to the foreground.
+        Threnody.started(persona != null)
         Threnody.visibleChat = setOf(key, device) + (convo?.devices ?: emptyList())
         // Behind the app lock's screen nothing here is seen yet (onResume).
         if (!AppLock.covered(this)) ThrenodyService.clearNotification(this, ThrenodyService.notificationKey(key, persona))
@@ -1022,8 +1021,7 @@ class ChatActivity : Activity() {
         voice?.let { if (voiceLocked || it.elapsed >= Clips.MIN_MS) stopVoice() else cancelVoice() }
         typingHandler.removeCallbacks(stopTyping)
         sendTyping(false)
-        Threnody.visible--
-        if (persona != null) Threnody.visiblePersona--
+        Threnody.stopped(persona != null)
         Threnody.visibleChat = emptySet()
         unsubscribe?.invoke()
         super.onStop()

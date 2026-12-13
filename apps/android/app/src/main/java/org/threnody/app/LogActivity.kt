@@ -139,12 +139,12 @@ class LogActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        Threnody.visible++
+        Threnody.started(persona = false)
         log.text = Threnody.watchLog { line -> runOnUiThread { log.append(line + "\n") } }
     }
 
     override fun onStop() {
-        Threnody.visible--
+        Threnody.stopped(persona = false)
         Threnody.watchLog(null)
         super.onStop()
     }
