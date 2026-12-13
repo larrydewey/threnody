@@ -162,8 +162,9 @@ pub const REQUEST_BYTES: usize = 16 * 1024;
 /// nothing.
 pub const REQUESTS_PER_SECOND: f64 = 10.0;
 pub const REQUEST_BURST: f64 = 20.0;
-/// Of those, what the senders behind one network (a /24 or a /56, or one
-/// relay) share, so one network can't take the whole pace.
+/// Of those, what the senders behind one source (an IPv4 address or an
+/// IPv6 /64, as the strangers' session limit counts them, or one relay)
+/// share, so one source can't take the whole pace.
 pub const REQUESTS_PER_NETWORK: f64 = 2.0;
 pub const REQUEST_NETWORK_BURST: f64 = 5.0;
 /// Networks whose share is tracked at once; past it, the one that has
@@ -174,8 +175,8 @@ const REQUEST_NETWORKS: usize = 1024;
 /// pace (see [`REQUESTS_PER_NETWORK`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RequestNet {
-    /// A /24 or a /56 (`volunteer::network`).
-    Ip([u8; 16]),
+    /// An IPv4 address or an IPv6 /64 (`gate::Source`).
+    Ip(std::net::IpAddr),
     /// Relayed through this peer.
     Via([u8; 32]),
 }
@@ -2344,7 +2345,7 @@ mod request_pace_tests {
             tunnel_port: None,
         })
         .unwrap();
-        let busy = Some(RequestNet::Ip([10; 16]));
+        let busy = Some(RequestNet::Ip("10.0.0.1".parse().unwrap()));
         let mut stored = 0;
         for i in 0..(2 * REQUEST_BURST as u64) {
             let sender = Identity::generate().public();
@@ -2359,7 +2360,7 @@ mod request_pace_tests {
             "{stored} stored from one network"
         );
         let honest = Identity::generate().public();
-        let other = Some(RequestNet::Ip([20; 16]));
+        let other = Some(RequestNet::Ip("10.0.0.2".parse().unwrap()));
         assert_eq!(
             node.record_incoming_from(&honest, &text(99, "hello"), false, other),
             Recorded::New,

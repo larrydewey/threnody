@@ -2492,11 +2492,14 @@ where
         _ => None,
     };
     let on_standby = matches!(over, Over::Standby);
-    // The network whose share of the message-request pace this session's
+    // The source whose share of the message-request pace this session's
     // requests take: the relay's for a relayed one.
     let request_net = match via {
         Some(v) => crate::history::RequestNet::Via(*v.as_bytes()),
-        None => crate::history::RequestNet::Ip(crate::volunteer::network(addr.ip())),
+        None => match crate::gate::Source::ip(addr.ip()) {
+            crate::gate::Source::Ip(ip) => crate::history::RequestNet::Ip(ip),
+            crate::gate::Source::Link => crate::history::RequestNet::Ip(addr.ip()),
+        },
     };
     let shared: &Shared = &node.shared;
     let peer = *chan.peer();
