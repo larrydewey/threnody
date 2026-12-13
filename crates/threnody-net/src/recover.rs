@@ -70,6 +70,9 @@ const HOLE_KEEPALIVE: Duration = Duration::from_secs(20);
 /// address. An idle mobile radio takes a second or more to wake, so the
 /// first IPv4 answers came too late at 1.5 s in testing.
 const STANDBY_WAIT: Duration = Duration::from_secs(4);
+/// How often the standby socket learns its outside address again, warm
+/// or not: what contacts are told of it never follows the warm policy.
+const STANDBY_RELEARN: Duration = Duration::from_secs(5 * 60);
 /// A contact's `Paths` wakes the keepalive round at most this often: a
 /// contact sending one after another can't keep our radio busy.
 const PATHS_KICK_GAP: Duration = Duration::from_secs(10);
@@ -955,13 +958,23 @@ impl Node {
         }
     }
 
-    /// Keeps standby holes open: our standby socket probes each approved
-    /// peer's main addresses (while warm), and our main socket probes each
-    /// peer's standby addresses (those it advertises).
+    /// Keeps standby holes open: our standby socket probes the main
+    /// addresses of each approved peer we have a session with (while
+    /// warm), and our main socket probes each peer's standby addresses
+    /// (those it advertises). The standby's outside address is learned
+    /// again every [`STANDBY_RELEARN`], warm or not, so turning warm on
+    /// finds nothing new to tell contacts.
     pub(crate) async fn keepalive_loop(&self) {
         let mut last_standby: Option<Instant> = None;
+        // A new standby learns its address as it is made.
+        let mut last_learn = Instant::now();
         loop {
             if self.reach_enabled() {
+                if last_learn.elapsed() >= STANDBY_RELEARN && lock(&self.rec().standby).is_some() {
+                    last_learn = Instant::now();
+                    let node = self.clone();
+                    tokio::spawn(async move { node.learn_standby().await });
+                }
                 let gap = Duration::from_millis(self.rec().keepalive_ms.load(Ordering::Relaxed));
                 let due = self.rec().force.swap(false, Ordering::Relaxed)
                     || last_standby.is_none_or(|t| t.elapsed() >= gap);
@@ -983,17 +996,16 @@ impl Node {
         }
     }
 
-    /// With `standby_due`, our standby socket refreshes its holes (and
-    /// checks its outside address); our main socket always refreshes ours
-    /// toward contacts' standby addresses.
+    /// With `standby_due`, while warm, our standby socket refreshes its
+    /// holes toward the contacts we have a session with (it learns its
+    /// outside address on a timer of its own, see `keepalive_loop`); our
+    /// main socket always refreshes ours toward contacts' standby
+    /// addresses.
     fn keepalive_round(&self, standby_due: bool) {
         let standby_due = standby_due
             && self.rec().warm.load(Ordering::Relaxed)
             && lock(&self.rec().standby).is_some();
-        if standby_due {
-            let node = self.clone();
-            tokio::spawn(async move { node.learn_standby().await });
-        }
+        let live: Vec<PublicIdentity> = self.sessions().iter().map(|s| s.peer).collect();
         let me = self.identity();
         let contacts = self.contacts();
         let standby = lock(&self.rec().standby).as_ref().map(|s| s.quic.clone());
@@ -1010,7 +1022,10 @@ impl Node {
             else {
                 continue;
             };
-            if standby_due && let Some(s) = &standby {
+            if standby_due
+                && live.contains(&peer)
+                && let Some(s) = &standby
+            {
                 let targets = pp
                     .remote
                     .into_iter()
@@ -1534,7 +1549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r2_warm_on_relearn_tells_contacts() {
+    async fn turning_warm_on_tells_contacts_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (a, mut arx) = test_node(&dir, "a");
         let (c, mut crx) = test_node(&dir, "c");
@@ -1607,8 +1622,10 @@ mod tests {
         // while it was cold (the carrier forgot it). Warm turns on: the
         // keepalive loop, forced and kicked, runs a round at once.
         *lock(&a.rdv().cfg) = Some(std::sync::Arc::new(crate::reach::ReachConfig::default()));
-        lock(&a.rdv().inner).reflectors =
-            vec!["127.0.0.1:9".parse().unwrap(), "127.0.0.1:10".parse().unwrap()];
+        lock(&a.rdv().inner).reflectors = vec![
+            "127.0.0.1:9".parse().unwrap(),
+            "127.0.0.1:10".parse().unwrap(),
+        ];
         a.set_standby_warm(true);
         assert!(a.rec().force.swap(false, Ordering::Relaxed));
         a.keepalive_round(true);
