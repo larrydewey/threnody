@@ -540,21 +540,27 @@ mod tests {
         let contacts = Contacts::default().encode().unwrap();
         let mut states = Vec::new();
         for n in names {
-            states.push((n.to_string(), fs::read(home.state_path(n).unwrap()).unwrap()));
+            states.push((
+                n.to_string(),
+                fs::read(home.state_path(n).unwrap()).unwrap(),
+            ));
         }
         let seed = id.seed();
-        let plain = cbor::to_vec(4096 + states.iter().map(|(_, b)| b.len() + 64).sum::<usize>(), |e| {
-            e.map_len(5)?;
-            e.u8(0)?.uint(VERSION)?;
-            e.u8(1)?.u64(crate::now_ms())?;
-            e.u8(2)?.bytes(&seed[..])?;
-            e.u8(3)?.bytes(&contacts)?;
-            e.u8(4)?.array_len(states.len())?;
-            for (name, bytes) in &states {
-                e.array_len(2)?.str(name)?.bytes(bytes)?;
-            }
-            Ok(())
-        })
+        let plain = cbor::to_vec(
+            4096 + states.iter().map(|(_, b)| b.len() + 64).sum::<usize>(),
+            |e| {
+                e.map_len(5)?;
+                e.u8(0)?.uint(VERSION)?;
+                e.u8(1)?.u64(crate::now_ms())?;
+                e.u8(2)?.bytes(&seed[..])?;
+                e.u8(3)?.bytes(&contacts)?;
+                e.u8(4)?.array_len(states.len())?;
+                for (name, bytes) in &states {
+                    e.array_len(2)?.str(name)?.bytes(bytes)?;
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         let mut out = MAGIC.to_vec();
         out.extend(sealed::seal(PW.as_bytes(), PURPOSE, &plain, FAST).unwrap());
@@ -568,16 +574,27 @@ mod tests {
         let id = old.create_identity(None).unwrap();
         let names = ["unacked", "placements", "delivered-ids", "kept"];
         for n in names {
-            old.save_state(&id, n, format!("plain {n}").as_bytes()).unwrap();
+            old.save_state(&id, n, format!("plain {n}").as_bytes())
+                .unwrap();
         }
         let backup = old_style_backup(&old, &id, &names);
-        assert_eq!(states_in(&backup, PW).len(), 4, "control: the old backup holds them");
+        assert_eq!(
+            states_in(&backup, PW).len(),
+            4,
+            "control: the old backup holds them"
+        );
 
         let new = Home::new(b.path());
         let r = new.restore_backup(&backup, PW, None).unwrap();
-        assert_eq!(&new.load_state(&r.identity, "kept").unwrap().unwrap()[..], b"plain kept");
+        assert_eq!(
+            &new.load_state(&r.identity, "kept").unwrap().unwrap()[..],
+            b"plain kept"
+        );
         for n in ["unacked", "placements", "delivered-ids"] {
-            assert!(new.load_state(&r.identity, n).unwrap().is_none(), "restore kept {n}");
+            assert!(
+                new.load_state(&r.identity, n).unwrap().is_none(),
+                "restore kept {n}"
+            );
         }
 
         let staged = Home::new(c.path().join("home"));
@@ -585,9 +602,15 @@ mod tests {
         staged.stage_restore(&backup, PW, None).unwrap();
         assert!(apply_staged_restore(&staged).unwrap());
         let id2 = staged.load_identity(None).unwrap();
-        assert_eq!(&staged.load_state(&id2, "kept").unwrap().unwrap()[..], b"plain kept");
+        assert_eq!(
+            &staged.load_state(&id2, "kept").unwrap().unwrap()[..],
+            b"plain kept"
+        );
         for n in ["unacked", "placements", "delivered-ids"] {
-            assert!(staged.load_state(&id2, n).unwrap().is_none(), "staged restore kept {n}");
+            assert!(
+                staged.load_state(&id2, n).unwrap().is_none(),
+                "staged restore kept {n}"
+            );
         }
     }
 
@@ -598,7 +621,8 @@ mod tests {
         let (a, b) = (temp(), temp());
         let old = Home::new(a.path());
         let id = old.create_identity(None).unwrap();
-        old.save_state(&id, "group-held", b"held group message").unwrap();
+        old.save_state(&id, "group-held", b"held group message")
+            .unwrap();
         let backup = old.export_backup_with(&id, PW, FAST).unwrap();
         let new = Home::new(b.path());
         let r = new.restore_backup(&backup, PW, None).unwrap();

@@ -49,7 +49,13 @@ fn photo(at: u64) -> Entry {
 
 /// A conversation: our message (pinned), a 4 MiB message of ours, a saved
 /// photo and the peer's short message (id `now + 4`).
-fn setup() -> (tempfile::TempDir, Home, threnody_core::Identity, ConversationId, u64) {
+fn setup() -> (
+    tempfile::TempDir,
+    Home,
+    threnody_core::Identity,
+    ConversationId,
+    u64,
+) {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::new(dir.path());
     let id = home.create_identity(None).unwrap();
@@ -70,7 +76,10 @@ fn check(home: &Home, id: &threnody_core::Identity, c: ConversationId, now: u64)
     let h = home.load_history(id, c, now).unwrap();
     let at: Vec<u64> = h.entries().iter().map(|e| e.at_ms).collect();
     eprintln!("left: {at:?} pinned {:?}", h.pinned());
-    assert!(at.contains(&(now + 1)), "our own pinned message was evicted");
+    assert!(
+        at.contains(&(now + 1)),
+        "our own pinned message was evicted"
+    );
     assert_eq!(h.pinned(), [now + 1], "the pin was dropped");
     assert_eq!(
         home.file_locations(id, now).unwrap(),
@@ -88,7 +97,9 @@ fn an_edit_that_enlarges_a_text_does_not_wipe_the_conversation() {
     let (_d, home, id, c, now) = setup();
     let body = "z".repeat(13 << 20);
     let n = home
-        .edit_entries(&id, c, now, &body, |e| !e.outgoing && e.remote_id == now + 4)
+        .edit_entries(&id, c, now, &body, |e| {
+            !e.outgoing && e.remote_id == now + 4
+        })
         .unwrap();
     assert_eq!(n, 1);
     check(&home, &id, c, now);
@@ -101,8 +112,10 @@ fn an_edit_that_enlarges_a_text_does_not_wipe_the_conversation() {
 fn an_edit_then_our_reply_does_not_wipe_the_conversation() {
     let (_d, home, id, c, now) = setup();
     let body = "z".repeat(10 << 20);
-    home.edit_entries(&id, c, now, &body, |e| !e.outgoing && e.remote_id == now + 4)
-        .unwrap();
+    home.edit_entries(&id, c, now, &body, |e| {
+        !e.outgoing && e.remote_id == now + 4
+    })
+    .unwrap();
     home.append_history(&id, c, entry(now + 5, true, "ok"), now)
         .unwrap();
     check(&home, &id, c, now);
@@ -122,9 +135,15 @@ fn a_received_file_with_a_huge_name_does_not_wipe_the_conversation() {
     let h = home.load_history(&id, c, now).unwrap();
     let at: Vec<u64> = h.entries().iter().map(|e| e.at_ms).collect();
     eprintln!("left: {at:?} pinned {:?}", h.pinned());
-    assert!(at.contains(&(now + 1)), "our own pinned message was evicted");
+    assert!(
+        at.contains(&(now + 1)),
+        "our own pinned message was evicted"
+    );
     assert_eq!(h.pinned(), [now + 1], "the pin was dropped");
-    assert!(at.contains(&(now + 3)), "the saved photo's entry was evicted");
+    assert!(
+        at.contains(&(now + 3)),
+        "the saved photo's entry was evicted"
+    );
 }
 
 /// A contact (or any group member) sending texts of 64 KiB each, all

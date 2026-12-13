@@ -72,12 +72,22 @@ async fn four_replay_addresses_exhaust_the_budget_and_block_the_contact() {
     let t0 = Instant::now();
     for i in 0..4u64 {
         assert_eq!(
-            heard(&dialer, &rec, &format!("REPLAY:{i}"), t0 + Duration::from_millis(i)),
+            heard(
+                &dialer,
+                &rec,
+                &format!("REPLAY:{i}"),
+                t0 + Duration::from_millis(i)
+            ),
             Some((cid, 0x81))
         );
     }
     assert_eq!(
-        heard(&dialer, &contact.ble_beacon(0x81), "CONTACT:02", t0 + Duration::from_secs(1)),
+        heard(
+            &dialer,
+            &contact.ble_beacon(0x81),
+            "CONTACT:02",
+            t0 + Duration::from_secs(1)
+        ),
         Some((cid, 0x81)),
         "four other addresses used up the budget and held back the contact's own beacon"
     );
@@ -102,12 +112,22 @@ async fn four_replay_addresses_hold_the_contact_off_indefinitely() {
                 replay_dials += 1;
             }
         }
-        if heard(&dialer, &genuine, "CONTACT:02", now + Duration::from_millis(10)).is_some() {
+        if heard(
+            &dialer,
+            &genuine,
+            "CONTACT:02",
+            now + Duration::from_millis(10),
+        )
+        .is_some()
+        {
             genuine_dials += 1;
         }
     }
     eprintln!("replay dials {replay_dials}, genuine dials {genuine_dials}");
-    assert!(genuine_dials > 0, "contact never dialed in 30 min ({replay_dials} replay dials)");
+    assert!(
+        genuine_dials > 0,
+        "contact never dialed in 30 min ({replay_dials} replay dials)"
+    );
 }
 
 /// Android calls bleDialSkipped when a
@@ -134,7 +154,9 @@ async fn skipped_in_flight_dials_erase_the_back_off() {
         if in_flight_until.is_some_and(|u| now >= u) {
             in_flight_until = None; // finally { inFlight.remove(key) }
         }
-        let Some((peer, _)) = heard(&dialer, &rec, addr, now) else { continue };
+        let Some((peer, _)) = heard(&dialer, &rec, addr, now) else {
+            continue;
+        };
         assert_eq!(peer, cid);
         if in_flight_until.is_some() {
             dialer.ble_dial_skipped(&peer, addr); // !inFlight.add(key) -> skipped()
@@ -146,5 +168,9 @@ async fn skipped_in_flight_dials_erase_the_back_off() {
     eprintln!("dials made at {dials:?}");
     // Intended back-off (dials 0, 30, 90, 210, 450, 750 s, give or take the
     // in-flight second): about 6 in 15 minutes.
-    assert!(dials.len() <= 8, "back-off defeated: {} dials in 15 min: {dials:?}", dials.len());
+    assert!(
+        dials.len() <= 8,
+        "back-off defeated: {} dials in 15 min: {dials:?}",
+        dials.len()
+    );
 }

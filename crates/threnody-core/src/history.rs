@@ -87,8 +87,7 @@ const MAX_CARD_BYTES: usize = 256 * 1024;
 /// and not yet here, or saved: the app deletes a saved file once no entry
 /// names it, so texts flooding in must not push it out).
 fn held(e: &Entry, pinned: &[u64]) -> bool {
-    pinned.contains(&e.message_id())
-        || e.file.as_ref().is_some_and(|_| !e.outgoing || !e.delivered)
+    pinned.contains(&e.message_id()) || e.file.as_ref().is_some_and(|_| !e.outgoing || !e.delivered)
 }
 const VERSION: u64 = 1;
 
