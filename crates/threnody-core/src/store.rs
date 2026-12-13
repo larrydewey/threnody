@@ -107,6 +107,36 @@ impl Home {
         write_private(&self.dir, path, bytes)
     }
 
+    /// Opens (made owner-only if need be) `name` in the subdirectory
+    /// `sub` of this home, for reading and writing in place, unless the
+    /// home was erased since this handle was opened ([`Error::Wiped`]):
+    /// a node still running through an erase must not leave files behind.
+    pub fn open_private(&self, sub: &str, name: &str) -> Result<fs::File> {
+        let list = ERASED.read().unwrap_or_else(|e| e.into_inner());
+        if self.revoked_in(&list) {
+            return Err(Error::Wiped);
+        }
+        let dir = self.dir.join(sub);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&dir)?;
+        let mut o = fs::OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        Ok(o.open(dir.join(name))?)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

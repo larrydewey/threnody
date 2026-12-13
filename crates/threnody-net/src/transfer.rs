@@ -1181,7 +1181,9 @@ impl Node {
                     changed.push(i);
                     continue;
                 }
-                let Some(dir) = &partial else { continue };
+                if partial.is_none() {
+                    continue;
+                }
                 let hashes = self
                     .shared
                     .home
@@ -1190,7 +1192,7 @@ impl Node {
                     .flatten()
                     .and_then(|b| decode_hashes(&b))
                     .filter(|h| tx::root(t.incoming[i].offer.size, h) == Some(root));
-                let file = open_partial(dir, &root);
+                let file = open_partial(&self.shared.home, &root);
                 let inc = &mut t.incoming[i];
                 let count = tx::piece_count(inc.offer.size);
                 let mut run = Run {
@@ -1811,27 +1813,12 @@ fn keep_stripped(t: &mut Transfers, root: [u8; 32], d: Stripping) {
     t.stripped.push_back((root, d, Instant::now()));
 }
 
-/// The partial file for `root` in `dir` (made, owner-only, if need be).
-fn open_partial(dir: &std::path::Path, root: &[u8; 32]) -> Option<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .ok()?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir).ok()?;
-    let mut o = std::fs::OpenOptions::new();
-    o.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o.open(dir.join(format!("{}.part", hex(&root[..16])))).ok()
+/// The partial file for `root` in `home` (made, owner-only, if need be).
+/// None once the home is erased: nothing is left behind by a node still
+/// running through an erase.
+fn open_partial(home: &threnody_core::store::Home, root: &[u8; 32]) -> Option<std::fs::File> {
+    home.open_private(PARTIAL_DIR, &format!("{}.part", hex(&root[..16])))
+        .ok()
 }
 
 /// Marks the pieces already in `run`'s partial file (each checked
@@ -2122,7 +2109,7 @@ mod tests {
         let size = 3 * PIECE as u64 + 7;
         let data: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
         let (hashes, root) = tx::prepare(&key, size, &data[..]).unwrap();
-        let mut f = open_partial(dir.path(), &root).unwrap();
+        let mut f = open_partial(&threnody_core::store::Home::new(dir.path()), &root).unwrap();
         for i in [0u64, 3] {
             let start = (i * PIECE as u64) as usize;
             let end = (start + PIECE).min(data.len());
@@ -2141,7 +2128,7 @@ mod tests {
             received: 0,
             inflight: Vec::new(),
             last: Instant::now(),
-            file: open_partial(dir.path(), &root),
+            file: open_partial(&threnody_core::store::Home::new(dir.path()), &root),
         };
         scan_partial(&mut run, size);
         assert_eq!(run.have, [true, false, false, true]);

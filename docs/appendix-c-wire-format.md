@@ -369,7 +369,7 @@ The apps' "Erase all Threnody data", the duress secret and `threnody wipe` erase
 
 1. Every `Home` handle opened on the directory before the erase (a node still shutting down, its groups node, its personas) is revoked. Its writes fail from then on and can't create the directory again. A handle opened later writes normally.
 2. The identity files go first, overwritten and then deleted: the main identity, then each persona's. Every other file is encrypted under them, so an erase interrupted after this step leaves nothing readable.
-3. Then the names Threnody writes there: `contacts.cbor`, `lock.cbor`, every `*.state` and `*.tmp`, `persona`, `desktop.lock`, `control.sock`, `restore-ready`, the iOS app's `ios-settings.plist`, and the directories `personas/`, `media/`, `edited/`, `downloads/` and `wireguard/`. Anything else in the directory is kept and reported (a data directory set to the user's home by mistake must not lose their files). The directory itself is removed if it is then empty, and a data directory that is a symbolic link loses the link too.
+3. Then the names Threnody writes there: `contacts.cbor`, `lock.cbor`, every `*.state` and `*.tmp`, `persona`, `desktop.lock`, `control.sock`, `restore-ready`, the iOS app's `ios-settings.plist`, and the directories `personas/`, `media/`, `edited/`, `downloads/`, `wireguard/` and `transfers/` (partial downloads of large files, Appendix U). A node still running through the erase can't open a partial download again, so it can't leave one behind. Anything else in the directory is kept and reported (a data directory set to the user's home by mistake must not lose their files). The directory itself is removed if it is then empty, and a data directory that is a symbolic link loses the link too.
 4. The staged restore beside it (`<home>.restore`) is removed.
 
 Before a new identity is created in a directory that has none, what an interrupted erase left there (contacts, state files, personas, `lock.cbor`) is removed, since it is encrypted under the old identity.
@@ -406,6 +406,7 @@ A backup leaves out:
 - **Secrets and view-once cards** (Appendix V), even where the sender chose to keep the secrets it sends.
 - **Scheduled messages** (`scheduled`). A backup restored later must not send old messages, or send them a second time while the old device still runs. Restoring drops any that are pending on the device restored onto.
 - **Saved tunnel peers** (`tunnels`, Appendix D, *Persistence*). Their PSKs come from sessions with this device, so they never leave it.
+- **The outbox and delivery records** (`unacked`, `placements`, `delivered-ids`): messages not yet acknowledged, where relayed copies were left, and the ids already delivered. They belong to this device's sessions; restored elsewhere they would send old messages again, or drop new ones as already delivered. Restoring ignores them in older backups.
 - **Large-file transfers** (`transfers-out`, `transfers-in`, `xfer-*`, Appendix U). A restored device has none of the files they refer to.
 - **Received files' contents.** History keeps only where the app saved them.
 

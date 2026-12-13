@@ -22,7 +22,11 @@
 //! since a backup restored later must not suddenly send old messages, or
 //! send them a second time while the old device still runs; and saved
 //! tunnel peers, whose PSKs are bound to sessions with this device, so
-//! they never leave it. See `docs/appendix-c-wire-format.md`, *Backups*.
+//! they never leave it; and the outbox of messages not yet acknowledged
+//! (`unacked`), where relayed copies were placed (`placements`) and the
+//! ids already delivered (`delivered-ids`), all bound to this device's
+//! sessions and runs: restored elsewhere they would resend old messages
+//! or drop new ones. See `docs/appendix-c-wire-format.md`, *Backups*.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +52,8 @@ const VERSION: u64 = 1;
 /// messages among them: restored later, they would send old messages, or
 /// send them twice if the old device still runs. `tunnels`: PSKs are
 /// bound to sessions with this device, so they never leave it.
+/// `unacked`, `placements` and `delivered-ids`: this device's outbox and
+/// delivery records, which a restore elsewhere would replay.
 const LEFT_OUT: &[&str] = &[
     "prekeys",
     "bundles",
@@ -55,6 +61,9 @@ const LEFT_OUT: &[&str] = &[
     "personas",
     "scheduled",
     crate::tunnel::STATE,
+    "unacked",
+    "placements",
+    "delivered-ids",
 ];
 
 /// Marks a staged restore as complete (see [`Home::stage_restore`]).
