@@ -105,6 +105,23 @@ fn evict_class(e: &Entry, pinned: &[u64]) -> u8 {
     }
 }
 const EVICT_CLASSES: u8 = 4;
+
+/// One pass of [`History::fit_with`]: the entries [`held`] or not, or
+/// those of one [`evict_class`].
+#[derive(Clone, Copy)]
+enum Pass {
+    Held(bool),
+    Class(u8),
+}
+
+impl Pass {
+    fn takes(self, e: &Entry, pinned: &[u64]) -> bool {
+        match self {
+            Pass::Held(h) => held(e, pinned) == h,
+            Pass::Class(c) => evict_class(e, pinned) == c,
+        }
+    }
+}
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -1132,21 +1149,19 @@ impl History {
         // for one of ours, any not held, then the rest; and for a save
         // that must fit whatever it takes, what others sent before
         // anything of ours or pinned (see `evict_class`).
-        let passes: Vec<Box<dyn Fn(&Entry, &[u64]) -> bool>> = if incoming {
-            vec![Box::new(|e, p| evict_class(e, p) == 0)]
+        let passes: Vec<Pass> = if incoming {
+            vec![Pass::Class(0)]
         } else if guard {
-            vec![Box::new(|e, p| !held(e, p)), Box::new(|e, p| held(e, p))]
+            vec![Pass::Held(false), Pass::Held(true)]
         } else {
-            (0..=EVICT_CLASSES)
-                .map(|c| Box::new(move |e: &Entry, p: &[u64]| evict_class(e, p) == c) as Box<_>)
-                .collect()
+            (0..=EVICT_CLASSES).map(Pass::Class).collect()
         };
         for pass in &passes {
             for (i, e) in self.entries.iter().enumerate().take(newest) {
                 if total <= bound {
                     break;
                 }
-                if !gone[i] && pass(e, &self.pinned) {
+                if !gone[i] && pass.takes(e, &self.pinned) {
                     total -= stored_bytes(e);
                     gone[i] = true;
                 }
