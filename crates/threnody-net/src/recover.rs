@@ -797,11 +797,9 @@ impl Node {
     /// Wi-Fi signal weakening, say), never the user's activity. Nothing is
     /// sent to contacts: they see the standby's candidates either way.
     pub fn set_standby_warm(&self, on: bool) {
-        if self.rec().warm.swap(on, Ordering::Relaxed) != on {
-            if on {
-                self.rec().force.store(true, Ordering::Relaxed);
-                self.rec().kick.notify_one();
-            }
+        if self.rec().warm.swap(on, Ordering::Relaxed) != on && on {
+            self.rec().force.store(true, Ordering::Relaxed);
+            self.rec().kick.notify_one();
         }
     }
 

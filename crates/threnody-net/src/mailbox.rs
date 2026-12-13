@@ -1252,12 +1252,8 @@ impl Node {
             return;
         };
         let waiting = &self.shared.deferred_requests;
-        if waiting
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_DEFERRED_REQUESTS).then_some(n + 1)
-            })
-            .is_err()
-        {
+        if waiting.fetch_add(1, Ordering::SeqCst) >= MAX_DEFERRED_REQUESTS {
+            waiting.fetch_sub(1, Ordering::SeqCst);
             return;
         }
         let node = self.clone();
