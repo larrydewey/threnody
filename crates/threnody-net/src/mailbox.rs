@@ -9,6 +9,7 @@
 //! A deposit may carry a `ref`, which its receipt repeats.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use const_cbor::Decoder;
@@ -28,6 +29,10 @@ pub const MAX_HOLD_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// counts it declined.
 pub const RECEIPT_WAIT: Duration = Duration::from_secs(120);
 const STATE_VERSION: u64 = 1;
+/// Message requests from mailboxes waiting to be tried again (they came
+/// while requests arrived too fast), and how long each waits.
+pub const MAX_DEFERRED_REQUESTS: usize = 64;
+const DEFER_REQUEST: Duration = Duration::from_secs(1);
 
 /// What a mailbox did with a deposit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1207,32 +1212,61 @@ impl Node {
                 }
                 _ => {}
             }
-            // A text already here (from its sender too) doesn't show
-            // again. One that couldn't be stored still shows: a sealed
-            // copy can't be asked for again.
-            // Nor does a request past what one keeps, or one arriving
-            // while requests come too fast.
-            if matches!(
-                self.record_incoming(&from, &msg, true),
-                Recorded::Duplicate | Recorded::Dropped | Recorded::Later
-            ) {
-                return;
-            }
-            // It came through a mailbox, so its sender (very likely
-            // offline) learns it arrived from a receipt that goes the
-            // same way, or over the next session.
-            if let AppMessage::Text { id, .. } = &msg
-                && *id != 0
-                && self.is_accepted(&from)
-            {
-                self.queue_receipt(&from, &[*id], &[]);
-            }
-            if matches!(msg, AppMessage::Group(_)) || self.is_accepted(&from) {
-                self.emit(Event::OfflineMessage { from, via, msg });
-            } else {
-                self.emit(Event::MessageRequest { peer: from, msg });
-            }
+            self.take_opened(from, via, msg);
         }
+    }
+
+    /// Records and shows a message opened from a mailbox. A message request
+    /// arriving while requests come too fast waits a moment and is tried
+    /// again: a sealed copy can't be asked for again.
+    fn take_opened(&self, from: PublicIdentity, via: PublicIdentity, msg: AppMessage) {
+        // A text already here (from its sender too) doesn't show
+        // again. One that couldn't be stored still shows: a sealed
+        // copy can't be asked for again.
+        // Nor does a request past what one keeps.
+        match self.record_incoming(&from, &msg, true) {
+            Recorded::Duplicate | Recorded::Dropped => return,
+            Recorded::Later => return self.defer_opened(from, via, msg),
+            Recorded::New | Recorded::Failed => {}
+        }
+        // It came through a mailbox, so its sender (very likely
+        // offline) learns it arrived from a receipt that goes the
+        // same way, or over the next session.
+        if let AppMessage::Text { id, .. } = &msg
+            && *id != 0
+            && self.is_accepted(&from)
+        {
+            self.queue_receipt(&from, &[*id], &[]);
+        }
+        if matches!(msg, AppMessage::Group(_)) || self.is_accepted(&from) {
+            self.emit(Event::OfflineMessage { from, via, msg });
+        } else {
+            self.emit(Event::MessageRequest { peer: from, msg });
+        }
+    }
+
+    /// Tries a message request from a mailbox again in a second (at most
+    /// [`MAX_DEFERRED_REQUESTS`] wait at once; past that it is dropped).
+    fn defer_opened(&self, from: PublicIdentity, via: PublicIdentity, msg: AppMessage) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let waiting = &self.shared.deferred_requests;
+        if waiting
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_DEFERRED_REQUESTS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return;
+        }
+        let node = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(DEFER_REQUEST).await;
+            node.shared.deferred_requests.fetch_sub(1, Ordering::SeqCst);
+            let n = node.clone();
+            let _ = tokio::task::spawn_blocking(move || n.take_opened(from, via, msg)).await;
+        });
     }
 
     /// Number of sealed messages we are holding for others.

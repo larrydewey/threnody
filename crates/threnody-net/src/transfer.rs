@@ -853,16 +853,17 @@ impl Node {
         if self.large_store().is_none() {
             return false;
         }
-        // A message request's offers come at the pace its texts do.
-        if !self.request_may_write(peer) {
-            return false;
-        }
         let conv = self.conversation_for(peer);
         let contact = self.is_accepted(peer);
         self.rekey_transfers();
         let senders: Vec<PublicIdentity> = {
             let t = lock(&self.shared.transfers);
             if t.find_in(conv, offer.id).is_some() {
+                return false;
+            }
+            // A message request's offers come at the pace its texts do;
+            // a copy of one already here takes nothing.
+            if !contact && !lock(&self.shared.request_pace).ready(None) {
                 return false;
             }
             let mut v: Vec<PublicIdentity> = t.incoming.iter().map(|i| i.from).collect();
@@ -922,6 +923,9 @@ impl Node {
         // its history does.
         if !contact && !noted {
             return false;
+        }
+        if !contact {
+            lock(&self.shared.request_pace).spend(None);
         }
         let auto = wants_auto(&offer, contact, self.on_mobile());
         let mut offer = offer;

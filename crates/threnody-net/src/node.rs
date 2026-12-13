@@ -603,6 +603,8 @@ pub(crate) struct Shared {
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
     /// The pace at which message requests are stored.
     pub(crate) request_pace: Mutex<crate::history::RequestPace>,
+    /// Message requests from mailboxes waiting to be tried again.
+    pub(crate) deferred_requests: AtomicUsize,
     /// The frame budget strangers' sessions share (see `pace`).
     pub(crate) stranger_frames: Mutex<crate::pace::Bucket>,
     /// Admission frames already used, and when (see `first_admission`).
@@ -1074,6 +1076,7 @@ impl Node {
             pace_messages: std::sync::atomic::AtomicBool::new(false),
             default_timer: std::sync::atomic::AtomicU32::new(0),
             request_pace: Mutex::default(),
+            deferred_requests: AtomicUsize::new(0),
             admissions_seen: Mutex::default(),
             stranger_frames: Mutex::new(crate::pace::shared()),
             tunnel: Mutex::new(tunnel),
@@ -2484,6 +2487,12 @@ where
         _ => None,
     };
     let on_standby = matches!(over, Over::Standby);
+    // The network whose share of the message-request pace this session's
+    // requests take: the relay's for a relayed one.
+    let request_net = match via {
+        Some(v) => crate::history::RequestNet::Via(*v.as_bytes()),
+        None => crate::history::RequestNet::Ip(crate::volunteer::network(addr.ip())),
+    };
     let shared: &Shared = &node.shared;
     let peer = *chan.peer();
     let (rd, mut wr) = tokio::io::split(stream);
@@ -3069,7 +3078,9 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let recorded = blocking_for(contact, || node.record_incoming(&peer, &msg, false));
+                            let recorded = blocking_for(contact, || {
+                                node.record_incoming_from(&peer, &msg, false, Some(request_net))
+                            });
                             if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
