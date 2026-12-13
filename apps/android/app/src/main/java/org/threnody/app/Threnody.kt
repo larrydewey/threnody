@@ -34,7 +34,8 @@ internal class Screens {
     /** What a change means: the main identity's new foreground, if it changed, and whether the app just went to the background. */
     data class Change(val foreground: Boolean?, val background: Boolean)
 
-    var visible = 0
+    /** Read from any thread (the service, pushes); written under the lock. */
+    @Volatile var visible = 0
         private set
     private var main = 0
     private var foreground = false

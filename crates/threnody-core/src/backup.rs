@@ -66,8 +66,9 @@ const LEFT_OUT: &[&str] = &[
     "unacked",
     "placements",
     "delivered-ids",
-    // Group messages a forwarder holds for members not reachable yet
-    // (`threnody-groups` node.rs): restored, they would go out again.
+    // Group messages held for members not reachable yet, ours and those
+    // we forward (`threnody-groups` node.rs): restored, they would go out
+    // again.
     "group-held",
 ];
 
