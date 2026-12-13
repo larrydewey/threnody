@@ -2043,6 +2043,11 @@ impl Node {
     /// A WireGuard packet from `peer` over the session, for the tunnel
     /// with `peer` only. Dropped when the device is behind.
     pub(crate) fn on_tunnel_packet(&self, peer: PublicIdentity, packet: Vec<u8>) {
+        // Only a mutually approved peer's take a place in the queue: the
+        // tunnel would drop anyone else's, after they crowded it.
+        if !self.shared.mutual(&peer) {
+            return;
+        }
         if let Some(tx) = lock(&self.shared.tunnel_inbound).as_ref() {
             let _ = tx.try_send((peer, packet));
         }
@@ -2510,11 +2515,15 @@ where
         // here, holding nothing, backs its connection up.
         let mut pace = crate::pace::SessionPace::default();
         loop {
-            // Not while it is in a call with us: a group call's members
-            // needn't be contacts, and audio alone is some 50 frames a
-            // second where datagrams can't carry it.
-            if reader_node.is_stranger(&peer) && !reader_node.in_call_with(&peer) {
-                let wait = pace.wait(&reader_shared.stranger_frames);
+            // While it is in a call with us, at a call's pace: a group
+            // call's members needn't be contacts, and audio alone is some
+            // 50 frames a second where datagrams can't carry it.
+            if reader_node.is_stranger(&peer) {
+                let wait = if reader_node.in_call_with(&peer) {
+                    pace.wait_in_call()
+                } else {
+                    pace.wait(&reader_shared.stranger_frames)
+                };
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }
@@ -3188,21 +3197,21 @@ where
                         && paths_sent
                         && shared.mutual(&peer)
                         && node.supports(&peer, FEATURE_PATHS);
-                    if ticker.is_some() && new_period.is_some() {
-                        // From one rate to another: nothing goes off the
-                        // grid. The next tick, still at the old rate,
-                        // carries the new `Paths` (if the heartbeat it
-                        // announces changed), and the new rate goes on
-                        // from that tick. So the moment of the change
-                        // doesn't show, and the peer's lease is renewed
-                        // before frames come less often.
+                    if ticker.is_some() {
+                        // From one rate to another, or cover traffic
+                        // stopping: nothing goes off the grid. The next
+                        // tick, still at the old rate, carries the new
+                        // `Paths` (if the heartbeat it announces changed),
+                        // and the new rate (or none) goes on from that
+                        // tick. So the moment of the change doesn't show,
+                        // and the peer's lease is renewed before frames
+                        // come less often.
                         rate_change = Some(RateChange {
                             period: new_period,
                             announce: announce || rate_change.is_some_and(|c| c.announce),
                         });
                     } else {
-                        // Cover traffic starting or stopping: there is no
-                        // grid to keep. The peer's lease follows the
+                        // Cover traffic starting: there is no grid to keep. The peer's lease follows the
                         // heartbeat our `Paths` announced: announce a new
                         // one at once, before sending less often, or a
                         // slower rate would outlast the old lease and the
@@ -3229,8 +3238,10 @@ where
                     }
                 }
                 due = tick(&mut ticker) => {
-                    // A change of rate takes over from this tick (see above).
+                    // A change of rate takes over from this tick (see above);
+                    // cover traffic stopping, after it.
                     let change = rate_change.take();
+                    let stop = change.is_some_and(|c| c.period.is_none());
                     if let Some(c) = change
                         && let Some(period) = c.period
                         && Some(period) != ticker.as_ref().map(tokio::time::Interval::period)
@@ -3268,6 +3279,9 @@ where
                             }
                         }
                         write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
+                    }
+                    if stop {
+                        ticker = None;
                     }
                 }
             }
@@ -3477,6 +3491,9 @@ fn ready(
 /// session: four maximal frames. Past it their frames are refused (and the
 /// session ends) until some are handled; trusted peers are unaffected.
 const UNTRUSTED_BUDGET: usize = 4 * MAX_FRAME;
+/// What a trusted peer's frame is given before its bytes arrive; past it
+/// the buffer grows with them.
+const TRUSTED_PREALLOC: usize = 64 * 1024;
 /// An untrusted peer's frame that stops arriving for this long ends the
 /// session. Cover traffic on a metered link spaces frames 10 s apart, and
 /// each onion hop adds its own spacing, so a live transfer never pauses
@@ -3526,8 +3543,18 @@ pub(crate) async fn read_inbound<R: AsyncRead + Unpin>(
         return Ok(None);
     };
     if trusted() {
-        let mut bytes = vec![0u8; len];
-        tokio::io::AsyncReadExt::read_exact(rd, &mut bytes).await?;
+        // Grown as the bytes arrive, not all at once on the length's word:
+        // a contact announcing a maximal frame and sending nothing holds
+        // no more than it sent.
+        let mut bytes = Vec::with_capacity(len.min(TRUSTED_PREALLOC));
+        let got = tokio::io::AsyncReadExt::read_to_end(
+            &mut tokio::io::AsyncReadExt::take(&mut *rd, len as u64),
+            &mut bytes,
+        )
+        .await?;
+        if got != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         return Ok(Some(Inbound { bytes, _held: None }));
     }
     let mut held = Held {

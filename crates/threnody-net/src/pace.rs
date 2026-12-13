@@ -36,6 +36,12 @@ pub(crate) const RESERVE_RATE: f64 = 1.0 / 5.0;
 /// when they all send as fast as they can, bursts included.
 pub(crate) const SHARED_RATE: f64 = 100.0;
 pub(crate) const SHARED_BURST: f64 = 100.0;
+/// While a stranger takes part in a call with us (a group call's members
+/// needn't be contacts), its session's frames per second at most: audio
+/// alone is some 50 frames a second where datagrams can't carry it. Calls
+/// hold a few members at most, so these don't draw on the shared budget.
+pub(crate) const CALL_RATE: f64 = 80.0;
+pub(crate) const CALL_BURST: f64 = 80.0;
 
 /// A token bucket.
 #[derive(Debug)]
@@ -95,6 +101,7 @@ pub(crate) fn shared() -> Bucket {
 pub(crate) struct SessionPace {
     own: Bucket,
     reserve: Bucket,
+    call: Bucket,
 }
 
 impl Default for SessionPace {
@@ -102,6 +109,7 @@ impl Default for SessionPace {
         Self {
             own: Bucket::new(SESSION_RATE, SESSION_BURST),
             reserve: Bucket::new(RESERVE_RATE, RESERVE),
+            call: Bucket::new(CALL_RATE, CALL_BURST),
         }
     }
 }
@@ -118,6 +126,12 @@ impl SessionPace {
             crate::node::lock(shared).take(now)
         };
         own.max(others)
+    }
+
+    /// [`SessionPace::wait`] while the stranger is in a call with us: at
+    /// [`CALL_RATE`], on its own.
+    pub(crate) fn wait_in_call(&mut self) -> Duration {
+        self.call.take(Instant::now())
     }
 }
 
@@ -150,5 +164,14 @@ mod tests {
         for _ in 0..RESERVE as usize {
             assert!(quiet.wait(&shared).is_zero());
         }
+    }
+
+    #[test]
+    fn a_stranger_in_a_call_is_paced_too() {
+        let mut s = SessionPace::default();
+        let waits: Vec<Duration> = (0..400).map(|_| s.wait_in_call()).collect();
+        assert!(waits[..CALL_BURST as usize].iter().all(|w| w.is_zero()));
+        // Far past what a call sends: it waits.
+        assert!(waits[399] >= Duration::from_secs(3));
     }
 }
