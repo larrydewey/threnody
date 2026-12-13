@@ -196,6 +196,10 @@ pub(crate) struct RecoverState {
     /// A `learn_standby` is running (one at a time), and whether it was
     /// asked for again meanwhile.
     learning: Mutex<(bool, bool)>,
+    /// The standby socket refreshed its mapping (warm) since its address
+    /// was last learned: only then does what the learning finds say how
+    /// long the mapping lasts.
+    refreshed: AtomicBool,
     /// When the current recovery began, for the timings in the log.
     t0: Mutex<Option<Instant>>,
 }
@@ -210,6 +214,7 @@ impl RecoverState {
             keepalive_ms: AtomicU64::new(STANDBY_KEEPALIVE.as_millis() as u64),
             adaptive: AtomicBool::new(true),
             force: AtomicBool::new(false),
+            refreshed: AtomicBool::new(false),
             on_mobile: AtomicBool::new(false),
             kick: Notify::new(),
             watching: Mutex::default(),
@@ -922,8 +927,12 @@ impl Node {
                     .find(|c| c.kind == CandidateKind::Reflexive)
                     .map(|c| c.addr)
             };
+            // Only a mapping kept warm since the last look says how long
+            // mappings last: a cold one is expected to have gone.
+            let refreshed = self.rec().refreshed.swap(false, Ordering::Relaxed);
             if let (Some(old), Some(new)) = (reflexive(&s.candidates), reflexive(&list))
                 && old.ip() == new.ip()
+                && refreshed
             {
                 let held = old.port() == new.port();
                 drop(st);
@@ -1026,6 +1035,7 @@ impl Node {
                 && live.contains(&peer)
                 && let Some(s) = &standby
             {
+                self.rec().refreshed.store(true, Ordering::Relaxed);
                 let targets = pp
                     .remote
                     .into_iter()
@@ -1642,6 +1652,82 @@ mod tests {
             "warm on: a contact got Paths (standby {:?} -> {:?})",
             before.standby,
             after.standby
+        );
+    }
+
+    /// The 5-minute relearn runs while cold, when nothing refreshes the
+    /// carrier's mapping. A changed port then says nothing about whether
+    /// the keepalive gap is too long, so it must not move the gap.
+    #[tokio::test]
+    async fn cold_relearn_leaves_the_keepalive_gap_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _arx) = test_node(&dir, "a");
+        // A fake DHT node answering every ping with our "outside" address,
+        // a new port each time (the carrier forgot the idle mapping).
+        let refl = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refl_addr = refl.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let mut port: u16 = 40001;
+            loop {
+                let Ok((n, src)) = refl.recv_from(&mut buf).await else {
+                    return;
+                };
+                let d = &buf[..n];
+                let Some(t) = d.windows(5).position(|w| w == b"1:t2:") else {
+                    continue;
+                };
+                let tid = [d[t + 5], d[t + 6]];
+                let mut m = b"d2:ip6:".to_vec();
+                m.extend_from_slice(&[203, 0, 113, 9]);
+                m.extend_from_slice(&port.to_be_bytes());
+                m.extend_from_slice(b"1:rd2:id20:");
+                m.extend_from_slice(&[7u8; 20]);
+                m.extend_from_slice(b"e1:t2:");
+                m.extend_from_slice(&tid);
+                m.extend_from_slice(b"1:y1:re");
+                let _ = refl.send_to(&m, src).await;
+                port += 1;
+            }
+        });
+        *lock(&a.rdv().cfg) = Some(std::sync::Arc::new(crate::reach::ReachConfig::default()));
+        lock(&a.rdv().inner).reflectors = vec![refl_addr, refl_addr];
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![Candidate {
+                kind: CandidateKind::Reflexive,
+                addr: "203.0.113.9:40000".parse().unwrap(),
+            }],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        assert!(!a.rec().warm.load(Ordering::Relaxed), "cold");
+        let before = a.rec().keepalive_ms.load(Ordering::Relaxed);
+        // Three cold relearns (15 minutes of the timer).
+        for _ in 0..3 {
+            a.learn_standby().await;
+        }
+        let cands = lock(&a.rec().standby).as_ref().unwrap().candidates.clone();
+        assert_ne!(
+            cands
+                .iter()
+                .find(|c| c.kind == CandidateKind::Reflexive)
+                .map(|c| c.addr.port()),
+            Some(40000),
+            "the fake reflector wasn't heard"
+        );
+        let after = a.rec().keepalive_ms.load(Ordering::Relaxed);
+        assert_eq!(
+            after, before,
+            "cold relearns moved the standby keepalive gap {before} ms -> {after} ms"
         );
     }
 }
