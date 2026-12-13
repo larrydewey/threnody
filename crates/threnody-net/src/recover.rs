@@ -200,6 +200,9 @@ pub(crate) struct RecoverState {
     /// was last learned: only then does what the learning finds say how
     /// long the mapping lasts.
     refreshed: AtomicBool,
+    /// The standby was warm when its address was last learned: probes
+    /// since then followed a known mapping, not one that lapsed while cold.
+    warm_at_learn: AtomicBool,
     /// When the current recovery began, for the timings in the log.
     t0: Mutex<Option<Instant>>,
 }
@@ -215,6 +218,7 @@ impl RecoverState {
             adaptive: AtomicBool::new(true),
             force: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
+            warm_at_learn: AtomicBool::new(false),
             on_mobile: AtomicBool::new(false),
             kick: Notify::new(),
             watching: Mutex::default(),
@@ -933,9 +937,14 @@ impl Node {
                     .find(|c| c.kind == CandidateKind::Reflexive)
                     .map(|c| c.addr)
             };
-            // Only a mapping kept warm since the last look says how long
-            // mappings last: a cold one is expected to have gone.
-            let refreshed = self.rec().refreshed.swap(false, Ordering::Relaxed);
+            // Only a mapping kept warm since the last look (warm then, and
+            // probed since) says how long mappings last: one that lapsed
+            // while cold, before the first probe, says nothing.
+            let refreshed = self.rec().refreshed.swap(false, Ordering::Relaxed)
+                & self
+                    .rec()
+                    .warm_at_learn
+                    .swap(self.rec().warm.load(Ordering::Relaxed), Ordering::Relaxed);
             if let (Some(old), Some(new)) = (reflexive(&s.candidates), reflexive(&list))
                 && old.ip() == new.ip()
                 && refreshed
