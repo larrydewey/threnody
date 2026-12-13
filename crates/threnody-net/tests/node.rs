@@ -598,7 +598,7 @@ async fn a_bluetooth_session_keeps_the_tunnel_endpoint() {
     .await
     .unwrap();
     let advert = bob.ble_beacon(0x81);
-    let _ = alice.ble_heard(&advert);
+    let _ = alice.ble_heard(&advert, "");
     let (a_end, b_end) = tokio::io::duplex(1 << 16);
     let bob2 = bob.clone();
     let accept =
@@ -990,8 +990,8 @@ async fn bluetooth_beacons_pick_exactly_one_dialer() {
     // Connected peers are not dialed.
     let (a_adv, b_adv) = (alice.ble_beacon(0x81), bob.ble_beacon(0x82));
     assert_eq!(a_adv.len(), 146, "one extended-advert-sized block");
-    assert_eq!(bob.ble_heard(&a_adv), None);
-    assert_eq!(alice.ble_heard(&b_adv), None);
+    assert_eq!(bob.ble_heard(&a_adv, ""), None);
+    assert_eq!(alice.ble_heard(&b_adv, ""), None);
 
     alice.disconnect(&bob_id);
     next(&mut brx, |e| matches!(e, Event::Disconnected { .. })).await;
@@ -1004,14 +1004,22 @@ async fn bluetooth_beacons_pick_exactly_one_dialer() {
     .unwrap();
 
     // Exactly one side dials, with the PSM from the other's advert.
-    let by_bob = bob.ble_heard(&alice.ble_beacon(0x81));
-    let by_alice = alice.ble_heard(&bob.ble_beacon(0x82));
+    let by_bob = bob.ble_heard(&alice.ble_beacon(0x81), "");
+    let by_alice = alice.ble_heard(&bob.ble_beacon(0x82), "");
     if alice.identity().as_bytes() < bob_id.as_bytes() {
         assert_eq!((by_alice, by_bob), (Some((bob_id, 0x82)), None));
-        assert_eq!(alice.ble_heard(&bob.ble_beacon(0x82)), None, "redial waits");
+        assert_eq!(
+            alice.ble_heard(&bob.ble_beacon(0x82), ""),
+            None,
+            "redial waits"
+        );
     } else {
         assert_eq!((by_alice, by_bob), (None, Some((alice.identity(), 0x81))));
-        assert_eq!(bob.ble_heard(&alice.ble_beacon(0x81)), None, "redial waits");
+        assert_eq!(
+            bob.ble_heard(&alice.ble_beacon(0x81), ""),
+            None,
+            "redial waits"
+        );
     }
     // If the dialer never shows up, the other side dials after a while.
     let t0 = std::time::Instant::now();
@@ -1065,7 +1073,7 @@ async fn bluetooth_beacons_pick_exactly_one_dialer() {
     assert!(recognises(&alice, &bob.ble_beacon(0x82), bob_id));
 
     // Strangers learn nothing they can act on.
-    assert_eq!(carol.ble_heard(&alice.ble_beacon(0x81)), None);
+    assert_eq!(carol.ble_heard(&alice.ble_beacon(0x81), ""), None);
     assert_eq!(
         threnody_core::discovery::beacon_port(&alice.ble_beacon(0x81)),
         Some(0x81)

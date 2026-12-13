@@ -99,9 +99,17 @@ pub const DEFAULT_PORT: u16 = 7451;
 const REDIAL_AFTER: Duration = Duration::from_secs(30);
 const REDIAL_MAX: Duration = Duration::from_secs(5 * 60);
 
-/// When each peer was last dialed automatically, and how many dials in a
-/// row brought no session.
-pub(crate) type Dials = HashMap<PublicIdentity, (Instant, u32)>;
+/// When each peer was last dialed automatically at each address (a
+/// Bluetooth advertiser's, or a LAN beacon's source), and how many dials
+/// in a row there brought no session. Kept per address: a beacon replayed
+/// from somewhere else must not hold back the peer's own.
+pub(crate) type Dials = HashMap<(PublicIdentity, String), (Instant, u32)>;
+/// Distinct addresses one peer is dialed at automatically within
+/// [`REDIAL_MAX`]: a replayed beacon from many addresses can't have it
+/// dialed without end.
+const ADDRESSES_PER_PEER: usize = 4;
+/// Dial records kept at most; past it, those that have waited longest go.
+const MAX_DIALS: usize = 1024;
 
 /// How long after a dial the next may follow, `failed` dials in a row
 /// having brought no session.
@@ -209,31 +217,57 @@ impl Node {
     /// side dials (the one with the smaller key), only when not already
     /// connected, and at most once per [`REDIAL_AFTER`], backing off while
     /// dials bring no session (see [`redial_after`]).
-    fn should_dial(&self, peer: &PublicIdentity, last_dial: &mut Dials) -> bool {
-        self.should_dial_with(peer, last_dial, false)
+    fn should_dial(&self, peer: &PublicIdentity, addr: &str, last_dial: &mut Dials) -> bool {
+        self.should_dial_at(peer, addr, last_dial, false, Instant::now())
     }
 
-    fn should_dial_with(
+    /// [`Node::should_dial`] at `addr` at `now`, the other side having
+    /// failed to dial for long enough with `fallback`. The back-off is
+    /// per address, with at most [`ADDRESSES_PER_PEER`] addresses a peer.
+    fn should_dial_at(
         &self,
         peer: &PublicIdentity,
+        addr: &str,
         last_dial: &mut Dials,
         fallback: bool,
+        now: Instant,
     ) -> bool {
         let connected = self.sessions().iter().any(|s| s.peer == *peer);
         if connected {
             // A session came of it (or of something else): start over.
-            last_dial.remove(peer);
+            last_dial.retain(|(p, _), _| p != peer);
             return false;
         }
         let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
-        let last = last_dial.get(peer).copied();
-        let recently = last.is_some_and(|(t, failed)| t.elapsed() < redial_after(failed));
+        let key = (*peer, addr.to_owned());
+        let last = last_dial.get(&key).copied();
+        let recently =
+            last.is_some_and(|(t, failed)| now.saturating_duration_since(t) < redial_after(failed));
         if !we_dial || recently {
             return false;
         }
-        // Not connected since the last dial: that one brought no session.
+        if last.is_none() {
+            let others = last_dial
+                .iter()
+                .filter(|((p, _), (t, _))| {
+                    p == peer && now.saturating_duration_since(*t) < REDIAL_MAX
+                })
+                .count();
+            if others >= ADDRESSES_PER_PEER {
+                return false;
+            }
+            if last_dial.len() >= MAX_DIALS
+                && let Some(k) = last_dial
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                last_dial.remove(&k);
+            }
+        }
+        // Not connected since the last dial there: it brought no session.
         let failed = last.map_or(0, |(_, f)| f.saturating_add(1));
-        last_dial.insert(*peer, (Instant::now(), failed));
+        last_dial.insert(key, (now, failed));
         true
     }
 
@@ -415,12 +449,36 @@ impl Node {
     /// and PSM to dial now, if the advert is from an approved peer we
     /// should connect to (see the dialing rule in Appendix E, plus the
     /// [`BLE_FALLBACK_AFTER`] fallback for one-sided reception).
-    pub fn ble_heard(&self, data: &[u8]) -> Option<(PublicIdentity, u16)> {
-        self.ble_heard_at(data, Instant::now())
+    ///
+    /// `addr` is the advertiser's Bluetooth address: automatic dials back
+    /// off per address, so a beacon replayed from another address doesn't
+    /// hold back the peer's own. Call [`Node::ble_dial_skipped`] if the
+    /// dial returned isn't made after all.
+    pub fn ble_heard(&self, data: &[u8], addr: &str) -> Option<(PublicIdentity, u16)> {
+        self.ble_heard_from_at(data, addr, Instant::now())
     }
 
     #[doc(hidden)]
     pub fn ble_heard_at(&self, data: &[u8], now: Instant) -> Option<(PublicIdentity, u16)> {
+        self.ble_heard_from_at(data, "", now)
+    }
+
+    /// The platform didn't make a dial [`Node::ble_heard`] returned (one
+    /// to that peer was already under way, say): it doesn't count against
+    /// the peer's back-off.
+    pub fn ble_dial_skipped(&self, peer: &PublicIdentity, addr: &str) {
+        crate::node::lock(&self.shared.ble)
+            .dials
+            .remove(&(*peer, addr.to_owned()));
+    }
+
+    #[doc(hidden)]
+    pub fn ble_heard_from_at(
+        &self,
+        data: &[u8],
+        addr: &str,
+        now: Instant,
+    ) -> Option<(PublicIdentity, u16)> {
         if !looks_like_beacon(data) {
             return None;
         }
@@ -458,7 +516,7 @@ impl Node {
             *last = now;
             let since = *since;
             let fallback = now.saturating_duration_since(since) >= BLE_FALLBACK_AFTER;
-            self.should_dial_with(peer, dials, fallback)
+            self.should_dial_at(peer, addr, dials, fallback, now)
         })
     }
 
@@ -518,7 +576,9 @@ impl Node {
                         addr,
                         connected,
                     });
-                    if cfg.auto_connect && node.should_dial(&peer, &mut last_dial) {
+                    if cfg.auto_connect
+                        && node.should_dial(&peer, &src.ip().to_string(), &mut last_dial)
+                    {
                         let node = node.clone();
                         tokio::spawn(async move {
                             // Through an onion circuit when one can be

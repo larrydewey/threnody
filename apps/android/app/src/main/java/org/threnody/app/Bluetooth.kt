@@ -245,23 +245,36 @@ object Bluetooth {
                     val last = lastHeard[address]
                     if (last != null && now - last < HEARD_EVERY_MS) return
                     if (lastHeard.size >= MAX_HEARD) lastHeard.entries.removeAll { now - it.value >= HEARD_EVERY_MS }
-                    if (lastHeard.size >= MAX_HEARD) return
+                    // Still full (many advertisers at once, or adverts from
+                    // ever new addresses): the one looked at longest ago
+                    // makes room, so a contact is never shut out.
+                    if (lastHeard.size >= MAX_HEARD) lastHeard.entries.minByOrNull { it.value }?.let { lastHeard.remove(it.key) }
                     lastHeard[address] = now
                 }
-                val dial = node.bleHeard(data) ?: return
-                // One dial per contact at a time.
-                if (!inFlight.add(dial.peer)) return
+                val dial = node.bleHeard(data, address) ?: return
+                // One dial per contact and address at a time: a beacon
+                // copied to another address doesn't hold back the
+                // contact's own.
+                val key = "${dial.peer}|$address"
+                // A dial not made doesn't count against the contact's
+                // back-off.
+                val skipped = { runCatching { node.bleDialSkipped(dial.peer, address) } }
+                if (!inFlight.add(key)) {
+                    skipped()
+                    return
+                }
                 Threnody.say("* heard ${Threnody.short(dial.peer)} over Bluetooth; connecting")
                 try {
                     dials.execute {
                         try {
                             dial(node, r.device, dial.psm.toInt(), dial.peer)
                         } finally {
-                            inFlight.remove(dial.peer)
+                            inFlight.remove(key)
                         }
                     }
                 } catch (_: java.util.concurrent.RejectedExecutionException) {
-                    inFlight.remove(dial.peer)
+                    inFlight.remove(key)
+                    skipped()
                 }
             }
             override fun onScanFailed(code: Int) = Threnody.say("! Bluetooth scan failed ($code)")
@@ -296,7 +309,7 @@ object Bluetooth {
 
     /** Each advertiser's adverts are looked at this often at most. */
     private const val HEARD_EVERY_MS = 1_000L
-    /** Advertisers remembered for that, at most. */
+    /** Advertisers remembered for that, at most (the oldest go first). */
     private const val MAX_HEARD = 256
     private val lastHeard = HashMap<String, Long>()
     /** Contacts being dialed now (see [watch]). */

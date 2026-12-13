@@ -3299,14 +3299,27 @@ PersistentKeepalive = 25\n",
         threnody_core::discovery::beacon_port(&data)
     }
 
-    /// Checks heard service data. Returns the contact to dial (with
+    /// Checks service data heard from the advertiser at `address` (its
+    /// Bluetooth address). Returns the contact to dial (with
     /// `attach_link(outbound = true, expect = peer)`) if it is an approved
-    /// contact this device should connect to now.
-    pub fn ble_heard(&self, data: Vec<u8>) -> Option<BleDial> {
-        self.node.ble_heard(&data).map(|(peer, psm)| BleDial {
-            peer: peer.fingerprint().to_string(),
-            psm,
-        })
+    /// contact this device should connect to now. Call `ble_dial_skipped`
+    /// if that dial isn't made after all.
+    pub fn ble_heard(&self, data: Vec<u8>, address: String) -> Option<BleDial> {
+        self.node
+            .ble_heard(&data, &address)
+            .map(|(peer, psm)| BleDial {
+                peer: peer.fingerprint().to_string(),
+                psm,
+            })
+    }
+
+    /// A dial `ble_heard` returned for `peer` at `address` wasn't made (one
+    /// to it was under way, or there was no room to start it): it doesn't
+    /// count against the contact's back-off.
+    pub fn ble_dial_skipped(&self, peer: String, address: String) -> Result<()> {
+        let p = self.resolve(&peer)?;
+        self.node.ble_dial_skipped(&p, &address);
+        Ok(())
     }
 
     /// Offers `peer` (a nearby, mutually approved contact) the Wi-Fi Direct
