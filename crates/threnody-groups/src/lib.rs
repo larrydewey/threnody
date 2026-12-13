@@ -70,6 +70,9 @@ pub const MAX_FUTURE: usize = 64;
 pub const MAX_FUTURE_BYTES: usize = 2 << 20;
 /// Of those, at most this many from one sender (more are dropped).
 pub const MAX_FUTURE_PER_SENDER: usize = 32;
+/// And at most this many, together, from senders neither in the group as
+/// we know it nor invited by us (added in a commit we haven't seen yet).
+pub const MAX_FUTURE_UNKNOWN: usize = 8;
 /// And none for an epoch further ahead of ours than this.
 pub const MAX_FUTURE_EPOCHS: u64 = 32;
 /// Bytes kept for later epochs across every group (past it, non-members'
@@ -78,6 +81,8 @@ pub const MAX_FUTURE_BYTES_ALL: usize = 8 << 20;
 /// How long messages from a branch that outranks ours may wait for the
 /// commit that explains them before we ask to be brought back in step.
 pub const FORK_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long an invitation waits for the invitee's key package (ms).
+pub const INVITE_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 /// Account chains kept as proof that a device was removed from its account:
 /// at most this many about one device (forks of its account), and in all.
 pub const MAX_REVOCATIONS_PER_DEVICE: usize = 2;
@@ -735,8 +740,12 @@ pub struct Groups {
     signer: IdentitySigner,
     me: PublicIdentity,
     groups: HashMap<GroupId, Group>,
-    /// Invitations we sent and are waiting on a key package for.
-    pending_adds: Vec<(GroupId, PublicIdentity)>,
+    /// Invitations we sent and are waiting on a key package for, and
+    /// when (ms since the Unix epoch): they lapse after [`INVITE_TTL_MS`].
+    pending_adds: Vec<(GroupId, PublicIdentity, u64)>,
+    /// Members we asked for a key package to repair a fork, kept apart
+    /// from invitations: honoured only while the device is still a member.
+    repair_pending: Vec<(GroupId, PublicIdentity)>,
     /// Key packages we gave out and are waiting on a Welcome for, oldest
     /// first: the group, who asked, and where the key package is stored.
     key_packages: Vec<(GroupId, PublicIdentity, KeyPackageRef)>,
@@ -828,8 +837,10 @@ fn parse_key_package(provider: &OpenMlsRustCrypto, bytes: &[u8]) -> Result<KeyPa
 // Local group state, beside openmls's storage (see `export`):
 //   4: [* [group_id, { 0: [* Intent], 1: [* [ref, mls, proposer]], 2: [* [from, GroupWire]],
 //                      ? 3: upgrade_epoch, ? 4: [epoch, term] }]]
-//   5: [* [group_id, member]]          ; pending_adds
+//   5: [* [group_id, member]]          ; pending_adds (as older versions read them)
 //   6: [* [group_id, member, term]]    ; repairs
+//   8: [* [group_id, member]]          ; repair_pending
+//   9: [* [group_id, member, at_ms]]   ; pending_adds, with when they were sent
 //   Intent = [0, member, key_package, attempts] / [1, member, attempts]
 //          / [2, [* [kind, [* device]]], attempts]
 
@@ -857,6 +868,7 @@ impl Groups {
             me: identity.public(),
             groups: HashMap::new(),
             pending_adds: Vec::new(),
+            repair_pending: Vec::new(),
             key_packages: Vec::new(),
             repairs: Vec::new(),
             relays: Vec::new(),
@@ -932,7 +944,7 @@ impl Groups {
         let size = size
             + key_packages.len() * 128
             + local
-            + (self.pending_adds.len() + self.repairs.len()) * 64
+            + (2 * self.pending_adds.len() + self.repairs.len() + self.repair_pending.len()) * 64
             + self.groups.len() * 64;
         let mut rosters = HashMap::new();
         for (id, g) in &self.groups {
@@ -946,8 +958,8 @@ impl Groups {
         let size = size + chains.iter().map(|c| c.len() + 8).sum::<usize>();
         Ok(threnody_core::cbor::to_vec(size, |e| {
             // Key 7 (revocation proofs) only when there are any: older
-            // versions skip it either way.
-            e.map_len(7 + usize::from(!chains.is_empty()))?;
+            // versions skip it either way, as they do 8 and 9.
+            e.map_len(9 + usize::from(!chains.is_empty()))?;
             e.u8(0)?.u8(STATE_VERSION)?;
             e.u8(1)?.array_len(values.len())?;
             for (k, v) in values.iter() {
@@ -1038,7 +1050,7 @@ impl Groups {
                 }
             }
             e.u8(5)?.array_len(self.pending_adds.len())?;
-            for (g, p) in &self.pending_adds {
+            for (g, p, _) in &self.pending_adds {
                 e.array_len(2)?.bytes(g)?.bytes(p.as_bytes())?;
             }
             e.u8(6)?.array_len(self.repairs.len())?;
@@ -1050,6 +1062,14 @@ impl Groups {
                 for c in &chains {
                     e.bytes(c)?;
                 }
+            }
+            e.u8(8)?.array_len(self.repair_pending.len())?;
+            for (g, p) in &self.repair_pending {
+                e.array_len(2)?.bytes(g)?.bytes(p.as_bytes())?;
+            }
+            e.u8(9)?.array_len(self.pending_adds.len())?;
+            for (g, p, at) in &self.pending_adds {
+                e.array_len(3)?.bytes(g)?.bytes(p.as_bytes())?.u64(*at)?;
             }
             Ok(())
         })?)
@@ -1066,6 +1086,7 @@ impl Groups {
         let mut key_packages = Vec::new();
         let mut local: HashMap<GroupId, Local> = HashMap::new();
         let (mut pending_adds, mut repairs) = (Vec::new(), Vec::new());
+        let (mut repair_pending, mut timed_adds) = (Vec::new(), None::<Vec<_>>);
         let mut revocations = Vec::new();
         {
             let mut values = me
@@ -1125,7 +1146,11 @@ impl Groups {
                             if d.array_len()? != 2 {
                                 return Err(E::Malformed("pending add"));
                             }
-                            pending_adds.push((fixed_bytes::<16>(d)?, decode_pid(d)?));
+                            pending_adds.push((
+                                fixed_bytes::<16>(d)?,
+                                decode_pid(d)?,
+                                threnody_core::now_ms(),
+                            ));
                         }
                     }
                     6 => {
@@ -1135,6 +1160,24 @@ impl Groups {
                             }
                             repairs.push((fixed_bytes::<16>(d)?, decode_pid(d)?, d.u32()?));
                         }
+                    }
+                    8 => {
+                        for _ in 0..d.array_len()? {
+                            if d.array_len()? != 2 {
+                                return Err(E::Malformed("repair pending"));
+                            }
+                            repair_pending.push((fixed_bytes::<16>(d)?, decode_pid(d)?));
+                        }
+                    }
+                    9 => {
+                        let mut v = Vec::new();
+                        for _ in 0..d.array_len()? {
+                            if d.array_len()? != 3 {
+                                return Err(E::Malformed("pending add"));
+                            }
+                            v.push((fixed_bytes::<16>(d)?, decode_pid(d)?, d.u64()?));
+                        }
+                        timed_adds = Some(v);
                     }
                     7 => {
                         for _ in 0..d.array_len()? {
@@ -1172,8 +1215,10 @@ impl Groups {
             me.groups.insert(id, group);
         }
         me.key_packages = key_packages;
-        me.pending_adds = pending_adds;
+        // Written by this version: with when each was sent.
+        me.pending_adds = timed_adds.unwrap_or(pending_adds);
         me.repairs = repairs;
+        me.repair_pending = repair_pending;
         me.revocations = revocations;
         Ok(me)
     }
@@ -1309,6 +1354,21 @@ impl Groups {
         Ok(id)
     }
 
+    /// Withdraws our invitation of `peer` to `group`: a key package it
+    /// sends later adds no one. Returns whether one was pending.
+    pub fn cancel_invite(&mut self, group: &GroupId, peer: &PublicIdentity) -> bool {
+        let before = self.pending_adds.len();
+        self.pending_adds
+            .retain(|(g, p, _)| !(g == group && p == peer));
+        self.pending_adds.len() != before
+    }
+
+    /// Drops invitations older than [`INVITE_TTL_MS`] at `now_ms`.
+    fn expire_invitations(&mut self, now_ms: u64) {
+        self.pending_adds
+            .retain(|(.., at)| now_ms.saturating_sub(*at) < INVITE_TTL_MS);
+    }
+
     /// Owner/Admin: asks `peer` for a key package; the add completes when it
     /// arrives (through the coordinator, if that isn't us).
     pub fn invite(&mut self, group: &GroupId, peer: PublicIdentity) -> Result<Output> {
@@ -1320,8 +1380,16 @@ impl Groups {
             return Err(GroupError::AlreadyMember(peer.fingerprint().to_string()));
         }
         let name = g.name.clone();
-        if !self.pending_adds.contains(&(*group, peer)) {
-            self.pending_adds.push((*group, peer));
+        let now = threnody_core::now_ms();
+        self.expire_invitations(now);
+        match self
+            .pending_adds
+            .iter_mut()
+            .find(|(g, p, _)| g == group && *p == peer)
+        {
+            // Asked again: the invitation runs from now.
+            Some(e) => e.2 = now,
+            None => self.pending_adds.push((*group, peer, now)),
         }
         Ok(Output {
             send: vec![Outgoing {
@@ -1949,7 +2017,8 @@ impl Groups {
             }
             g.mls.delete(storage).map_err(mls)?;
         }
-        self.pending_adds.retain(|(g, _)| g != group);
+        self.pending_adds.retain(|(g, ..)| g != group);
+        self.repair_pending.retain(|(g, _)| g != group);
         self.repairs.retain(|(g, ..)| g != group);
         self.relays.retain(|(g, _)| g != group);
         Ok(())
@@ -2049,10 +2118,9 @@ impl Groups {
                 to,
                 message,
                 proposals,
-                sync,
                 chain,
                 ..
-            } => self.on_forward(from, group, to, message, proposals, sync, chain),
+            } => self.on_forward(from, group, to, message, proposals, chain),
             // Delivery bookkeeping, not group state: see `node::GroupNode`.
             GroupWire::Receipt { .. } | GroupWire::AddDevice { .. } => Ok(Output::default()),
             GroupWire::Leave {
@@ -2078,8 +2146,10 @@ impl Groups {
 
     /// Passes a member's message on to another member it couldn't reach.
     /// Both must be in the group as we know it; the result goes out as a
-    /// plain `Message`, never forwarded again.
-    #[allow(clippy::too_many_arguments)]
+    /// plain `Message`, never forwarded again. What the sender said of the
+    /// group's state (its hint) stays behind: passed on, the recipient
+    /// would take it as coming from us, its coordinator. An account chain
+    /// goes on: anyone can check it.
     fn on_forward(
         &self,
         from: PublicIdentity,
@@ -2087,7 +2157,6 @@ impl Groups {
         to: [u8; 32],
         message: Vec<u8>,
         proposals: Vec<Vec<u8>>,
-        sync: Option<SyncHint>,
         chain: Option<Vec<u8>>,
     ) -> Result<Output> {
         let to = PublicIdentity::from_bytes(&to)?;
@@ -2105,7 +2174,7 @@ impl Groups {
                     group,
                     message,
                     proposals,
-                    sync,
+                    sync: None,
                     chain,
                 },
             }],
@@ -2119,15 +2188,22 @@ impl Groups {
         group: GroupId,
         bytes: &[u8],
     ) -> Result<Output> {
-        // Only complete adds we asked for, for the peer we asked.
-        let Some(pos) = self.pending_adds.iter().position(|p| *p == (group, from)) else {
+        // Only complete adds we asked for, for the peer we asked: an
+        // invitation, or a repair of a device that is still a member.
+        self.expire_invitations(threnody_core::now_ms());
+        let invited = self
+            .pending_adds
+            .iter()
+            .position(|(g, p, _)| *g == group && *p == from);
+        let repairing = self.repair_pending.iter().position(|p| *p == (group, from));
+        if invited.is_none() && repairing.is_none() {
             // Asked twice (its own device offered it the group too, say),
             // it answered both, and the first answer got it in.
             if self.group(&group)?.members().contains(&from) {
                 return Ok(Output::default());
             }
             return Err(GroupError::Unexpected("unsolicited key package"));
-        };
+        }
         let kp = parse_key_package(&self.provider, bytes)?;
         let leaf = kp.leaf_node();
         if identity_of(leaf.credential(), leaf.signature_key().as_slice())? != from {
@@ -2145,15 +2221,28 @@ impl Groups {
         // commit (as openmls's fork resolution does). Only one we agreed to
         // repair this term: anyone else already in the group (added through
         // someone else's proposal meanwhile, say) stays as they are.
-        let repair = member
+        let repair = repairing.is_some()
+            && member
             && roster.as_ref().is_some_and(|r| {
                 self.repairs
                     .iter()
                     .any(|(g, p, t)| *g == group && *p == from && *t == r.term)
             });
-        self.pending_adds.remove(pos);
-        if member && !repair {
-            return Ok(Output::default());
+        if let Some(i) = repairing {
+            self.repair_pending.remove(i);
+        }
+        if !repair {
+            if let Some(i) = invited {
+                self.pending_adds.remove(i);
+            }
+            if member {
+                return Ok(Output::default());
+            }
+            // A repair asked of a device that is no longer a member (removed
+            // since, say) adds no one.
+            if invited.is_none() {
+                return Err(GroupError::Unexpected("unsolicited key package"));
+            }
         }
         if has_roster && !capable(kp.leaf_node()) {
             return Err(GroupError::NeedsUpdate(vec![
@@ -2522,6 +2611,18 @@ impl Groups {
             return;
         };
         if g.future.iter().filter(|(p, _)| *p == from).count() >= MAX_FUTURE_PER_SENDER {
+            return;
+        }
+        let members = g.members();
+        let known = |p: &Pid| {
+            members.contains(p)
+                || self
+                    .pending_adds
+                    .iter()
+                    .any(|(gr, q, _)| gr == group && q == p)
+        };
+        if !known(&from) && g.future.iter().filter(|(p, _)| !known(p)).count() >= MAX_FUTURE_UNKNOWN
+        {
             return;
         }
         let size = bytes.len();
@@ -3261,6 +3362,30 @@ impl Groups {
         };
         let has_roster = g.roster().ok().flatten().is_some();
         let members = g.members();
+        // Whoever this commit removed (and didn't add back, as a repair
+        // does) takes what we kept for them with them: a key package it
+        // answers an old request with later adds no one. Nor do
+        // invitations we can no longer make stand once we can't manage
+        // members.
+        let removed: Vec<Pid> = out
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GroupEvent::MemberRemoved {
+                    group: gr, member, ..
+                } if gr == group && !members.contains(member) => Some(*member),
+                _ => None,
+            })
+            .collect();
+        let manage = roster.role(&me).can_manage_members();
+        self.pending_adds
+            .retain(|(gr, p, _)| gr != group || (manage && !removed.contains(p)));
+        self.repair_pending
+            .retain(|(gr, p)| gr != group || members.contains(p));
+        self.repairs
+            .retain(|(gr, p, _)| gr != group || members.contains(p));
+        self.relays
+            .retain(|(gr, p)| gr != group || members.contains(p));
         let mut failed = Vec::new();
         g.intents.retain_mut(|i| {
             let done = match &i.change {
@@ -3576,7 +3701,7 @@ impl Groups {
         // new request of its own has us ask again. Nothing is removed
         // until the key package comes.
         if repaired {
-            if !self.pending_adds.contains(&(group, stale)) {
+            if !self.repair_pending.contains(&(group, stale)) {
                 return Ok(Output::default());
             }
             return Ok(Output {
@@ -3588,8 +3713,8 @@ impl Groups {
             });
         }
         self.repairs.push((group, stale, roster.term));
-        if !self.pending_adds.contains(&(group, stale)) {
-            self.pending_adds.push((group, stale));
+        if !self.repair_pending.contains(&(group, stale)) {
+            self.repair_pending.push((group, stale));
         }
         Ok(Output {
             send: vec![Outgoing {
@@ -4891,8 +5016,8 @@ mod tests {
         );
         assert_eq!(
             net.node(&c).buffered(&g),
-            MAX_FUTURE,
-            "{MAX_FUTURE_PER_SENDER} each at most"
+            1 + MAX_FUTURE_UNKNOWN,
+            "{MAX_FUTURE_UNKNOWN} from strangers together at most"
         );
         // Bob's message is still there when the commit comes.
         let mut events = Vec::new();

@@ -677,6 +677,29 @@ impl GroupNode {
         Ok(invited)
     }
 
+    /// Withdraws our invitation of every device of `peer`'s account to
+    /// `group`: key packages they send later add no one. Returns how many
+    /// were pending.
+    pub fn cancel_invite(
+        &mut self,
+        node: &Node,
+        group: &GroupId,
+        peer: &PublicIdentity,
+    ) -> Result<usize> {
+        let mut devices = account_devices(node, peer);
+        if !devices.contains(peer) {
+            devices.push(*peer);
+        }
+        let n = devices
+            .iter()
+            .filter(|d| self.groups.cancel_invite(group, d))
+            .count();
+        if n > 0 {
+            self.save()?;
+        }
+        Ok(n)
+    }
+
     /// Accepts the first invitation to `group` (the one [`Self::invites`]
     /// lists first).
     pub fn accept(&mut self, node: &Node, group: &GroupId) -> Result<Vec<Update>> {

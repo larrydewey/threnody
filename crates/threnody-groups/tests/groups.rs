@@ -1500,8 +1500,9 @@ fn groups_survive_export_and_restore_as_older_versions_read_them() {
     let out = net.node(&p[0]).promote(&g, p[1]).unwrap();
     net.deliver(p[0], out);
     let state = net.node(&p[0]).export().unwrap();
-    // { 0: 1, ... }: still version 1, so older versions read it.
-    assert_eq!(&state[..3], &[0xa7, 0x00, 0x01]);
+    // { 0: 1, ... }: still version 1, so older versions read it (and
+    // skip the keys they don't know, 8 and 9).
+    assert_eq!(&state[..3], &[0xa9, 0x00, 0x01]);
     net.restart(&ids[0]);
     assert_eq!(net.node(&p[0]).roster(&g).unwrap().admins, vec![p[1]]);
 }
