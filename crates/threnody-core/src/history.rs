@@ -106,22 +106,6 @@ fn evict_class(e: &Entry, pinned: &[u64]) -> u8 {
 }
 const EVICT_CLASSES: u8 = 4;
 
-/// One pass of [`History::fit_with`]: the entries [`held`] or not, or
-/// those of one [`evict_class`].
-#[derive(Clone, Copy)]
-enum Pass {
-    Held(bool),
-    Class(u8),
-}
-
-impl Pass {
-    fn takes(self, e: &Entry, pinned: &[u64]) -> bool {
-        match self {
-            Pass::Held(h) => held(e, pinned) == h,
-            Pass::Class(c) => evict_class(e, pinned) == c,
-        }
-    }
-}
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -1080,12 +1064,14 @@ impl History {
 
     /// Keeps the entries within about `bound` bytes stored (see
     /// [`stored_bytes`]). The newest entry alone past the bound is cut
-    /// first, to the start of its text; then the oldest entries go, those
-    /// [`held`] only once no other is left to go, the newest never. To make room for an
-    /// incoming newest entry, only other incoming entries that aren't held
-    /// go: never what we sent, nor a pinned or file entry; what still
-    /// doesn't fit stays (at most that one entry past the bound). Returns
-    /// whether a text was cut.
+    /// first, to the start of its text; then entries go oldest first in
+    /// the order of [`evict_class`] (incoming texts first, pinned last),
+    /// except that between files sent to us and our own entries that
+    /// aren't held, the side taking more room goes first; the newest never. To make room for an incoming
+    /// newest entry, only other incoming entries that aren't held go:
+    /// never what we sent, nor a pinned or file entry; what still doesn't
+    /// fit stays (at most that one entry past the bound). Returns whether
+    /// a text was cut.
     fn fit(&mut self, bound: usize) -> bool {
         self.fit_with(bound, true)
     }
@@ -1119,7 +1105,8 @@ impl History {
     }
 
     /// [`History::fit`]; with `guard` false any entry but the newest may
-    /// go, as a save that must fit by its encoded size needs.
+    /// go (in the order of [`evict_class`]), even for an incoming newest,
+    /// as a save that must fit by its encoded size needs.
     fn fit_with(&mut self, bound: usize, guard: bool) -> bool {
         let mut total: usize = self.entries.iter().map(stored_bytes).sum();
         if total <= bound {
@@ -1146,22 +1133,33 @@ impl History {
         let mut gone = vec![false; self.entries.len()];
         // Which entries go in which pass (oldest first in each): for an
         // incoming newest, only other incoming entries that aren't held;
-        // for one of ours, any not held, then the rest; and for a save
-        // that must fit whatever it takes, what others sent before
-        // anything of ours or pinned (see `evict_class`).
-        let passes: Vec<Pass> = if incoming {
-            vec![Pass::Class(0)]
-        } else if guard {
-            vec![Pass::Held(false), Pass::Held(true)]
+        // otherwise in the order of `evict_class`, but with files sent to
+        // us and our entries that aren't held taken larger side first.
+        let passes: Vec<u8> = if incoming {
+            vec![0]
         } else {
-            (0..=EVICT_CLASSES).map(Pass::Class).collect()
+            // Files sent to us and our own entries that aren't held: the
+            // side holding more of the conversation gives way first, so
+            // neither can push the other out.
+            let bytes = |class: u8| -> usize {
+                self.entries[..newest]
+                    .iter()
+                    .filter(|e| evict_class(e, &self.pinned) == class)
+                    .map(stored_bytes)
+                    .sum()
+            };
+            if bytes(1) >= bytes(2) {
+                vec![0, 1, 2, 3, 4]
+            } else {
+                vec![0, 2, 1, 3, 4]
+            }
         };
         for pass in &passes {
             for (i, e) in self.entries.iter().enumerate().take(newest) {
                 if total <= bound {
                     break;
                 }
-                if !gone[i] && pass.takes(e, &self.pinned) {
+                if !gone[i] && evict_class(e, &self.pinned) == *pass {
                     total -= stored_bytes(e);
                     gone[i] = true;
                 }
