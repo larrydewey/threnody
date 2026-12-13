@@ -702,8 +702,14 @@ impl Node {
                         first_heard.retain(|_, (_, t)| {
                             now.saturating_duration_since(*t) < ADMIT_NONCE_FOR
                         });
-                        if first_heard.len() >= MAX_NONCES && !first_heard.contains_key(&nonce) {
-                            return false;
+                        if first_heard.len() >= MAX_NONCES
+                            && !first_heard.contains_key(&nonce)
+                            && let Some(k) = first_heard
+                                .iter()
+                                .min_by_key(|(_, (_, t))| *t)
+                                .map(|(k, _)| *k)
+                        {
+                            first_heard.remove(&k);
                         }
                         first_heard.entry(nonce).or_insert((src.ip(), now)).0 == src.ip()
                     });

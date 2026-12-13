@@ -805,7 +805,13 @@ impl Node {
     /// Wi-Fi signal weakening, say), never the user's activity. Nothing is
     /// sent to contacts: they see the standby's candidates either way.
     pub fn set_standby_warm(&self, on: bool) {
-        if self.rec().warm.swap(on, Ordering::Relaxed) != on && on {
+        let was = self.rec().warm.swap(on, Ordering::Relaxed);
+        if !on {
+            // Cold from here: what a later relearn finds says nothing of
+            // how long a refreshed mapping lasts.
+            self.rec().refreshed.store(false, Ordering::Relaxed);
+        }
+        if was != on && on {
             self.rec().force.store(true, Ordering::Relaxed);
             self.rec().kick.notify_one();
         }
@@ -1035,13 +1041,13 @@ impl Node {
                 && live.contains(&peer)
                 && let Some(s) = &standby
             {
-                self.rec().refreshed.store(true, Ordering::Relaxed);
                 let targets = pp
                     .remote
                     .into_iter()
                     .chain(pp.theirs.main.iter().map(|c| c.addr))
                     .filter(|a| is_public(&a.ip()));
                 for t in targets.take(8) {
+                    self.rec().refreshed.store(true, Ordering::Relaxed);
                     for p in probes_for(&d, &me, timed) {
                         let _ = s.send_raw(t, &p);
                     }
