@@ -3161,9 +3161,16 @@ where
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
                                 // Kept whole (accepted meanwhile, it is a
-                                // contact's), within a few hundred KiB in all.
-                                let size = msg.encode().map_or(usize::MAX, |b| b.len());
+                                // contact's), within a few hundred KiB in all;
+                                // past that, as a request stores it.
                                 let held: usize = deferred.iter().map(|(_, _, n)| *n).sum();
+                                let size_of = |m: &AppMessage| m.encode().map_or(usize::MAX, |b| b.len());
+                                let mut size = size_of(&msg);
+                                let mut msg = msg;
+                                if held.saturating_add(size) > REQUEST_DEFERRED_BYTES {
+                                    msg = crate::history::as_stored_request(msg);
+                                    size = size_of(&msg);
+                                }
                                 if recorded == Recorded::Later
                                     && deferred.len() < REQUEST_DEFERRED
                                     && held.saturating_add(size) <= REQUEST_DEFERRED_BYTES
