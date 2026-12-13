@@ -712,7 +712,6 @@ class ChatActivity : Activity() {
      * files; the plain recording is deleted either way.
      */
     private fun sendClip(file: java.io.File, measured: Long, video: Boolean) {
-        if (persona == null) Threnody.touch()
         Threading.background {
             var location: String? = null
             // The file's own length when it says, else as timed.
@@ -959,6 +958,9 @@ class ChatActivity : Activity() {
         super.onStart()
         started = true
         callBanner.start()
+        // Before `visible`: a persona's chat never counts as the main
+        // identity's app being open.
+        if (persona != null) Threnody.visiblePersona++
         Threnody.visible++
         Threnody.visibleChat = setOf(key, device) + (convo?.devices ?: emptyList())
         // Behind the app lock's screen nothing here is seen yet (onResume).
@@ -1021,6 +1023,7 @@ class ChatActivity : Activity() {
         typingHandler.removeCallbacks(stopTyping)
         sendTyping(false)
         Threnody.visible--
+        if (persona != null) Threnody.visiblePersona--
         Threnody.visibleChat = emptySet()
         unsubscribe?.invoke()
         super.onStop()
@@ -2713,7 +2716,6 @@ class ChatActivity : Activity() {
         replyingTo(null)
         typingHandler.removeCallbacks(stopTyping)
         compose.setText("") // also says we stopped typing
-        if (persona == null) Threnody.touch()
         synchronized(pending) { pending.add(item) }
         refreshSoon()
         Threading.background {

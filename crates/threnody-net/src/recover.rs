@@ -287,14 +287,13 @@ impl Node {
 
     fn our_paths(&self, inner: bool) -> Paths {
         let main = lock(&self.rdv().inner).candidates.clone();
-        let standby = if self.rec().warm.load(Ordering::Relaxed) {
-            lock(&self.rec().standby)
-                .as_ref()
-                .map(|s| s.candidates.clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        // Whether the standby is kept warm stays ours: contacts see its
+        // candidates whenever there is one, so nothing they get follows
+        // when we open the app or write to anyone.
+        let standby = lock(&self.rec().standby)
+            .as_ref()
+            .map(|s| s.candidates.clone())
+            .unwrap_or_default();
         Paths {
             main,
             standby,
@@ -794,11 +793,11 @@ impl Node {
 
     /// Whether to keep standby holes open (a keepalive per contact about
     /// every [`STANDBY_KEEPALIVE`]; it costs mobile radio time). Apps turn it on
-    /// while a fast switch matters: the app is open, a chat was active
-    /// recently, or the Wi-Fi signal is weakening.
+    /// while a fast switch matters, on signals from the network alone (the
+    /// Wi-Fi signal weakening, say), never the user's activity. Nothing is
+    /// sent to contacts: they see the standby's candidates either way.
     pub fn set_standby_warm(&self, on: bool) {
         if self.rec().warm.swap(on, Ordering::Relaxed) != on {
-            self.broadcast_paths();
             if on {
                 self.rec().force.store(true, Ordering::Relaxed);
                 self.rec().kick.notify_one();
@@ -960,7 +959,7 @@ impl Node {
 
     /// Keeps standby holes open: our standby socket probes each approved
     /// peer's main addresses (while warm), and our main socket probes each
-    /// peer's standby addresses (while it keeps them warm).
+    /// peer's standby addresses (those it advertises).
     pub(crate) async fn keepalive_loop(&self) {
         let mut last_standby: Option<Instant> = None;
         loop {
@@ -1433,5 +1432,106 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let n = sent_in(&sent, at, Duration::from_secs(5));
         assert_eq!(n, 0, "{n} frame(s) sent at once on a rate change");
+    }
+
+    /// A contact's view of our paths must not follow the app's
+    /// standby-warm policy (app open, a message in the last ten minutes),
+    /// or every mutual contact learns when we open the app or message
+    /// anyone. Standby candidates are advertised whether or not the hole
+    /// is kept warm, and toggling warm sends nothing to contacts.
+    #[tokio::test]
+    async fn standby_warm_toggles_are_invisible_to_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut arx) = test_node(&dir, "a");
+        let (c, mut crx) = test_node(&dir, "c");
+        assert!(a.reach_enabled() && c.reach_enabled());
+        // `a` has a standby path (mobile data while on Wi-Fi), kept cold.
+        let cand = Candidate {
+            kind: CandidateKind::Reflexive,
+            addr: "203.0.113.9:40000".parse().unwrap(),
+        };
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![cand],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        let relay = threnody_core::Identity::generate().public();
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let ((x, ax), (y, cy)) = tokio::join!(
+            async {
+                let mut x = x;
+                let ch = crate::handshake::initiate(&mut x, a.identity_ref(), None).await;
+                (x, ch.unwrap())
+            },
+            async {
+                let mut y = y;
+                let ch = crate::handshake::accept(&mut y, c.identity_ref()).await;
+                (y, ch.unwrap())
+            },
+        );
+        a.spawn_relayed_session(x, ax, relay, true, None);
+        c.spawn_relayed_session(y, cy, relay, false, None);
+        a.set_approval(&c.identity(), true).unwrap();
+        c.set_approval(&a.identity(), true).unwrap();
+        for rx in [&mut arx, &mut crx] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await,
+                    Some(Event::ApprovalChanged { mutual: true, .. }) | None
+                ) {}
+            })
+            .await
+            .unwrap();
+        }
+        let a_id = a.identity();
+        let seen = |c: &Node| {
+            lock(&c.rec().peers)
+                .get(&a_id)
+                .map(|p| (p.updated_ms, p.theirs.clone()))
+        };
+        // Wait for `a`'s first `Paths` to reach `c`.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while seen(&c).is_none_or(|(t, _)| t == 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no Paths from a");
+        let (_, before) = seen(&c).unwrap();
+        // Mark the entry: any `Paths` that arrives from now on rewrites it.
+        lock(&c.rec().peers).get_mut(&a_id).unwrap().updated_ms = 1;
+        // The app opens and closes, messages come and go: warm flips. After
+        // each flip a message: once it is in, anything sent before it on
+        // the session has been handled.
+        for (i, on) in [true, false, true, false].into_iter().enumerate() {
+            a.set_standby_warm(on);
+            a.send_text(&c.identity(), &format!("barrier {i}")).unwrap();
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(crx.recv().await, Some(Event::Message { .. }) | None) {}
+            })
+            .await
+            .expect("barrier message never came");
+            let (t, after) = seen(&c).unwrap();
+            assert!(
+                t == 1 && after == before,
+                "warm={on}: a contact got Paths (standby {:?} -> {:?})",
+                before.standby,
+                after.standby
+            );
+        }
+        assert_eq!(
+            before.standby,
+            vec![cand],
+            "standby candidates advertised only while warm"
+        );
     }
 }
