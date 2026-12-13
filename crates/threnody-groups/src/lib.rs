@@ -1085,7 +1085,7 @@ impl Groups {
         let mut version = None;
         let mut key_packages = Vec::new();
         let mut local: HashMap<GroupId, Local> = HashMap::new();
-        let mut repairs = Vec::new();
+        let (mut pending_adds, mut repairs) = (Vec::new(), Vec::new());
         let (mut repair_pending, mut timed_adds) = (Vec::new(), None::<Vec<_>>);
         let mut revocations = Vec::new();
         {
@@ -1141,9 +1141,18 @@ impl Groups {
                             local.insert(id, decode_local(d)?);
                         }
                     }
-                    // As older versions read invitations: key 9 has them
-                    // with their times (see below).
-                    5 => d.skip()?,
+                    5 => {
+                        for _ in 0..d.array_len()? {
+                            if d.array_len()? != 2 {
+                                return Err(E::Malformed("pending add"));
+                            }
+                            pending_adds.push((
+                                fixed_bytes::<16>(d)?,
+                                decode_pid(d)?,
+                                threnody_core::now_ms(),
+                            ));
+                        }
+                    }
                     6 => {
                         for _ in 0..d.array_len()? {
                             if d.array_len()? != 3 {
@@ -1207,10 +1216,16 @@ impl Groups {
         }
         me.key_packages = key_packages;
         // Written by this version: with when each was sent. Older ones
-        // kept repairs among invitations, and nothing tells them apart (a
-        // removal may have cleared the repair record already): they all
-        // go, and an invitation still wanted is sent again.
-        me.pending_adds = timed_adds.unwrap_or_default();
+        // kept repairs among invitations: an entry for a member they had a
+        // repair record for (they never cleared one but with the group) is
+        // a repair, whose own record (key 8) wasn't written, so it goes;
+        // the rest are invitations, running from now.
+        me.pending_adds = timed_adds.unwrap_or_else(|| {
+            pending_adds
+                .into_iter()
+                .filter(|(g, p, _)| !repairs.iter().any(|(rg, rp, _)| rg == g && rp == p))
+                .collect()
+        });
         me.repairs = repairs;
         me.repair_pending = repair_pending;
         me.revocations = revocations;

@@ -409,19 +409,19 @@ fn forwarded_chain_no_out_of_step() {
 /// admin's invitation (Add commit not yet seen) is dropped.
 #[test]
 fn just_added_member_control_without_junk() {
-    assert_eq!(quota_scenario(0), (true, true));
+    assert_eq!(quota2(0, 0), (true, true));
 }
 
 #[test]
 fn unknown_quota_and_just_added_member() {
-    let (kept, got) = quota_scenario(MAX_FUTURE_UNKNOWN);
+    let (kept, got) = quota2(MAX_FUTURE_UNKNOWN, 0);
     assert!(
         kept && got,
         "just-added member's message dropped (kept={kept}, got={got})"
     );
 }
 
-fn quota_scenario(n_junk: usize) -> (bool, bool) {
+fn quota2(n_junk: usize, after: usize) -> (bool, bool) {
     let ids = people(4);
     let (mut net, p, g) = team(&ids[..3]);
     let n_id = &ids[3];
@@ -470,6 +470,11 @@ fn quota_scenario(n_junk: usize) -> (bool, bool) {
     // Taken: with room, one more waits; at the unknown senders' cap, the
     // oldest of theirs made room for it.
     let kept = net.node(&c).buffered(&g) == (n_junk + 1).min(MAX_FUTURE_UNKNOWN);
+    // More from strangers after it.
+    for _ in 0..after {
+        let x = Identity::generate().public();
+        let _ = net.node(&c).handle(x, junk.clone());
+    }
     // Now c gets the commit.
     let mut events = Vec::new();
     for (from, o) in to_c {
@@ -514,9 +519,73 @@ fn legacy_key5_repair_becomes_invitation() {
     entry.extend_from_slice(&g);
     entry.extend_from_slice(&[0x58, 0x20]);
     entry.extend_from_slice(m.as_bytes());
-    state.splice(i + 1..i + 2, entry);
+    state.splice(i + 1..i + 2, entry.clone());
+    // And key 6 holds the repair record an older version never cleared
+    // but with the group: [[g, m, term 0]].
+    let j = i + 1 + entry.len();
+    assert_eq!(&state[j..j + 2], &[0x06, 0x80]);
+    let mut repair = vec![0x81, 0x83, 0x50];
+    repair.extend_from_slice(&g);
+    repair.extend_from_slice(&[0x58, 0x20]);
+    repair.extend_from_slice(m.as_bytes());
+    repair.push(0x00);
+    state.splice(j + 1..j + 2, repair);
     net.nodes
         .insert(a, Groups::restore(&ids[0], &state).unwrap());
     kp_to(&mut net, m, a, g);
     nowhere(&mut net, &p, m, g);
+}
+
+#[test]
+fn seven_junk_after_is_survived() {
+    assert!(quota2(MAX_FUTURE_UNKNOWN, MAX_FUTURE_UNKNOWN - 1).1);
+    assert!(quota2(0, MAX_FUTURE_UNKNOWN - 1).1);
+}
+
+/// A legitimate invitation pending in an older version's state (key 5
+/// only) still completes after the upgrade. Built by truncating the new
+/// export (keys 8 and 9).
+#[test]
+fn legacy_legit_invitation_after_upgrade() {
+    let ids = people(4);
+    let (mut net, p, g) = team(&ids[..3]);
+    let x_id = &ids[3];
+    net.nodes.insert(x_id.public(), Groups::new(x_id));
+    let x = x_id.public();
+    let a = p[0];
+    let out = net.node(&a).promote(&g, p[1]).unwrap();
+    net.deliver(a, out);
+    settle(&mut net, &p);
+    let inv = net.node(&a).invite(&g, x).unwrap();
+    let mut state = net.node(&a).export().unwrap();
+    assert_eq!(state[0], 0xa9);
+    let pat = [0x08, 0x80, 0x09, 0x81, 0x83];
+    let i = (0..state.len() - pat.len())
+        .rev()
+        .find(|&i| state[i..i + 5] == pat)
+        .unwrap();
+    state.truncate(i);
+    state[0] = 0xa7;
+    net.nodes
+        .insert(a, Groups::restore(&ids[0], &state).unwrap());
+    for o in inv.send {
+        let wire = GroupWire::decode(&o.wire.encode().unwrap()).unwrap();
+        let r = net.node(&x).handle(a, wire).unwrap();
+        for e in &r.events {
+            if let GroupEvent::InviteRequested { group, peer, .. } = e {
+                let reply = net.node(&x).accept_invite(group, *peer).unwrap();
+                for o in reply.send {
+                    let w = GroupWire::decode(&o.wire.encode().unwrap()).unwrap();
+                    match net.node(&a).handle(x, w) {
+                        Ok(out) => net.deliver(a, out),
+                        Err(e) => eprintln!("inviter: {e}"),
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        net.node(&a).members(&g).unwrap().contains(&x),
+        "pre-upgrade invitation silently lost"
+    );
 }
