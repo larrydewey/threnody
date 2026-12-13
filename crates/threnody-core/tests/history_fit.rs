@@ -63,9 +63,13 @@ fn pinned_messages_and_files_on_their_way_are_kept() {
     home.append_history(&id, c, offer, now).unwrap();
     home.append_history(&id, c, entry(now + 1), now).unwrap();
     home.pin_entry(&id, c, now, now + 1, true).unwrap();
+    // Ours: incoming text is kept to 64 KiB an entry, and never pushes
+    // out what we keep.
     let long = "x".repeat(3 * 1024 * 1024);
     for i in 2..10u64 {
         let mut e = entry(now + i);
+        e.outgoing = true;
+        e.local_id = now + i;
         e.text = long.clone();
         home.append_history(&id, c, e, now).unwrap();
     }

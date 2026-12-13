@@ -3087,9 +3087,22 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let recorded = blocking_for(contact, || {
+                            let mut recorded = blocking_for(contact, || {
                                 node.record_incoming_from(&peer, &msg, false, Some(request_net))
                             });
+                            // A request while requests come too fast waits
+                            // for the pace here, a few times: this session
+                            // (a stranger's) waits, nothing else does.
+                            for _ in 0..REQUEST_RETRIES {
+                                if recorded != Recorded::Later {
+                                    break;
+                                }
+                                let wait = lock(&shared.request_pace).wait(Some(request_net));
+                                tokio::time::sleep(wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX)).await;
+                                recorded = blocking_for(contact, || {
+                                    node.record_incoming_from(&peer, &msg, false, Some(request_net))
+                                });
+                            }
                             if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
@@ -3491,6 +3504,11 @@ fn ready(
 /// session: four maximal frames. Past it their frames are refused (and the
 /// session ends) until some are handled; trusted peers are unaffected.
 const UNTRUSTED_BUDGET: usize = 4 * MAX_FRAME;
+/// How often a session waits for the message-request pace before leaving
+/// a request unacknowledged with its sender, and how long each wait is.
+const REQUEST_RETRIES: usize = 4;
+const REQUEST_RETRY_MIN: Duration = Duration::from_millis(50);
+const REQUEST_RETRY_MAX: Duration = Duration::from_secs(1);
 /// What a trusted peer's frame is given before its bytes arrive; past it
 /// the buffer grows with them.
 const TRUSTED_PREALLOC: usize = 64 * 1024;

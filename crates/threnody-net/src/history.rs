@@ -238,6 +238,21 @@ impl RequestPace {
             .unwrap_or(true)
     }
 
+    /// How long until [`RequestPace::ready`] could say yes for `net`.
+    pub(crate) fn wait(&mut self, net: Option<RequestNet>) -> std::time::Duration {
+        let now = std::time::Instant::now();
+        self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
+        let short = |tokens: f64, rate: f64| {
+            std::time::Duration::from_secs_f64((1.0 - tokens).max(0.0) / rate)
+        };
+        let mut w = short(self.all.tokens, REQUESTS_PER_SECOND);
+        if let Some(b) = net.and_then(|n| self.nets.get_mut(&n)) {
+            b.refill(REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST, now);
+            w = w.max(short(b.tokens, REQUESTS_PER_NETWORK));
+        }
+        w
+    }
+
     /// Counts one request stored (from `net`, if known).
     pub(crate) fn spend(&mut self, net: Option<RequestNet>) {
         let now = std::time::Instant::now();
