@@ -406,7 +406,7 @@ A backup leaves out:
 - **Secrets and view-once cards** (Appendix V), even where the sender chose to keep the secrets it sends.
 - **Scheduled messages** (`scheduled`). A backup restored later must not send old messages, or send them a second time while the old device still runs. Restoring drops any that are pending on the device restored onto.
 - **Saved tunnel peers** (`tunnels`, Appendix D, *Persistence*). Their PSKs come from sessions with this device, so they never leave it.
-- **The outbox and delivery records** (`unacked`, `placements`, `delivered-ids`): messages not yet acknowledged, where relayed copies were left, and the ids already delivered. They belong to this device's sessions; restored elsewhere they would send old messages again, or drop new ones as already delivered. Restoring ignores them in older backups.
+- **The outboxes and delivery records** (`unacked`, `placements`, `delivered-ids`, `group-held`): messages not yet acknowledged, where relayed copies were left, the ids of messages already delivered to us, and group messages held for members not reachable yet (Appendix F). They belong to this device's sessions and runs: restored elsewhere, the outboxes would send old messages again, and the delivery records would describe sessions the restored device never had. Restoring ignores them in older backups.
 - **Large-file transfers** (`transfers-out`, `transfers-in`, `xfer-*`, Appendix U). A restored device has none of the files they refer to.
 - **Received files' contents.** History keeps only where the app saved them.
 
