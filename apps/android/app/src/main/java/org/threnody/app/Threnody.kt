@@ -21,6 +21,78 @@ import uniffi.threnody_ffi.ThrenodyNode
 import uniffi.threnody_ffi.TransferState
 
 /**
+ * The app's started screens, and whether the main identity counts as in
+ * the foreground (its contacts are then looked for more often). Only the
+ * main identity's screens bring it to the foreground, so an anonymous
+ * identity's chat opened from a notification doesn't; and it leaves the
+ * foreground only when the whole app does, so moving between the chat
+ * list and an anonymous identity's chat changes nothing it shows.
+ * Activities overlap (the next starts before the last stops), hence one
+ * count of all and one of the main identity's, changed together.
+ */
+internal class Screens {
+    /** What a change means: the main identity's new foreground, if it changed, and whether the app just went to the background. */
+    data class Change(val foreground: Boolean?, val background: Boolean)
+
+    /** Read from any thread (the service, pushes); written under the lock. */
+    @Volatile var visible = 0
+        private set
+    private var main = 0
+    private var foreground = false
+
+    @Synchronized
+    fun started(persona: Boolean): Change {
+        visible++
+        if (!persona) main++
+        return settle(wasVisible = visible > 1)
+    }
+
+    @Synchronized
+    fun stopped(persona: Boolean): Change {
+        visible = maxOf(0, visible - 1)
+        if (!persona) main = maxOf(0, main - 1)
+        return settle(wasVisible = true)
+    }
+
+    private fun settle(wasVisible: Boolean): Change {
+        val fg = main > 0 || (foreground && visible > 0)
+        val changed = if (fg != foreground) fg else null
+        foreground = fg
+        return Change(changed, wasVisible && visible == 0)
+    }
+}
+
+/**
+ * Whether the main identity's cover rate follows the screen (Appendix M):
+ * not while an anonymous identity exists, and when the last one goes with
+ * the screen off (burned, or expired overnight), not until the screen next
+ * comes on. Otherwise the main identity's rate would drop at the very
+ * moment a persona's traffic stops, tying the two together.
+ */
+internal class ScreenFollow {
+    private var any = false
+    private var held = false
+
+    /** Anonymous identities exist now (or not), with the screen off (or not). */
+    @Synchronized
+    fun personas(exist: Boolean, screenOff: Boolean) {
+        if (any && !exist && screenOff) held = true
+        if (exist) held = false
+        any = exist
+    }
+
+    /** The screen went off or on. */
+    @Synchronized
+    fun screen(off: Boolean) {
+        if (!off) held = false
+    }
+
+    /** Whether the main identity's rate follows the screen now. */
+    @get:Synchronized
+    val follows: Boolean get() = !any && !held
+}
+
+/**
  * The node lives for the whole process, not an Activity: rotating the
  * screen or backgrounding the app must not drop sessions. [ThrenodyService]
  * keeps the process alive; this object owns the node, the event pump, the
@@ -59,19 +131,24 @@ object Threnody {
      * nobody sees it.
      */
     private fun onScreen(ctx: Context, id: String) = visible > 0 && id in visibleChat && !AppLock.covered(ctx)
+    /** Started screens, and what the main identity is told of them (see [Screens]). */
+    private val screens = Screens()
     /** Number of started Activities; zero means the app is in the background. */
-    @Volatile var visible = 0
-        set(v) {
-            val was = field > 0
-            field = v
-            // Contacts are looked for more often while the app is open.
-            if ((v > 0) != was) {
-                instance?.setForeground(v > 0)
-                updateStandby()
-                // Woken by pushes: sleep once the app has been gone a while.
-                if (v == 0) app?.let(Push::backgrounded)
-            }
-        }
+    val visible: Int get() = screens.visible
+
+    /** A screen started: an anonymous identity's chat ([persona]) or any other. */
+    fun started(persona: Boolean) = screensChanged(screens.started(persona))
+
+    /** A screen stopped (as it was started). */
+    fun stopped(persona: Boolean) = screensChanged(screens.stopped(persona))
+
+    private fun screensChanged(c: Screens.Change) {
+        // Contacts are looked for more often while the main identity's screens are open.
+        c.foreground?.let { instance?.setForeground(it) }
+        // Woken by pushes: sleep once the app has been gone a while.
+        if (c.background) app?.let(Push::backgrounded)
+    }
+
     /** The application context, once the node has started. */
     @Volatile private var app: Context? = null
 
@@ -137,12 +214,17 @@ object Threnody {
         refreshLabels(main)
     }
 
+    /** See [ScreenFollow]. */
+    private val screenFollow = ScreenFollow()
+
     private fun refreshLabels(main: ThrenodyNode) {
-        val had = hasPersonas()
+        val following = screenFollow.follows
         personaLabels = try { main.personas().associate { it.id to it.label } } catch (_: Exception) { emptyMap() }
         // The first anonymous identity stops the main identity following
-        // the screen; the last one gone lets it again.
-        if (had != hasPersonas()) app?.let { ctx ->
+        // the screen; the last one gone lets it again, at once with the
+        // screen on, else from the next time it comes on (watchScreen).
+        screenFollow.personas(hasPersonas(), Privacy.screenOff)
+        if (following != screenFollow.follows) app?.let { ctx ->
             try {
                 main.setCoverTraffic(coverMs(ctx, null))
             } catch (e: Exception) {
@@ -196,6 +278,8 @@ object Threnody {
         personaNodes.remove(id)?.shutdown()
         coverSwitch.remove(id)?.cancel(false)
         coverMetered.remove(id)
+        coverOnSwitch.remove(id)?.cancel(false)
+        coverOn.remove(id)
         main.burnPersona(id)
         forgetPersona(ctx, id)
         refreshLabels(main)
@@ -262,6 +346,36 @@ object Threnody {
     /** Each identity's pending cover-rate switch after a metered change. */
     private val coverSwitch = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
     private val coverRng = java.security.SecureRandom()
+    /**
+     * Each anonymous identity's cover traffic on or off, while a change of
+     * the setting hasn't reached it yet (absent: [Privacy.coverTraffic]).
+     * The main identity follows the setting at once; each anonymous one a
+     * random 1 to 10 minutes later, so their traffic doesn't change at the
+     * same moment ([coverToggled]).
+     */
+    private val coverOn = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** Each anonymous identity's pending switch after the setting changed. */
+    private val coverOnSwitch = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
+
+    /** The user turned cover traffic on or off (see [coverOn]). */
+    fun coverToggled(ctx: Context, on: Boolean) {
+        for (id in personaNodes.keys) {
+            coverOn.putIfAbsent(id, !on)
+            val delayS = 60L + coverRng.nextInt(9 * 60 + 1)
+            coverOnSwitch.remove(id)?.cancel(false)
+            coverOnSwitch[id] = Threading.scheduleOnce(delayS, TimeUnit.SECONDS) {
+                // Turned back meanwhile: that change has its own switch.
+                if (Privacy.coverTraffic(ctx) != on) return@scheduleOnce
+                coverOn.remove(id)
+                try {
+                    personaNodes[id]?.setCoverTraffic(coverMs(ctx, id))
+                } catch (e: Exception) {
+                    say("! cover traffic: ${e.message}")
+                }
+            }
+        }
+        applyPrivacy(ctx)
+    }
 
     /**
      * The cover interval for the main identity (`persona` null) or an
@@ -273,7 +387,8 @@ object Threnody {
      */
     private fun coverMs(ctx: Context, persona: String?): UInt? =
         Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered,
-            followScreen = persona == null && !hasPersonas())
+            followScreen = persona == null && !hasPersonas() && screenFollow.follows,
+            on = persona?.let { coverOn[it] } ?: Privacy.coverTraffic(ctx))
 
     /** Whether any anonymous identity exists (running or not). */
     fun hasPersonas(): Boolean = personaLabels.isNotEmpty() || personaNodes.isNotEmpty()
@@ -415,35 +530,31 @@ object Threnody {
     @Volatile private var onWifi = false
     /** The Wi-Fi signal is weak enough that losing it soon is likely. */
     @Volatile private var wifiWeak = false
-    /** When a message last came or went, for the standby policy. */
-    @Volatile private var lastActivity = 0L
+    /** After a network change, anonymous identities reconnect this long after the main one, plus up to the spread. */
+    private const val PERSONA_REDIAL_MIN_MS = 3_000
+    private const val PERSONA_REDIAL_SPREAD_MS = 27_000
     /** Below this Wi-Fi signal (dBm), the standby path is kept warm. */
     private const val WEAK_WIFI_DBM = -72
-    /** A chat counts as active for this long after its last message. */
-    private const val ACTIVE_MS = 10 * 60_000L
-
-    /** A message came or went: keep the standby path warm for a while. */
-    /** The main identity was active (an anonymous identity's activity isn't counted). */
-    fun touch() {
-        lastActivity = System.currentTimeMillis()
-        updateStandby()
-    }
 
     /**
      * Keeps holes open through mobile data while on Wi-Fi, so losing Wi-Fi
      * costs a fraction of a second, but only while it matters (the radio
-     * time costs battery): the app is open, a call runs, a chat was active
-     * in the last ten minutes, or the Wi-Fi signal is weakening.
+     * time costs battery), and only on signals that don't depend on what
+     * the user does: the Wi-Fi signal is weakening, a call runs on the main
+     * identity, or the standby is on Wi-Fi itself. Opening the app or
+     * writing to someone changes nothing here, so nothing a contact sees
+     * follows them. Without a warm hole, a quiet Wi-Fi drop takes about
+     * 8–9 s to repair (Appendix N).
      */
     fun updateStandby() {
         val n = instance ?: return
         // A standby on Wi-Fi (just joined, not default yet) costs nothing
         // to keep warm; one on mobile data costs radio time.
         val standbyWifi = standbyNet?.let { nets[it] } == true
-        // Only the main identity's calls count (see touch).
+        // Only the main identity's calls count: a persona's must not
+        // change what the main identity does.
         val mainCall = Calls.current.let { it != null && it.persona == null }
-        val warm = forceWarm ?: (standbyWifi || (onWifi && (visible > 0 || wifiWeak ||
-            mainCall || System.currentTimeMillis() - lastActivity < ACTIVE_MS)))
+        val warm = forceWarm ?: (standbyWifi || (onWifi && (wifiWeak || mainCall)))
         n.setStandbyWarm(warm)
     }
 
@@ -572,7 +683,15 @@ object Threnody {
         chooseStandby(cm, node)
         say("* network available (${if (cellular) "mobile data" else if (onWifi) "Wi-Fi" else "other"}); reconnecting")
         node.reconnect()
-        for (n in personaNodes.values) n.reconnect()
+        // Anonymous identities each a random few seconds later, apart:
+        // all reconnecting the moment the phone changes network would tie
+        // them to it, and to each other.
+        for (n in personaNodes.values) {
+            val delayMs = PERSONA_REDIAL_MIN_MS + coverRng.nextInt(PERSONA_REDIAL_SPREAD_MS + 1)
+            Threading.scheduleOnce(delayMs.toLong(), TimeUnit.MILLISECONDS) {
+                try { n.reconnect() } catch (e: Exception) { say("! reconnect: ${e.message}") }
+            }
+        }
         updateStandby()
     }
 
@@ -664,6 +783,9 @@ object Threnody {
         fun apply(off: Boolean) {
             if (off == Privacy.screenOff) return
             Privacy.screenOff = off
+            // The last anonymous identity gone while the screen was off:
+            // the main identity follows the screen again from now.
+            screenFollow.screen(off)
             applyPrivacy(ctx)
             Bluetooth.screen(off)
             say("* screen ${if (off) "off" else "on"}: cover traffic every ${coverMs(ctx, null) ?: "—"} ms")
@@ -907,10 +1029,6 @@ object Threnody {
                         if (node.contacts().any { it.fingerprint == e.peer && it.mutuallyApproved }) redialSoon(node)
                     }
                     is NodeEvent.Message -> {
-                        // Only the main identity's chats keep it warm: an
-                        // anonymous identity's activity mustn't show in
-                        // the main identity's traffic.
-                        if (persona == null) touch()
                         // The log is for transports, not content.
                         say("* message from ${short(e.peer)} (${e.text.length} chars)")
                         val contacts = node.contacts()

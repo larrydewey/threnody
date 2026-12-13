@@ -45,6 +45,9 @@ const DIRS: &[&str] = &[
     "downloads",
     // WireGuard configurations (`threnody tunnel`).
     "wireguard",
+    // Partial downloads of large files, still sealed under their file
+    // keys (`threnody-net` transfer.rs).
+    "transfers",
 ];
 
 /// What an erase removed: the identity homes whose platform secrets

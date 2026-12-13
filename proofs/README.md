@@ -173,9 +173,11 @@ Abstractions specific to this model:
 - A device's identity is a secret name standing for its long-term key; its being public through invites or handles is the `IdLeaked` case.
 - Beacon nonces never expire in the model (the code keeps them 10 minutes), and the listener takes a tag for any epoch (the code: the current one and the one before), which only gives the attacker more. Which source addresses count as local is not modelled: the model is of a connection the listener treats as local. The code counts a source as local when it lies inside one of the device's own interface prefixes (Appendix E); an attacker who can route packets with a source outside those prefixes to the device, from the same link, is answered as if from the internet.
 - Identity hiding is stated as secrecy of that name, not as observational equivalence.
+- `Respond_Admitted` doesn't check that the initiator who finishes the handshake is the contact the tag admitted; the code does (`node.rs`, after HS3), refusing the session otherwise. HS3 is left out of the model, and the check comes after HS2 has already gone, so it changes none of the properties above.
 
 ## Abstractions and limits
 
 - Primitives are ideal. KEM breaks are modelled as an oracle that leaks a component's decapsulation key.
 - Suite negotiation, identity hiding, header-encryption metadata properties and ratchet message authenticity are not modelled yet. Neither are unlinkability of credentials and tokens, or client anonymity on onion circuits; all three are equivalence properties. Credential unlinkability also assumes each issuer shows every holder the same key, which the code enforces between peers (Appendix O) but the model takes as given.
+- Groups have no Tamarin model: MLS itself, the roster and roles, the coordinator, forwarding, and bringing a device back in step (*Resync*, Appendix F) rest on openmls and on the code's tests alone.
 - These models are not computational proofs.

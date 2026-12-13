@@ -543,7 +543,7 @@ async fn auto_dial(
                 last.retain(|_, t| t.elapsed() < LOOK_EVERY);
             }
             last.insert(addr, std::time::Instant::now());
-            let Some((peer, psm)) = node.ble_heard(&adv) else {
+            let Some((peer, psm)) = node.ble_heard(&adv, &addr.to_string()) else {
                 continue;
             };
             let f = Found {

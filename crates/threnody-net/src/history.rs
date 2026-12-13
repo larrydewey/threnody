@@ -1,6 +1,6 @@
 //! Sending text to accounts, and recording history (spec §6.1, §6.4).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use threnody_core::message::DeleteMode;
 use threnody_core::notice::Notice;
@@ -157,39 +157,193 @@ pub const REQUEST_ENTRIES: usize = 20;
 pub const REQUEST_BYTES: usize = 16 * 1024;
 /// Message requests stored per second at most, across every sender, with
 /// bursts of [`REQUEST_BURST`]: storing them never crowds out contacts'
-/// messages. Those beyond wait with their senders.
+/// messages. Those beyond wait with their senders. Only what is stored
+/// counts: a copy already here, or a request past what it keeps, takes
+/// nothing.
 pub const REQUESTS_PER_SECOND: f64 = 10.0;
-pub const REQUEST_BURST: f64 = 20.0;
+pub const REQUEST_BURST: f64 = 30.0;
+/// Of those, what the senders behind one source share (an IPv4 address
+/// or an IPv6 /64, as the strangers' session limit counts them), so one
+/// source can't take the whole pace.
+pub const REQUESTS_PER_NETWORK: f64 = 2.0;
+pub const REQUEST_NETWORK_BURST: f64 = 3.0;
+/// And what the sources in one wider network share (an IPv4 /24, an IPv6
+/// /48), so many addresses of one network can't either: a few wider
+/// networks together can still take the whole pace, as with any cap on
+/// it (see Appendix A).
+pub const REQUESTS_PER_WIDE_NETWORK: f64 = 4.0;
+pub const REQUEST_WIDE_NETWORK_BURST: f64 = 6.0;
+/// What everyone behind one relay shares (identities behind a relay cost
+/// nothing, so they share it), and what all relayed requests share: it
+/// takes six relays or more to fill the whole of it.
+pub const REQUESTS_PER_RELAY: f64 = 1.0;
+pub const REQUEST_RELAY_BURST: f64 = 3.0;
+pub const REQUESTS_RELAYED: f64 = 6.0;
+pub const REQUEST_RELAYED_BURST: f64 = 12.0;
+/// What requests of unknown source (from a mailbox) share, and what
+/// deletions from requests share, each.
+pub const REQUESTS_UNKNOWN: f64 = 5.0;
+pub const REQUEST_UNKNOWN_BURST: f64 = 10.0;
+/// Shares tracked at once; past it, the one that has waited longest is
+/// forgotten (and starts full again).
+const REQUEST_NETWORKS: usize = 1024;
 
-/// The pace at which message requests are stored (see
-/// [`REQUESTS_PER_SECOND`]).
-#[derive(Debug)]
-pub(crate) struct RequestPace {
+/// Where a message request came from, for its shares of the pace (see
+/// [`REQUESTS_PER_NETWORK`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RequestNet {
+    /// An IPv4 address or an IPv6 /64 (`gate::Source`).
+    Ip(std::net::IpAddr),
+    /// Relayed through this peer.
+    Via([u8; 32]),
+}
+
+/// One share of the pace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Share {
+    Ip(std::net::IpAddr),
+    Wide([u8; 8]),
+    Relay([u8; 32]),
+    Relayed,
+    Unknown,
+    Deletions,
+}
+
+impl Share {
+    fn rate(self) -> (f64, f64) {
+        match self {
+            Share::Ip(_) => (REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST),
+            Share::Wide(_) => (REQUESTS_PER_WIDE_NETWORK, REQUEST_WIDE_NETWORK_BURST),
+            Share::Relay(_) => (REQUESTS_PER_RELAY, REQUEST_RELAY_BURST),
+            Share::Relayed => (REQUESTS_RELAYED, REQUEST_RELAYED_BURST),
+            Share::Unknown | Share::Deletions => (REQUESTS_UNKNOWN, REQUEST_UNKNOWN_BURST),
+        }
+    }
+}
+
+/// The wider network `ip` is in: an IPv4 /24 or an IPv6 /48.
+fn wide(ip: std::net::IpAddr) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => out[1..4].copy_from_slice(&v4.octets()[..3]),
+        std::net::IpAddr::V6(v6) => {
+            out[0] = 6;
+            out[1..7].copy_from_slice(&v6.octets()[..6]);
+        }
+    }
+    out
+}
+
+/// What a request takes the pace for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// A text or file offer, arriving from `net` (if known).
+    Message(Option<RequestNet>),
+    /// A deletion of its own messages.
+    Deletion,
+}
+
+/// The shares a request takes from.
+fn shares(kind: RequestKind) -> Vec<Share> {
+    match kind {
+        RequestKind::Deletion => vec![Share::Deletions],
+        RequestKind::Message(None) => vec![Share::Unknown],
+        RequestKind::Message(Some(RequestNet::Ip(ip))) => {
+            vec![Share::Ip(ip), Share::Wide(wide(ip))]
+        }
+        RequestKind::Message(Some(RequestNet::Via(r))) => vec![Share::Relay(r), Share::Relayed],
+    }
+}
+
+/// A token bucket.
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
     tokens: f64,
     at: std::time::Instant,
+}
+
+impl Bucket {
+    fn full(burst: f64, now: std::time::Instant) -> Self {
+        Self {
+            tokens: burst,
+            at: now,
+        }
+    }
+
+    fn refill(&mut self, rate: f64, burst: f64, now: std::time::Instant) {
+        let earned = now.saturating_duration_since(self.at).as_secs_f64() * rate;
+        self.tokens = (self.tokens + earned).min(burst);
+        self.at = now;
+    }
+}
+
+/// The pace at which message requests are stored (see
+/// [`REQUESTS_PER_SECOND`]): one bucket for all, and one per share.
+#[derive(Debug)]
+pub(crate) struct RequestPace {
+    all: Bucket,
+    nets: HashMap<Share, Bucket>,
 }
 
 impl Default for RequestPace {
     fn default() -> Self {
         Self {
-            tokens: REQUEST_BURST,
-            at: std::time::Instant::now(),
+            all: Bucket::full(REQUEST_BURST, std::time::Instant::now()),
+            nets: HashMap::new(),
         }
     }
 }
 
 impl RequestPace {
-    /// Takes one request's place, if there is one now.
-    pub(crate) fn take(&mut self) -> bool {
+    /// The tokens `share` has now (full if it isn't tracked).
+    fn tokens(&mut self, share: Share, now: std::time::Instant) -> f64 {
+        let (rate, burst) = share.rate();
+        self.nets.get_mut(&share).map_or(burst, |b| {
+            b.refill(rate, burst, now);
+            b.tokens
+        })
+    }
+
+    /// Whether one more request of `kind` may be stored now. Takes
+    /// nothing: [`RequestPace::spend`] does, once it is stored.
+    pub(crate) fn ready(&mut self, kind: RequestKind) -> bool {
+        self.wait(kind).is_zero()
+    }
+
+    /// How long until [`RequestPace::ready`] could say yes.
+    pub(crate) fn wait(&mut self, kind: RequestKind) -> std::time::Duration {
         let now = std::time::Instant::now();
-        let earned = now.duration_since(self.at).as_secs_f64() * REQUESTS_PER_SECOND;
-        self.tokens = (self.tokens + earned).min(REQUEST_BURST);
-        self.at = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
+        self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
+        let short = |tokens: f64, rate: f64| {
+            std::time::Duration::from_secs_f64((1.0 - tokens).max(0.0) / rate)
+        };
+        let mut w = short(self.all.tokens, REQUESTS_PER_SECOND);
+        for share in shares(kind) {
+            let t = self.tokens(share, now);
+            w = w.max(short(t, share.rate().0));
+        }
+        w
+    }
+
+    /// Counts one request of `kind` stored.
+    pub(crate) fn spend(&mut self, kind: RequestKind) {
+        let now = std::time::Instant::now();
+        self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
+        self.all.tokens = (self.all.tokens - 1.0).max(-REQUEST_BURST);
+        for share in shares(kind) {
+            if !self.nets.contains_key(&share) && self.nets.len() >= REQUEST_NETWORKS {
+                // Forget the one that has waited longest.
+                if let Some(k) = self.nets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k) {
+                    self.nets.remove(&k);
+                }
+            }
+            let (rate, burst) = share.rate();
+            let b = self
+                .nets
+                .entry(share)
+                .or_insert_with(|| Bucket::full(burst, now));
+            b.refill(rate, burst, now);
+            b.tokens = (b.tokens - 1.0).max(-burst);
         }
     }
 }
@@ -218,6 +372,42 @@ fn request_room(h: &History, adding: usize) -> bool {
         .filter(|e| !e.outgoing)
         .fold((0, 0), |(n, b), e| (n + 1, b + entry_bytes(e)));
     count < REQUEST_ENTRIES && bytes + adding <= REQUEST_BYTES
+}
+
+/// A message request's text or file offer as the app is told of it: no
+/// more text or caption than is stored (see [`REQUEST_TEXT`]), without
+/// the link card it doesn't keep.
+pub(crate) fn as_stored_request(msg: AppMessage) -> AppMessage {
+    match msg {
+        AppMessage::Text {
+            sent_ms,
+            body,
+            expires_in_s,
+            id,
+            quote,
+            forwarded,
+            card,
+            ..
+        } => AppMessage::Text {
+            sent_ms,
+            body: bounded_request_text(&body).into_owned(),
+            expires_in_s,
+            id,
+            quote: quote.map(|q| Quote::new(q.id, q.author, &q.text)),
+            forwarded,
+            preview: None,
+            card,
+        },
+        AppMessage::Offer(bytes) => match threnody_core::transfer::Offer::decode(&bytes) {
+            Ok(mut o) if o.caption.len() > REQUEST_TEXT => {
+                o.caption = bounded_request_text(&o.caption).into_owned();
+                o.encode()
+                    .map_or(AppMessage::Offer(bytes), AppMessage::Offer)
+            }
+            _ => AppMessage::Offer(bytes),
+        },
+        m => m,
+    }
 }
 
 /// `text` cut to at most [`REQUEST_TEXT`] bytes (on a character
@@ -266,9 +456,10 @@ impl Node {
 
     /// Whether a change from `from` to its conversation may be written now:
     /// always for one we accepted; for a message request, at the pace
-    /// requests are stored (see [`REQUESTS_PER_SECOND`]).
+    /// requests are stored (see [`REQUESTS_PER_SECOND`]), counted with
+    /// [`RequestPace::spend`] only once something is written.
     pub(crate) fn request_may_write(&self, from: &PublicIdentity) -> bool {
-        self.is_accepted(from) || lock(&self.shared.request_pace).take()
+        self.is_accepted(from) || lock(&self.shared.request_pace).ready(RequestKind::Deletion)
     }
 
     /// Deletes messages (by [`Entry::message_id`]) from `peer`'s
@@ -372,6 +563,7 @@ impl Node {
         if !self.request_may_write(from) {
             return;
         }
+        let request = !self.is_accepted(from);
         let gone = if self.is_own_device(from) {
             match ConversationId::from_bytes(conversation) {
                 // Our sibling's chat with *us* is our chat with it.
@@ -437,6 +629,9 @@ impl Node {
             }
             gone
         };
+        if request && gone > 0 {
+            lock(&self.shared.request_pace).spend(RequestKind::Deletion);
+        }
         if gone > 0 {
             self.emit(Event::MessagesDeleted {
                 peer: *from,
@@ -991,8 +1186,10 @@ impl Node {
     /// `conversation` is ours as the reader names it (after our account,
     /// not theirs), so like an edit's it says nothing here: the
     /// conversation is the one with `from`.
+    /// A message request's are ignored, as its edits are: we sent it
+    /// nothing to read.
     pub(crate) fn on_read(&self, from: &PublicIdentity, _conversation: &[u8], ids: &[u64]) {
-        if self.is_own_device(from) || !self.request_may_write(from) {
+        if self.is_own_device(from) || !self.is_accepted(from) {
             return;
         }
         let conv = self.conversation_for(from);
@@ -1996,6 +2193,19 @@ impl Node {
         msg: &AppMessage,
         offline: bool,
     ) -> Recorded {
+        self.record_incoming_from(from, msg, offline, None)
+    }
+
+    /// [`Node::record_incoming`] for a message that came from `net` (a
+    /// session's network), whose share of the request pace a message
+    /// request also takes (see [`REQUESTS_PER_NETWORK`]).
+    pub(crate) fn record_incoming_from(
+        &self,
+        from: &PublicIdentity,
+        msg: &AppMessage,
+        offline: bool,
+        net: Option<RequestNet>,
+    ) -> Recorded {
         let AppMessage::Text {
             body,
             expires_in_s,
@@ -2012,14 +2222,15 @@ impl Node {
         let conv = self.conversation_for(from);
         // A message request is kept short, and stored at a pace, so that
         // strangers can't make the history (and the lock every
-        // conversation shares) slow for contacts.
+        // conversation shares) slow for contacts. Only what is stored
+        // takes from the pace.
         let request = !self.is_accepted(from);
-        if request && !lock(&self.shared.request_pace).take() {
+        if request && !lock(&self.shared.request_pace).ready(RequestKind::Message(net)) {
             return Recorded::Later;
         }
         let now = now_ms();
         // Held until it is recorded, so two copies can't both pass.
-        let lock = threnody_core::history::history_lock_for(conv);
+        let held = threnody_core::history::history_lock_for(conv);
         // Loaded once, for every check below and the append.
         let mut h = match self
             .shared
@@ -2061,11 +2272,7 @@ impl Node {
         let mut timer_note = None;
         if chosen && current != expiry {
             h.timer_s = Some(expiry.unwrap_or(0));
-            self.emit(Event::TimerChanged {
-                peer: *from,
-                secs: expiry,
-            });
-            // Noted once the lock below lets go.
+            // Told, and noted, once it is stored.
             timer_note = Some(expiry.unwrap_or(0));
         }
         let text = if request {
@@ -2103,6 +2310,15 @@ impl Node {
         if request && !request_room(&h, entry_bytes(&entry)) {
             return Recorded::Dropped;
         }
+        if request {
+            lock(&self.shared.request_pace).spend(RequestKind::Message(net));
+        }
+        if timer_note.is_some() {
+            self.emit(Event::TimerChanged {
+                peer: *from,
+                secs: expiry,
+            });
+        }
         self.unarchive(conv);
         let stored =
             match self
@@ -2116,7 +2332,7 @@ impl Node {
                     false
                 }
             };
-        drop(lock);
+        drop(held);
         if let Some(secs) = timer_note {
             self.add_notice(conv, false, *from.as_bytes(), Notice::Timer { secs });
         }
@@ -2159,5 +2375,405 @@ impl Node {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod request_pace_tests {
+    use super::*;
+    use crate::node::{AcceptPolicy, NodeConfig};
+    use threnody_core::Identity;
+    use threnody_core::store::Home;
+
+    fn text(id: u64, body: &str) -> AppMessage {
+        AppMessage::Text {
+            sent_ms: 1,
+            body: body.into(),
+            expires_in_s: None,
+            id,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        }
+    }
+
+    /// Changes from a stranger that write nothing (a `Read` or
+    /// `Delete` naming no message of ours, a duplicate text) must not
+    /// spend the budget all message requests share, or one stranger keeps
+    /// every other stranger's first message out.
+    #[tokio::test]
+    async fn no_write_changes_from_a_stranger_leave_others_requests_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, _rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        let busy = Identity::generate().public();
+        let honest = Identity::generate().public();
+        // Its own first request is stored; its copies are not.
+        assert_eq!(
+            node.record_incoming(&busy, &text(1, "hi"), false),
+            Recorded::New
+        );
+        // Far more than the burst, each writing nothing: no message of
+        // ours has these ids, and the conversation named is empty.
+        for i in 0..(4 * REQUEST_BURST as u64) {
+            node.on_read(&busy, &[], &[1_000 + i]);
+            node.on_delete(&busy, &[], &[2_000 + i], DeleteMode::Trace);
+            // A copy of its first text: a duplicate, stored nowhere.
+            let _ = node.record_incoming(&busy, &text(1, "hi"), false);
+        }
+        // Someone else's first message right after.
+        let got = node.record_incoming(&honest, &text(7, "hello, we met at the meetup"), false);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "an honest stranger's first message was put off"
+        );
+    }
+
+    /// One network takes at most its share of the pace: senders behind
+    /// another still get their first messages in.
+    #[tokio::test]
+    async fn one_network_leaves_the_others_their_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, _rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        let busy = Some(RequestNet::Ip("10.0.0.1".parse().unwrap()));
+        let mut stored = 0;
+        for i in 0..(2 * REQUEST_BURST as u64) {
+            let sender = Identity::generate().public();
+            if node.record_incoming_from(&sender, &text(i + 1, "first"), false, busy)
+                == Recorded::New
+            {
+                stored += 1;
+            }
+        }
+        assert!(
+            stored <= REQUEST_NETWORK_BURST as usize + 1,
+            "{stored} stored from one network"
+        );
+        let honest = Identity::generate().public();
+        let other = Some(RequestNet::Ip("10.0.0.2".parse().unwrap()));
+        assert_eq!(
+            node.record_incoming_from(&honest, &text(99, "hello"), false, other),
+            Recorded::New,
+            "another network's first message was put off"
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_tier_tests {
+    use super::*;
+    use crate::node::{AcceptPolicy, NodeConfig};
+    use threnody_core::Identity;
+    use threnody_core::store::Home;
+
+    fn text(id: u64, body: &str) -> AppMessage {
+        AppMessage::Text {
+            sent_ms: 1,
+            body: body.into(),
+            expires_in_s: None,
+            id,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        }
+    }
+
+    fn mk() -> (tempfile::TempDir, Node) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        std::mem::forget(rx);
+        (dir, node)
+    }
+
+    fn v6(s: &str) -> Option<RequestNet> {
+        match crate::gate::Source::ip(s.parse().unwrap()) {
+            crate::gate::Source::Ip(ip) => Some(RequestNet::Ip(ip)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// One sender holding an IPv6 /48 (or /56): its /64s each get a
+    /// share, so four of them empty the global burst (five hold the
+    /// sustained 10/s), and an honest stranger on another network is put
+    /// off.
+    #[tokio::test]
+    async fn four_slash64s_of_one_network_leave_others_room() {
+        let (_d, node) = mk();
+        let mut stored = 0;
+        for n in 0..4u16 {
+            let net = v6(&format!("2001:db8:1:{n:x}::1"));
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                let s = Identity::generate().public();
+                if node.record_incoming_from(&s, &text(i + 1, "x"), false, net) == Recorded::New {
+                    stored += 1;
+                }
+            }
+        }
+        eprintln!("stored from 4 /64s: {stored}");
+        let honest = Identity::generate().public();
+        let got =
+            node.record_incoming_from(&honest, &text(9, "hello"), false, v6("2001:db8:ffff::1"));
+        assert_eq!(
+            got,
+            Recorded::New,
+            "4 /64s of one /48 kept an honest stranger out"
+        );
+    }
+
+    /// Everyone behind one relay shares its room (identities cost nothing
+    /// there): within it, strangers behind the same relay all get in.
+    #[tokio::test]
+    async fn strangers_behind_one_relay_share_its_room() {
+        let (_d, node) = mk();
+        let relay = Some(RequestNet::Via([9; 32]));
+        for i in 0..REQUEST_RELAY_BURST as u64 - 1 {
+            let s = Identity::generate().public();
+            assert_eq!(
+                node.record_incoming_from(&s, &text(i + 1, "x"), false, relay),
+                Recorded::New
+            );
+        }
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, relay);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "an honest stranger behind the same relay was put off"
+        );
+    }
+
+    struct NoFiles;
+    impl crate::LargeFileStore for NoFiles {
+        fn size(&self, _: &str) -> Option<u64> {
+            None
+        }
+        fn read_at(&self, _: &str, _: u64, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn keep_stream(&self, _: &str, _: bool, _: &mut dyn std::io::Read) -> Option<String> {
+            None
+        }
+        fn free_space(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// File offers from many identities of one unknown source are held to
+    /// that source's share: someone else still gets in.
+    #[tokio::test]
+    async fn offers_from_one_source_are_held_to_its_share() {
+        let (_d, node) = mk();
+        node.set_large_file_store(std::sync::Arc::new(NoFiles));
+        let mut took = 0;
+        for i in 0..2 * REQUEST_BURST as u64 {
+            let s = Identity::generate().public();
+            let o = threnody_core::transfer::Offer {
+                sent_ms: 1,
+                id: 10 + i,
+                name: format!("f{i}.bin"),
+                size: 100_000_000,
+                root: [i as u8; 32],
+                key: [7; 32],
+                sensitive: false,
+                forwarded: false,
+                clip: None,
+                caption: String::new(),
+                album: 0,
+                thumbnail: Vec::new(),
+            };
+            if node.on_file_offer(&s, &o.encode().unwrap()) {
+                took += 1;
+            }
+        }
+        eprintln!("offers stored (no source share): {took}");
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(
+            &honest,
+            &text(9, "hello"),
+            false,
+            Some(RequestNet::Ip("10.9.9.9".parse().unwrap())),
+        );
+        assert_eq!(
+            got,
+            Recorded::New,
+            "offers (one source, many identities) kept an honest stranger out"
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_share_tests {
+    use super::*;
+    use crate::node::{AcceptPolicy, NodeConfig};
+    use threnody_core::Identity;
+    use threnody_core::store::Home;
+
+    fn text(id: u64, body: &str) -> AppMessage {
+        AppMessage::Text {
+            sent_ms: 1,
+            body: body.into(),
+            expires_in_s: None,
+            id,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        }
+    }
+
+    fn mk() -> (tempfile::TempDir, Node) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        std::mem::forget(rx);
+        (dir, node)
+    }
+
+    fn ip(s: &str) -> Option<RequestNet> {
+        Some(RequestNet::Ip(s.parse().unwrap()))
+    }
+
+    /// Fresh identities from 2 addresses in each of 2 /24s leave room in
+    /// the global burst for someone else.
+    #[tokio::test]
+    async fn four_addresses_in_two_slash24s_leave_others_room() {
+        let (_d, node) = mk();
+        let mut stored = 0;
+        for a in ["198.51.100.1", "198.51.100.2", "203.0.113.1", "203.0.113.2"] {
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                let s = Identity::generate().public();
+                if node.record_incoming_from(&s, &text(i + 1, "x"), false, ip(a)) == Recorded::New {
+                    stored += 1;
+                }
+            }
+        }
+        eprintln!("stored from 4 addresses in 2 /24s: {stored}");
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, ip("192.0.2.77"));
+        assert_eq!(got, Recorded::New, "two /24s kept an honest stranger out");
+    }
+
+    /// One stranger behind one relay, a fresh identity per request, takes
+    /// at most the relay's share: a stranger behind another relay still
+    /// gets in.
+    #[tokio::test]
+    async fn one_relayed_sender_leaves_other_relays_room() {
+        let (_d, node) = mk();
+        let relay = Some(RequestNet::Via([9; 32]));
+        let mut stored = 0;
+        for i in 0..2 * REQUEST_WIDE_NETWORK_BURST as u64 {
+            let s = Identity::generate().public();
+            if node.record_incoming_from(&s, &text(i + 1, "x"), false, relay) == Recorded::New {
+                stored += 1;
+            }
+        }
+        eprintln!("stored behind one relay: {stored}");
+        let honest = Identity::generate().public();
+        let other = Some(RequestNet::Via([7; 32]));
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, other);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "a stranger behind another relay was put off"
+        );
+    }
+
+    /// Strangers' deletions (of their own messages) don't take from the
+    /// share mailbox requests have.
+    #[tokio::test]
+    async fn strangers_deleting_leave_the_mailbox_share_alone() {
+        let (_d, node) = mk();
+        let mut who = Vec::new();
+        for a in ["198.51.100.1", "203.0.113.1", "192.0.2.1"] {
+            let s = Identity::generate().public();
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                assert_eq!(
+                    node.record_incoming_from(&s, &text(i + 1, "x"), false, ip(a)),
+                    Recorded::New
+                );
+            }
+            who.push(s);
+        }
+        for s in &who {
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                node.on_delete(s, &[], &[i + 1], DeleteMode::Trace);
+            }
+        }
+        // A request opened from a mailbox (no source).
+        let honest = Identity::generate().public();
+        let got = node.record_incoming(&honest, &text(9, "hello"), true);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "strangers' deletions kept a mailbox request out"
+        );
+    }
+
+    /// One sender using two relays (a fresh identity per request) takes
+    /// both relays' shares, and leaves the rest of what relayed requests
+    /// share: a stranger behind a third relay still gets in.
+    #[tokio::test]
+    async fn one_sender_through_two_relays_leaves_other_relays_room() {
+        let (_d, node) = mk();
+        for r in [[1u8; 32], [2u8; 32]] {
+            for i in 0..REQUEST_RELAY_BURST as u64 {
+                let s = Identity::generate().public();
+                let _ = node.record_incoming_from(
+                    &s,
+                    &text(i + 1, "x"),
+                    false,
+                    Some(RequestNet::Via(r)),
+                );
+            }
+        }
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(
+            &honest,
+            &text(9, "hello"),
+            false,
+            Some(RequestNet::Via([3; 32])),
+        );
+        assert_eq!(
+            got,
+            Recorded::New,
+            "a stranger behind a third relay was put off"
+        );
     }
 }

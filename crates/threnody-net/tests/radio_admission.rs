@@ -112,7 +112,7 @@ async fn a_contact_that_heard_the_advert_is_admitted() {
     let (alice, bob, _brx) = contacts(dir.path()).await;
     // Bob, with only contacts that admit themselves, refuses others.
     assert_eq!(probe(&bob).await, None);
-    let _ = alice.ble_heard(&bob.ble_beacon(0x81));
+    let _ = alice.ble_heard(&bob.ble_beacon(0x81), "");
     let (a_end, b_end) = tokio::io::duplex(1 << 16);
     let b = bob.clone();
     let acc = tokio::spawn(async move { b.accept_stream(b_end, "ble", "AA".into()).await });
@@ -140,7 +140,7 @@ async fn an_admission_from_an_old_advert_or_for_another_device_is_refused() {
     // Alice heard carol's advert? No: she heard bob's, but dials carol
     // with bob's fingerprint expected; carol never sees an admission she
     // can check, and alice never learns carol's identity.
-    let _ = alice.ble_heard(&bob.ble_beacon(0x81));
+    let _ = alice.ble_heard(&bob.ble_beacon(0x81), "");
     let (a_end, c_end) = tokio::io::duplex(1 << 16);
     let c = carol.clone();
     let acc = tokio::spawn(async move { c.accept_stream(c_end, "ble", "AA".into()).await });

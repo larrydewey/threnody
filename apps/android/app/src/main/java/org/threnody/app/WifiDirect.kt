@@ -143,9 +143,9 @@ object WifiDirect {
     fun host(ctx: Context, node: ThrenodyNode, peer: String) {
         if (!permitted(ctx)) return Threnody.say("! Wi-Fi Direct needs the nearby-devices permission")
         val (m, c) = init(ctx) ?: return Threnody.say("! no Wi-Fi Direct on this device")
-        // Random after "DIRECT-", like the names phones make up, so the
+        // Made up as Android makes up its own groups' names, so the
         // network doesn't say it is Threnody's.
-        val ssid = "DIRECT-" + token(2) + "-" + token(6)
+        val ssid = groupName(android.os.Build.MODEL, rng)
         val passphrase = token(20)
         val config = WifiP2pConfig.Builder()
             .setNetworkName(ssid)
@@ -218,6 +218,22 @@ object WifiDirect {
         val alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
         return (1..n).map { alphabet[rng.nextInt(alphabet.length)] }.joinToString("")
     }
+}
+
+/** Android's alphabet for the two random characters of a group's name. */
+private const val GROUP_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/**
+ * A Wi-Fi Direct group name as Android makes one up for its own groups:
+ * "DIRECT-", two random letters or digits, then "-" and the device's name
+ * (here its model), cut to the 32 bytes a network name holds.
+ */
+internal fun groupName(device: String, rng: java.util.Random): String {
+    val prefix = "DIRECT-" + (1..2).map { GROUP_ALPHABET[rng.nextInt(GROUP_ALPHABET.length)] }.joinToString("")
+    // Printable ASCII only, as a network name shows plainly everywhere.
+    val name = device.filter { it in ' '..'~' }.trim()
+    if (name.isEmpty()) return prefix
+    return (prefix + "-" + name).take(32)
 }
 
 /**

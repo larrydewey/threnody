@@ -25,6 +25,35 @@ pub const MAX_ENTRIES: usize = 10_000;
 /// [`crate::cbor::MAX_ENCODED`]) with room to spare. An entry larger than
 /// this alone keeps the start of its text.
 pub const MAX_STORED_BYTES: usize = 12 * 1024 * 1024;
+/// The most text an incoming entry keeps (bytes, cut at a character
+/// boundary): one message from someone else can't crowd out the rest of
+/// a conversation.
+pub const MAX_INCOMING_TEXT: usize = 64 * 1024;
+
+/// Cuts `text` to at most `max` bytes, at a character boundary.
+fn cut_text(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+}
+
+/// The longest file name an incoming entry keeps (bytes).
+pub const MAX_INCOMING_FILE_NAME: usize = 255;
+
+/// Bounds what an incoming entry keeps ([`MAX_INCOMING_TEXT`],
+/// [`MAX_INCOMING_FILE_NAME`]).
+fn cap_incoming(e: &mut Entry) {
+    if !e.outgoing {
+        cut_text(&mut e.text, MAX_INCOMING_TEXT);
+        if let Some(f) = e.file.as_mut() {
+            cut_text(&mut f.name, MAX_INCOMING_FILE_NAME);
+        }
+    }
+}
 
 /// Roughly how many bytes `e` takes stored (at least as many, for all
 /// but its fixed fields).
@@ -53,19 +82,30 @@ fn stored_bytes(e: &Entry) -> usize {
 /// largest one takes.
 const MAX_CARD_BYTES: usize = 256 * 1024;
 
-/// Whether pruning for size keeps `e` while it can: a pinned message, or
-/// a file still on its way (sent and not yet delivered, or offered to us
-/// and not yet here).
+/// Whether pruning for size keeps `e` while it can: a pinned message, a
+/// file we sent that isn't delivered yet, or any file sent to us (offered
+/// and not yet here, or saved: the app deletes a saved file once no entry
+/// names it, so texts flooding in must not push it out).
 fn held(e: &Entry, pinned: &[u64]) -> bool {
-    pinned.contains(&e.message_id())
-        || e.file.as_ref().is_some_and(|f| {
-            if e.outgoing {
-                !e.delivered
-            } else {
-                f.location.is_none()
-            }
-        })
+    pinned.contains(&e.message_id()) || e.file.as_ref().is_some_and(|_| !e.outgoing || !e.delivered)
 }
+/// The order entries go in when a conversation must lose some whatever
+/// it takes (past [`MAX_ENTRIES`], or a save that must fit its file):
+/// incoming entries that aren't held, then other incoming ones that
+/// aren't pinned (files sent to us), then ours that aren't held, then
+/// ours not pinned (files not yet delivered), then pinned ones.
+fn evict_class(e: &Entry, pinned: &[u64]) -> u8 {
+    let pin = pinned.contains(&e.message_id());
+    match (e.outgoing, held(e, pinned), pin) {
+        (false, false, _) => 0,
+        (false, true, false) => 1,
+        (true, false, _) => 2,
+        (true, true, false) => 3,
+        (_, _, true) => 4,
+    }
+}
+const EVICT_CLASSES: u8 = 4;
+
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -882,7 +922,8 @@ impl History {
     /// deleted here.
     pub fn merge(&mut self, incoming: Vec<Entry>, now_ms: u64) -> usize {
         let mut added = 0;
-        for e in incoming {
+        for mut e in incoming {
+            cap_incoming(&mut e);
             if e.at_ms <= self.cleared_ms || self.forgotten.iter().any(|f| f.matches(&e)) {
                 continue;
             }
@@ -965,7 +1006,8 @@ impl History {
         &self.entries[self.entries.len().saturating_sub(n)..]
     }
 
-    pub fn push(&mut self, e: Entry, now_ms: u64) {
+    pub fn push(&mut self, mut e: Entry, now_ms: u64) {
+        cap_incoming(&mut e);
         self.entries.push(e);
         self.prune(now_ms);
     }
@@ -988,30 +1030,136 @@ impl History {
             .retain(|e| e.expires_at_ms.is_none_or(|t| t > now_ms));
         self.forget_quotes(&expired);
         if self.entries.len() > MAX_ENTRIES {
-            let extra = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(..extra);
+            // What others sent goes before anything of ours or pinned
+            // (see `evict_class`), oldest first; the newest stays.
+            let mut extra = self.entries.len() - MAX_ENTRIES;
+            let newest = self.entries.len() - 1;
+            let mut gone = vec![false; self.entries.len()];
+            for class in 0..=EVICT_CLASSES {
+                for (i, e) in self.entries.iter().enumerate().take(newest) {
+                    if extra == 0 {
+                        break;
+                    }
+                    if !gone[i] && evict_class(e, &self.pinned) == class {
+                        gone[i] = true;
+                        extra -= 1;
+                    }
+                }
+            }
+            let mut i = 0;
+            let dropped: Vec<Entry> = self
+                .entries
+                .extract_if(.., |_| {
+                    i += 1;
+                    gone[i - 1]
+                })
+                .collect();
+            self.forget_quotes(&dropped);
+            let ids: Vec<u64> = dropped.iter().map(Entry::message_id).collect();
+            self.pinned.retain(|p| !ids.contains(p));
         }
         let cut = self.fit(MAX_STORED_BYTES);
         cut || self.entries.len() != before
     }
 
     /// Keeps the entries within about `bound` bytes stored (see
-    /// [`stored_bytes`]): the oldest go first, those [`held`] only once
-    /// no other is left to go, the newest never. One entry alone past the
-    /// bound keeps the start of its text. Returns whether a text was cut.
+    /// [`stored_bytes`]). The newest entry alone past the bound is cut
+    /// first, to the start of its text; then entries go oldest first in
+    /// the order of [`evict_class`] (incoming texts first, pinned last),
+    /// except that between files sent to us and our own entries that
+    /// aren't held, the side taking more room goes first; the newest never. To make room for an incoming
+    /// newest entry, only other incoming entries that aren't held go:
+    /// never what we sent, nor a pinned or file entry; what still doesn't
+    /// fit stays (at most that one entry past the bound). Returns whether
+    /// a text was cut.
     fn fit(&mut self, bound: usize) -> bool {
+        self.fit_with(bound, true)
+    }
+
+    /// One step of making room from what others sent: the longest
+    /// incoming text is halved (down to 1 KiB), then incoming entries that
+    /// aren't [`held`] go, oldest first. Never what we sent, nor a pinned
+    /// or file entry. False once there is nothing more to take.
+    fn shrink_incoming(&mut self) -> bool {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .filter(|e| !e.outgoing && e.text.len() > 1024)
+            .max_by_key(|e| e.text.len())
+        {
+            let half = e.text.len() / 2;
+            cut_text(&mut e.text, half);
+            return true;
+        }
+        let pinned = self.pinned.clone();
+        let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| !e.outgoing && !held(e, &pinned))
+        else {
+            return false;
+        };
+        let gone = self.entries.remove(i);
+        self.forget_quotes(std::slice::from_ref(&gone));
+        true
+    }
+
+    /// [`History::fit`]; with `guard` false any entry but the newest may
+    /// go (in the order of [`evict_class`]), even for an incoming newest,
+    /// as a save that must fit by its encoded size needs.
+    fn fit_with(&mut self, bound: usize, guard: bool) -> bool {
         let mut total: usize = self.entries.iter().map(stored_bytes).sum();
         if total <= bound {
             return false;
         }
-        let newest = self.entries.len().saturating_sub(1);
+        let Some(last) = self.entries.last_mut() else {
+            return false;
+        };
+        // The newest alone past the bound keeps the start of its text,
+        // cut before anything older goes for it.
+        let mut cut = false;
+        let before = last.text.len();
+        let own = stored_bytes(last);
+        cut_text(
+            &mut last.text,
+            before.saturating_sub(own.saturating_sub(bound)),
+        );
+        if last.text.len() != before {
+            total -= before - last.text.len();
+            cut = true;
+        }
+        let incoming = guard && !last.outgoing;
+        let newest = self.entries.len() - 1;
         let mut gone = vec![false; self.entries.len()];
-        for pass_held in [false, true] {
+        // Which entries go in which pass (oldest first in each): for an
+        // incoming newest, only other incoming entries that aren't held;
+        // otherwise in the order of `evict_class`, but with files sent to
+        // us and our entries that aren't held taken larger side first.
+        let passes: Vec<u8> = if incoming {
+            vec![0]
+        } else {
+            // Files sent to us and our own entries that aren't held: the
+            // side holding more of the conversation gives way first, so
+            // neither can push the other out.
+            let bytes = |class: u8| -> usize {
+                self.entries[..newest]
+                    .iter()
+                    .filter(|e| evict_class(e, &self.pinned) == class)
+                    .map(stored_bytes)
+                    .sum()
+            };
+            if bytes(1) >= bytes(2) {
+                vec![0, 1, 2, 3, 4]
+            } else {
+                vec![0, 2, 1, 3, 4]
+            }
+        };
+        for pass in &passes {
             for (i, e) in self.entries.iter().enumerate().take(newest) {
                 if total <= bound {
                     break;
                 }
-                if !gone[i] && held(e, &self.pinned) == pass_held {
+                if !gone[i] && evict_class(e, &self.pinned) == *pass {
                     total -= stored_bytes(e);
                     gone[i] = true;
                 }
@@ -1028,18 +1176,7 @@ impl History {
         self.forget_quotes(&dropped);
         let ids: Vec<u64> = dropped.iter().map(Entry::message_id).collect();
         self.pinned.retain(|p| !ids.contains(p));
-        if total > bound
-            && let Some(e) = self.entries.last_mut()
-        {
-            let keep = e.text.len().saturating_sub(total - bound);
-            let mut end = keep;
-            while !e.text.is_char_boundary(end) {
-                end -= 1;
-            }
-            e.text.truncate(end);
-            return true;
-        }
-        false
+        cut
     }
 
     /// Drops every disappearing entry, expired or not, and what quotes
@@ -1666,15 +1803,29 @@ impl Home {
         let bytes = match h.encode_stored(c) {
             Ok(b) => b,
             // Larger than a file holds after all (the size estimate is
-            // only that): what goes is decided by the encoded size,
-            // halving the bound until it fits, so a save never fails for
-            // size and a message is never left unacknowledged for it.
+            // only that): what goes is decided by the encoded size. What
+            // others sent gives way first (see `shrink_incoming`); only
+            // then the bound halves until it fits, so a save never fails
+            // for size and a message is never left unacknowledged for it.
             Err(_) => {
                 let mut fitted = h.clone();
+                let mut fits = None;
+                for _ in 0..256 {
+                    if let Ok(b) = fitted.encode_stored(c) {
+                        fits = Some(b);
+                        break;
+                    }
+                    if !fitted.shrink_incoming() {
+                        break;
+                    }
+                }
+                if let Some(b) = fits {
+                    return self.save_state(identity, &c.state_name(identity), &b);
+                }
                 let mut bound = MAX_STORED_BYTES;
                 loop {
                     bound /= 2;
-                    fitted.fit(bound);
+                    fitted.fit_with(bound, false);
                     match fitted.encode_stored(c) {
                         Ok(b) => break b,
                         Err(e) if bound < 64 * 1024 => return Err(e),
@@ -2285,6 +2436,8 @@ impl Home {
             .filter(|e| e.file.is_none() && e.notice.is_none() && pick(e))
         {
             e.text = body.to_owned();
+            // A peer's edit keeps no more than its message could.
+            cap_incoming(e);
             e.edited_ms = now_ms;
             n += 1;
         }
@@ -2633,7 +2786,7 @@ mod tests {
             h.entries.push(e);
         }
         assert!(h.encode_stored(c).unwrap().len() > bound);
-        h.fit(bound);
+        h.fit_with(bound, false);
         let encoded = h.encode_stored(c).unwrap().len();
         assert!(encoded <= bound, "{encoded} bytes encoded, past {bound}");
         assert_eq!(h.entries().last().unwrap().at_ms, 59);
@@ -2666,16 +2819,16 @@ mod tests {
         let home = crate::store::Home::new(dir.path());
         let id = home.create_identity(None).unwrap();
         let c = ConversationId::Peer([3; 32]);
-        let now = crate::now_ms();
+        let now = crate::now_ms() & !1;
         let long = "x".repeat(5 * 1024 * 1024);
+        // What we send isn't capped: past the bound the oldest goes.
         for i in 0..5u64 {
-            home.append_history(&id, c, entry(now + i, &long, None), now)
+            home.append_history(&id, c, entry(now + 2 * i, &long, None), now)
                 .unwrap();
         }
         let h = home.load_history(&id, c, now).unwrap();
-        // The oldest went; the newest stayed.
         assert!(h.entries().len() < 5);
-        assert_eq!(h.entries().last().unwrap().at_ms, now + 4);
+        assert_eq!(h.entries().last().unwrap().at_ms, now + 8);
         // One alone past the bound keeps the start of its text.
         let huge = "y".repeat(MAX_STORED_BYTES + 1024);
         home.append_history(&id, c, entry(now + 10, &huge, None), now)
@@ -2683,6 +2836,55 @@ mod tests {
         let h = home.load_history(&id, c, now).unwrap();
         assert_eq!(h.entries().len(), 1);
         assert!(h.entries()[0].text.len() < MAX_STORED_BYTES);
+        // An incoming one keeps at most MAX_INCOMING_TEXT, and takes
+        // nothing we sent with it.
+        home.append_history(&id, c, entry(now + 11, &huge, None), now)
+            .unwrap();
+        let h = home.load_history(&id, c, now).unwrap();
+        assert_eq!(h.entries().len(), 2);
+        assert_eq!(h.entries()[1].text.len(), MAX_INCOMING_TEXT);
+    }
+
+    #[test]
+    fn incoming_entries_never_push_out_what_we_keep() {
+        let mut h = History::default();
+        let now = 1_000_000;
+        // Ours, a pinned incoming one and an incoming file entry.
+        h.entries.push(entry(2, &"o".repeat(4 * 1024 * 1024), None));
+        let mut pinned = entry(3, &"p".repeat(60 * 1024), None);
+        pinned.remote_id = 77;
+        h.entries.push(pinned.clone());
+        h.pinned.push(pinned.message_id());
+        let mut file = entry(5, "f", None);
+        file.file = Some(FileNote {
+            name: "a".into(),
+            size: 1,
+            location: None,
+            sensitive: false,
+            album: 0,
+            clip: None,
+            forwarded: false,
+        });
+        h.entries.push(file);
+        // Fill to the bound with incoming text, then more.
+        let mut at = 7;
+        for _ in 0..MAX_STORED_BYTES / MAX_INCOMING_TEXT {
+            h.push(entry(at, &"i".repeat(MAX_INCOMING_TEXT), None), now);
+            at += 2;
+        }
+        for _ in 0..200 {
+            h.push(entry(at, &"i".repeat(10 * MAX_INCOMING_TEXT), None), now);
+            at += 2;
+        }
+        assert!(h.entries.iter().any(|e| e.at_ms == 2), "ours kept");
+        assert!(h.entries.iter().any(|e| e.at_ms == 3), "pinned kept");
+        assert!(h.entries.iter().any(|e| e.at_ms == 5), "file kept");
+        assert!(
+            h.entries
+                .iter()
+                .all(|e| e.outgoing || e.text.len() <= MAX_INCOMING_TEXT)
+        );
+        assert_eq!(h.entries.last().unwrap().at_ms, at - 2);
     }
 
     #[test]
@@ -2950,7 +3152,10 @@ mod tests {
             h.push(entry(i, "x", None), 0);
         }
         assert_eq!(h.entries().len(), MAX_ENTRIES);
-        assert_eq!(h.entries()[0].at_ms, 5, "oldest dropped first");
+        // Incoming entries (odd times here) go first, oldest first: ours
+        // stay.
+        let first: Vec<u64> = h.entries()[..6].iter().map(|e| e.at_ms).collect();
+        assert_eq!(first, [0, 2, 4, 6, 8, 10], "incoming dropped first");
         assert_eq!(h.recent(2).len(), 2);
         h.push(
             Entry {
@@ -4075,5 +4280,113 @@ mod names_at_rest_tests {
         let mut convs = new.conversations(&id);
         convs.sort_by_key(ConversationId::to_bytes);
         assert_eq!(convs, vec![p, g]);
+    }
+}
+
+#[cfg(test)]
+mod incoming_size_tests {
+    use super::*;
+
+    fn plain(at: u64, outgoing: bool, text: &str) -> Entry {
+        Entry {
+            at_ms: at,
+            outgoing,
+            device: [7; 32],
+            text: text.into(),
+            offline: false,
+            expires_at_ms: None,
+            file: None,
+            local_id: if outgoing { at } else { 0 },
+            delivered: outgoing,
+            recipients: 0,
+            delivered_to: Vec::new(),
+            remote_id: if outgoing { 0 } else { at },
+            edited_ms: 0,
+            read_ms: 0,
+            reactions: Vec::new(),
+            quote: None,
+            mentions: Vec::new(),
+            poll: None,
+            forwarded: false,
+            list: None,
+            ticked_ms: 0,
+            preview: None,
+            card: None,
+            notice: None,
+        }
+    }
+
+    /// One oversized text from a peer must not evict the rest of
+    /// the conversation (our own messages, pinned ones, saved media).
+    #[test]
+    fn one_oversized_incoming_text_does_not_wipe_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::store::Home::new(dir.path());
+        let id = home.create_identity(None).unwrap();
+        let c = ConversationId::Peer([3; 32]);
+        let now = crate::now_ms();
+        home.append_history(&id, c, plain(now + 1, true, "my own message"), now)
+            .unwrap();
+        home.append_history(&id, c, plain(now + 2, false, "their earlier message"), now)
+            .unwrap();
+        let mut photo = plain(now + 3, false, "");
+        photo.file = Some(FileNote {
+            name: "evidence.jpg".into(),
+            size: 1000,
+            location: Some("media/evidence.jpg".into()),
+            sensitive: false,
+            album: 0,
+            clip: None,
+            forwarded: false,
+        });
+        home.append_history(&id, c, photo, now).unwrap();
+        {
+            let _l = history_lock_for(c);
+            let mut h = home.load_history(&id, c, now).unwrap();
+            assert!(h.pin(now + 1, true));
+            home.save_history(&id, c, &h).unwrap();
+        }
+        assert_eq!(
+            home.file_locations(&id, now).unwrap(),
+            ["media/evidence.jpg"]
+        );
+
+        // The peer's one message, just past what a conversation keeps
+        // (fits a 16 MiB frame).
+        let huge = "z".repeat(MAX_STORED_BYTES + 512 * 1024);
+        home.append_history(&id, c, plain(now + 4, false, &huge), now)
+            .unwrap();
+
+        let h = home.load_history(&id, c, now).unwrap();
+        let texts: Vec<&str> = h
+            .entries()
+            .iter()
+            .map(|e| {
+                if e.text.len() > 64 {
+                    "<huge>"
+                } else {
+                    e.text.as_str()
+                }
+            })
+            .collect();
+        eprintln!(
+            "after: {} entries {:?}, pinned {:?}, file locations {:?}",
+            h.entries().len(),
+            texts,
+            h.pinned(),
+            home.file_locations(&id, now).unwrap()
+        );
+        assert!(
+            h.entries()
+                .iter()
+                .any(|e| e.outgoing && e.text == "my own message"),
+            "our own message was evicted by one incoming text"
+        );
+        assert_eq!(h.pinned(), [now + 1], "the pin was dropped");
+        assert_eq!(
+            home.file_locations(&id, now).unwrap(),
+            ["media/evidence.jpg"],
+            "the saved photo's entry was evicted (the app then deletes the file)"
+        );
     }
 }

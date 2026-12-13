@@ -204,7 +204,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        Threnody.visible++
+        Threnody.started(persona = false)
         ThrenodyService.clearLocked(this)
         unsubscribe = Threnody.subscribe { refreshSoon() }
         refreshSoon()
@@ -214,7 +214,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
-        Threnody.visible--
+        Threnody.stopped(persona = false)
         unsubscribe?.invoke()
         callBanner.stop()
         // A stopped activity never answers taps.

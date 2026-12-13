@@ -2,6 +2,7 @@ package org.threnody.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WifiDirectTest {
@@ -43,5 +44,18 @@ class WifiDirectTest {
             "192.168.49.256:7450", "1.2.3:7450", "[zz::1]:7450", "@192.168.49.1:7450", "")) {
             assertEquals(a, "bad group address", problem(addr = a))
         }
+    }
+
+    @Test
+    fun groupNamesLookLikeAndroidsOwn() {
+        val rng = java.util.Random(7)
+        repeat(50) {
+            val name = groupName("Pixel 8a", rng)
+            assertTrue(name, Regex("DIRECT-[A-Za-z0-9]{2}-Pixel 8a").matches(name))
+            assertNull(problem(ssid = name))
+        }
+        assertTrue(groupName("A very long model name for a phone", rng).length <= 32)
+        assertTrue(Regex("DIRECT-[A-Za-z0-9]{2}").matches(groupName("\u0000", rng)))
+        assertNull(problem(ssid = groupName("Ünïcode Phone", rng)))
     }
 }

@@ -514,6 +514,17 @@ impl ThrenodyNode {
             .map_err(fail)
     }
 
+    /// Withdraws our invitation of `peer` to `group`: if they accept it
+    /// later, they aren't added.
+    pub fn cancel_group_invite(&self, group: String, peer: String) -> Result<()> {
+        let (g, p) = (self.group_id(&group)?, self.resolve(&peer)?);
+        let _guard = self.rt.enter();
+        self.group_node()
+            .cancel_invite(&self.node, &g, &p)
+            .map(|_| ())
+            .map_err(fail)
+    }
+
     pub fn accept_group_invite(&self, group: String) -> Result<()> {
         let g = self.group_id(&group)?;
         let _guard = self.rt.enter();

@@ -70,6 +70,9 @@ const HOLE_KEEPALIVE: Duration = Duration::from_secs(20);
 /// address. An idle mobile radio takes a second or more to wake, so the
 /// first IPv4 answers came too late at 1.5 s in testing.
 const STANDBY_WAIT: Duration = Duration::from_secs(4);
+/// How often the standby socket learns its outside address again, warm
+/// or not: what contacts are told of it never follows the warm policy.
+const STANDBY_RELEARN: Duration = Duration::from_secs(5 * 60);
 /// A contact's `Paths` wakes the keepalive round at most this often: a
 /// contact sending one after another can't keep our radio busy.
 const PATHS_KICK_GAP: Duration = Duration::from_secs(10);
@@ -193,6 +196,13 @@ pub(crate) struct RecoverState {
     /// A `learn_standby` is running (one at a time), and whether it was
     /// asked for again meanwhile.
     learning: Mutex<(bool, bool)>,
+    /// The standby socket refreshed its mapping (warm) since its address
+    /// was last learned: only then does what the learning finds say how
+    /// long the mapping lasts.
+    refreshed: AtomicBool,
+    /// The standby was warm when its address was last learned: probes
+    /// since then followed a known mapping, not one that lapsed while cold.
+    warm_at_learn: AtomicBool,
     /// When the current recovery began, for the timings in the log.
     t0: Mutex<Option<Instant>>,
 }
@@ -207,6 +217,8 @@ impl RecoverState {
             keepalive_ms: AtomicU64::new(STANDBY_KEEPALIVE.as_millis() as u64),
             adaptive: AtomicBool::new(true),
             force: AtomicBool::new(false),
+            refreshed: AtomicBool::new(false),
+            warm_at_learn: AtomicBool::new(false),
             on_mobile: AtomicBool::new(false),
             kick: Notify::new(),
             watching: Mutex::default(),
@@ -287,14 +299,13 @@ impl Node {
 
     fn our_paths(&self, inner: bool) -> Paths {
         let main = lock(&self.rdv().inner).candidates.clone();
-        let standby = if self.rec().warm.load(Ordering::Relaxed) {
-            lock(&self.rec().standby)
-                .as_ref()
-                .map(|s| s.candidates.clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        // Whether the standby is kept warm stays ours: contacts see its
+        // candidates whenever there is one, so nothing they get follows
+        // when we open the app or write to anyone.
+        let standby = lock(&self.rec().standby)
+            .as_ref()
+            .map(|s| s.candidates.clone())
+            .unwrap_or_default();
         Paths {
             main,
             standby,
@@ -794,15 +805,19 @@ impl Node {
 
     /// Whether to keep standby holes open (a keepalive per contact about
     /// every [`STANDBY_KEEPALIVE`]; it costs mobile radio time). Apps turn it on
-    /// while a fast switch matters: the app is open, a chat was active
-    /// recently, or the Wi-Fi signal is weakening.
+    /// while a fast switch matters, on signals from the network alone (the
+    /// Wi-Fi signal weakening, say), never the user's activity. Nothing is
+    /// sent to contacts: they see the standby's candidates either way.
     pub fn set_standby_warm(&self, on: bool) {
-        if self.rec().warm.swap(on, Ordering::Relaxed) != on {
-            self.broadcast_paths();
-            if on {
-                self.rec().force.store(true, Ordering::Relaxed);
-                self.rec().kick.notify_one();
-            }
+        let was = self.rec().warm.swap(on, Ordering::Relaxed);
+        if !on {
+            // Cold from here: what a later relearn finds says nothing of
+            // how long a refreshed mapping lasts.
+            self.rec().refreshed.store(false, Ordering::Relaxed);
+        }
+        if was != on && on {
+            self.rec().force.store(true, Ordering::Relaxed);
+            self.rec().kick.notify_one();
         }
     }
 
@@ -922,8 +937,17 @@ impl Node {
                     .find(|c| c.kind == CandidateKind::Reflexive)
                     .map(|c| c.addr)
             };
+            // Only a mapping kept warm since the last look (warm then, and
+            // probed since) says how long mappings last: one that lapsed
+            // while cold, before the first probe, says nothing.
+            let refreshed = self.rec().refreshed.swap(false, Ordering::Relaxed)
+                & self
+                    .rec()
+                    .warm_at_learn
+                    .swap(self.rec().warm.load(Ordering::Relaxed), Ordering::Relaxed);
             if let (Some(old), Some(new)) = (reflexive(&s.candidates), reflexive(&list))
                 && old.ip() == new.ip()
+                && refreshed
             {
                 let held = old.port() == new.port();
                 drop(st);
@@ -958,13 +982,23 @@ impl Node {
         }
     }
 
-    /// Keeps standby holes open: our standby socket probes each approved
-    /// peer's main addresses (while warm), and our main socket probes each
-    /// peer's standby addresses (while it keeps them warm).
+    /// Keeps standby holes open: our standby socket probes the main
+    /// addresses of each approved peer we have a session with (while
+    /// warm), and our main socket probes each peer's standby addresses
+    /// (those it advertises). The standby's outside address is learned
+    /// again every [`STANDBY_RELEARN`], warm or not, so turning warm on
+    /// finds nothing new to tell contacts.
     pub(crate) async fn keepalive_loop(&self) {
         let mut last_standby: Option<Instant> = None;
+        // A new standby learns its address as it is made.
+        let mut last_learn = Instant::now();
         loop {
             if self.reach_enabled() {
+                if last_learn.elapsed() >= STANDBY_RELEARN && lock(&self.rec().standby).is_some() {
+                    last_learn = Instant::now();
+                    let node = self.clone();
+                    tokio::spawn(async move { node.learn_standby().await });
+                }
                 let gap = Duration::from_millis(self.rec().keepalive_ms.load(Ordering::Relaxed));
                 let due = self.rec().force.swap(false, Ordering::Relaxed)
                     || last_standby.is_none_or(|t| t.elapsed() >= gap);
@@ -986,17 +1020,16 @@ impl Node {
         }
     }
 
-    /// With `standby_due`, our standby socket refreshes its holes (and
-    /// checks its outside address); our main socket always refreshes ours
-    /// toward contacts' standby addresses.
+    /// With `standby_due`, while warm, our standby socket refreshes its
+    /// holes toward the contacts we have a session with (it learns its
+    /// outside address on a timer of its own, see `keepalive_loop`); our
+    /// main socket always refreshes ours toward contacts' standby
+    /// addresses.
     fn keepalive_round(&self, standby_due: bool) {
         let standby_due = standby_due
             && self.rec().warm.load(Ordering::Relaxed)
             && lock(&self.rec().standby).is_some();
-        if standby_due {
-            let node = self.clone();
-            tokio::spawn(async move { node.learn_standby().await });
-        }
+        let live: Vec<PublicIdentity> = self.sessions().iter().map(|s| s.peer).collect();
         let me = self.identity();
         let contacts = self.contacts();
         let standby = lock(&self.rec().standby).as_ref().map(|s| s.quic.clone());
@@ -1013,13 +1046,17 @@ impl Node {
             else {
                 continue;
             };
-            if standby_due && let Some(s) = &standby {
+            if standby_due
+                && live.contains(&peer)
+                && let Some(s) = &standby
+            {
                 let targets = pp
                     .remote
                     .into_iter()
                     .chain(pp.theirs.main.iter().map(|c| c.addr))
                     .filter(|a| is_public(&a.ip()));
                 for t in targets.take(8) {
+                    self.rec().refreshed.store(true, Ordering::Relaxed);
                     for p in probes_for(&d, &me, timed) {
                         let _ = s.send_raw(t, &p);
                     }
@@ -1433,5 +1470,279 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let n = sent_in(&sent, at, Duration::from_secs(5));
         assert_eq!(n, 0, "{n} frame(s) sent at once on a rate change");
+    }
+
+    /// A contact's view of our paths must not follow the app's
+    /// standby-warm policy (app open, a message in the last ten minutes),
+    /// or every mutual contact learns when we open the app or message
+    /// anyone. Standby candidates are advertised whether or not the hole
+    /// is kept warm, and toggling warm sends nothing to contacts.
+    #[tokio::test]
+    async fn standby_warm_toggles_are_invisible_to_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut arx) = test_node(&dir, "a");
+        let (c, mut crx) = test_node(&dir, "c");
+        assert!(a.reach_enabled() && c.reach_enabled());
+        // `a` has a standby path (mobile data while on Wi-Fi), kept cold.
+        let cand = Candidate {
+            kind: CandidateKind::Reflexive,
+            addr: "203.0.113.9:40000".parse().unwrap(),
+        };
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![cand],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        let relay = threnody_core::Identity::generate().public();
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let ((x, ax), (y, cy)) = tokio::join!(
+            async {
+                let mut x = x;
+                let ch = crate::handshake::initiate(&mut x, a.identity_ref(), None).await;
+                (x, ch.unwrap())
+            },
+            async {
+                let mut y = y;
+                let ch = crate::handshake::accept(&mut y, c.identity_ref()).await;
+                (y, ch.unwrap())
+            },
+        );
+        a.spawn_relayed_session(x, ax, relay, true, None);
+        c.spawn_relayed_session(y, cy, relay, false, None);
+        a.set_approval(&c.identity(), true).unwrap();
+        c.set_approval(&a.identity(), true).unwrap();
+        for rx in [&mut arx, &mut crx] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await,
+                    Some(Event::ApprovalChanged { mutual: true, .. }) | None
+                ) {}
+            })
+            .await
+            .unwrap();
+        }
+        let a_id = a.identity();
+        let seen = |c: &Node| {
+            lock(&c.rec().peers)
+                .get(&a_id)
+                .map(|p| (p.updated_ms, p.theirs.clone()))
+        };
+        // Wait for `a`'s first `Paths` to reach `c`.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while seen(&c).is_none_or(|(t, _)| t == 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no Paths from a");
+        let (_, before) = seen(&c).unwrap();
+        // Mark the entry: any `Paths` that arrives from now on rewrites it.
+        lock(&c.rec().peers).get_mut(&a_id).unwrap().updated_ms = 1;
+        // The app opens and closes, messages come and go: warm flips. After
+        // each flip a message: once it is in, anything sent before it on
+        // the session has been handled.
+        for (i, on) in [true, false, true, false].into_iter().enumerate() {
+            a.set_standby_warm(on);
+            a.send_text(&c.identity(), &format!("barrier {i}")).unwrap();
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(crx.recv().await, Some(Event::Message { .. }) | None) {}
+            })
+            .await
+            .expect("barrier message never came");
+            let (t, after) = seen(&c).unwrap();
+            assert!(
+                t == 1 && after == before,
+                "warm={on}: a contact got Paths (standby {:?} -> {:?})",
+                before.standby,
+                after.standby
+            );
+        }
+        assert_eq!(
+            before.standby,
+            vec![cand],
+            "standby candidates advertised only while warm"
+        );
+    }
+
+    #[tokio::test]
+    async fn turning_warm_on_tells_contacts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut arx) = test_node(&dir, "a");
+        let (c, mut crx) = test_node(&dir, "c");
+        assert!(a.reach_enabled() && c.reach_enabled());
+        // `a` has a standby path (mobile data while on Wi-Fi), kept cold.
+        let cand = Candidate {
+            kind: CandidateKind::Reflexive,
+            addr: "203.0.113.9:40000".parse().unwrap(),
+        };
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![cand],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        let relay = threnody_core::Identity::generate().public();
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let ((x, ax), (y, cy)) = tokio::join!(
+            async {
+                let mut x = x;
+                let ch = crate::handshake::initiate(&mut x, a.identity_ref(), None).await;
+                (x, ch.unwrap())
+            },
+            async {
+                let mut y = y;
+                let ch = crate::handshake::accept(&mut y, c.identity_ref()).await;
+                (y, ch.unwrap())
+            },
+        );
+        a.spawn_relayed_session(x, ax, relay, true, None);
+        c.spawn_relayed_session(y, cy, relay, false, None);
+        a.set_approval(&c.identity(), true).unwrap();
+        c.set_approval(&a.identity(), true).unwrap();
+        for rx in [&mut arx, &mut crx] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await,
+                    Some(Event::ApprovalChanged { mutual: true, .. }) | None
+                ) {}
+            })
+            .await
+            .unwrap();
+        }
+        let a_id = a.identity();
+        let seen = |c: &Node| {
+            lock(&c.rec().peers)
+                .get(&a_id)
+                .map(|p| (p.updated_ms, p.theirs.clone()))
+        };
+        // Wait for `a`'s first `Paths` to reach `c`.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while seen(&c).is_none_or(|(t, _)| t == 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no Paths from a");
+        let (_, before) = seen(&c).unwrap();
+        // Mark the entry: any `Paths` that arrives from now on rewrites it.
+        lock(&c.rec().peers).get_mut(&a_id).unwrap().updated_ms = 1;
+        // Rendezvous running (as on a phone), the standby's mapping changed
+        // while it was cold (the carrier forgot it). Warm turns on: the
+        // keepalive loop, forced and kicked, runs a round at once.
+        *lock(&a.rdv().cfg) = Some(std::sync::Arc::new(crate::reach::ReachConfig::default()));
+        lock(&a.rdv().inner).reflectors = vec![
+            "127.0.0.1:9".parse().unwrap(),
+            "127.0.0.1:10".parse().unwrap(),
+        ];
+        a.set_standby_warm(true);
+        assert!(a.rec().force.swap(false, Ordering::Relaxed));
+        a.keepalive_round(true);
+        tokio::time::sleep(STANDBY_WAIT + Duration::from_secs(2)).await;
+        a.send_text(&c.identity(), "barrier").unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !matches!(crx.recv().await, Some(Event::Message { .. }) | None) {}
+        })
+        .await
+        .expect("barrier message never came");
+        let (t, after) = seen(&c).unwrap();
+        assert!(
+            t == 1 && after == before,
+            "warm on: a contact got Paths (standby {:?} -> {:?})",
+            before.standby,
+            after.standby
+        );
+    }
+
+    /// The 5-minute relearn runs while cold, when nothing refreshes the
+    /// carrier's mapping. A changed port then says nothing about whether
+    /// the keepalive gap is too long, so it must not move the gap.
+    #[tokio::test]
+    async fn cold_relearn_leaves_the_keepalive_gap_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _arx) = test_node(&dir, "a");
+        // A fake DHT node answering every ping with our "outside" address,
+        // a new port each time (the carrier forgot the idle mapping).
+        let refl = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refl_addr = refl.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let mut port: u16 = 40001;
+            loop {
+                let Ok((n, src)) = refl.recv_from(&mut buf).await else {
+                    return;
+                };
+                let d = &buf[..n];
+                let Some(t) = d.windows(5).position(|w| w == b"1:t2:") else {
+                    continue;
+                };
+                let tid = [d[t + 5], d[t + 6]];
+                let mut m = b"d2:ip6:".to_vec();
+                m.extend_from_slice(&[203, 0, 113, 9]);
+                m.extend_from_slice(&port.to_be_bytes());
+                m.extend_from_slice(b"1:rd2:id20:");
+                m.extend_from_slice(&[7u8; 20]);
+                m.extend_from_slice(b"e1:t2:");
+                m.extend_from_slice(&tid);
+                m.extend_from_slice(b"1:y1:re");
+                let _ = refl.send_to(&m, src).await;
+                port += 1;
+            }
+        });
+        *lock(&a.rdv().cfg) = Some(std::sync::Arc::new(crate::reach::ReachConfig::default()));
+        lock(&a.rdv().inner).reflectors = vec![refl_addr, refl_addr];
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![Candidate {
+                kind: CandidateKind::Reflexive,
+                addr: "203.0.113.9:40000".parse().unwrap(),
+            }],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        assert!(!a.rec().warm.load(Ordering::Relaxed), "cold");
+        let before = a.rec().keepalive_ms.load(Ordering::Relaxed);
+        // Three cold relearns (15 minutes of the timer).
+        for _ in 0..3 {
+            a.learn_standby().await;
+        }
+        let cands = lock(&a.rec().standby).as_ref().unwrap().candidates.clone();
+        assert_ne!(
+            cands
+                .iter()
+                .find(|c| c.kind == CandidateKind::Reflexive)
+                .map(|c| c.addr.port()),
+            Some(40000),
+            "the fake reflector wasn't heard"
+        );
+        let after = a.rec().keepalive_ms.load(Ordering::Relaxed);
+        assert_eq!(
+            after, before,
+            "cold relearns moved the standby keepalive gap {before} ms -> {after} ms"
+        );
     }
 }

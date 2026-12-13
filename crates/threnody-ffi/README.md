@@ -22,14 +22,14 @@ The API is **blocking**. Each node owns a Tokio runtime, so call it from a backg
 | `history(peer, n)`, `set_disappearing(peer, secs?)` | Stored messages (text or file entries, with `delivered` once acknowledged) and the disappearing-message timer. A `Delivered` event says when to reload. |
 | `set_approval`, `set_name`, `contacts()`, `safety_number(peer)`, `mark_verified(peer)` | Manage trust. |
 | `reconnect()` | Dials mutually approved contacts that aren't connected. Call it on start and when the network returns. |
-| `create_group`, `groups()`, `invite_to_group`, `remove_from_group`, `send_group_text`, `group_history` | MLS groups (Appendix F). Invitations from mutually approved contacts are accepted automatically. Others arrive as `GroupInvited` and wait for `accept_group_invite` or `decline_group_invite`. |
+| `create_group`, `groups()`, `invite_to_group`, `remove_from_group`, `send_group_text`, `group_history` | MLS groups (Appendix F). Invitations from mutually approved contacts are accepted automatically. Others arrive as `GroupInvited` and wait for `accept_group_invite` or `decline_group_invite`. `cancel_group_invite` withdraws one we sent; invitations also lapse after 7 days. |
 | `start_call`, `answer_call`, `hangup_call`, `start_group_call`, `join_group_call` | Calls and group calls (Appendix Q). Signalling always works; audio and video need the `calls` feature (`calls_built_in()`). |
 | `set_push_endpoint`, `wake_sync` | UnifiedPush wake-ups (Appendix R). |
 | `export_backup`, `inspect_backup`, `stage_restore`, `apply_staged_restore` | Encrypted backups, and restoring one before the next `open`. |
 | `qr_matrix(text)` | A QR code for an invite or link code, for the app to draw. |
 | `classify_link(text)` | Whether text is exactly one invite, device link code or directory link, and which; for routing clicked, scanned and copied links. |
 | `create_link_code(addr)`, `link_with(code)`, `devices()`, `remove_device` | Add a device to the account, and manage its devices. |
-| `attach_link`, `ble_beacon`, `ble_heard`, `offer_wifi_direct`, `nfc_reader` | Byte links the app bridges from its own radios (Appendix K, L) and NFC taps (Appendix T). On Linux, the `radio` feature drives Bluetooth LE and Wi-Fi Direct itself (`start_bluetooth`, `join_wifi_direct`). |
+| `attach_link`, `ble_beacon`, `ble_heard` (with the advertiser's address), `ble_dial_skipped`, `offer_wifi_direct`, `nfc_reader` | Byte links the app bridges from its own radios (Appendix K, L) and NFC taps (Appendix T). On Linux, the `radio` feature drives Bluetooth LE and Wi-Fi Direct itself (`start_bluetooth`, `join_wifi_direct`). |
 | `next_event(timeout_ms)` | Drains `NodeEvent`s: `Connected`, `Message`, `File`, `Delivered`, `ApprovalChanged`, `AccountChanged`, `GroupMessage`, `GroupInvited`, `CallIncoming`, `FileOffered`, … Group traffic is processed inside this call, so keep calling it. |
 | `shutdown()` | Stops the node. |
 

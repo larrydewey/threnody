@@ -22,7 +22,12 @@
 //! since a backup restored later must not suddenly send old messages, or
 //! send them a second time while the old device still runs; and saved
 //! tunnel peers, whose PSKs are bound to sessions with this device, so
-//! they never leave it. See `docs/appendix-c-wire-format.md`, *Backups*.
+//! they never leave it; and the outbox of messages not yet acknowledged
+//! (`unacked`), where relayed copies were placed (`placements`), the ids
+//! already delivered (`delivered-ids`) and the group messages held for
+//! members not reachable yet (`group-held`), all bound to this device's
+//! sessions and runs: restored elsewhere they would send old messages
+//! again. See `docs/appendix-c-wire-format.md`, *Backups*.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +53,9 @@ const VERSION: u64 = 1;
 /// messages among them: restored later, they would send old messages, or
 /// send them twice if the old device still runs. `tunnels`: PSKs are
 /// bound to sessions with this device, so they never leave it.
+/// `unacked`, `placements`, `delivered-ids` and `group-held`: this
+/// device's outboxes and delivery records, which a restore elsewhere
+/// would replay.
 const LEFT_OUT: &[&str] = &[
     "prekeys",
     "bundles",
@@ -55,6 +63,13 @@ const LEFT_OUT: &[&str] = &[
     "personas",
     "scheduled",
     crate::tunnel::STATE,
+    "unacked",
+    "placements",
+    "delivered-ids",
+    // Group messages held for members not reachable yet, ours and those
+    // we forward (`threnody-groups` node.rs): restored, they would go out
+    // again.
+    "group-held",
 ];
 
 /// Marks a staged restore as complete (see [`Home::stage_restore`]).
@@ -517,5 +532,104 @@ mod tests {
             home.export_backup_with(&id, "too short", FAST),
             Err(Error::WeakPassphrase(MIN_PASSPHRASE_CHARS))
         ));
+    }
+
+    /// A backup made by a version before 2.0.2 (no filter
+    /// on `unacked`, `placements`, `delivered-ids`) restored now, by
+    /// `restore_backup` and by `stage_restore` + `apply_staged_restore`.
+    fn old_style_backup(home: &Home, id: &Identity, names: &[&str]) -> Vec<u8> {
+        let contacts = Contacts::default().encode().unwrap();
+        let mut states = Vec::new();
+        for n in names {
+            states.push((
+                n.to_string(),
+                fs::read(home.state_path(n).unwrap()).unwrap(),
+            ));
+        }
+        let seed = id.seed();
+        let plain = cbor::to_vec(
+            4096 + states.iter().map(|(_, b)| b.len() + 64).sum::<usize>(),
+            |e| {
+                e.map_len(5)?;
+                e.u8(0)?.uint(VERSION)?;
+                e.u8(1)?.u64(crate::now_ms())?;
+                e.u8(2)?.bytes(&seed[..])?;
+                e.u8(3)?.bytes(&contacts)?;
+                e.u8(4)?.array_len(states.len())?;
+                for (name, bytes) in &states {
+                    e.array_len(2)?.str(name)?.bytes(bytes)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut out = MAGIC.to_vec();
+        out.extend(sealed::seal(PW.as_bytes(), PURPOSE, &plain, FAST).unwrap());
+        out
+    }
+
+    #[test]
+    fn old_backup_with_outbox_restores_without_it() {
+        let (a, b, c) = (temp(), temp(), temp());
+        let old = Home::new(a.path());
+        let id = old.create_identity(None).unwrap();
+        let names = ["unacked", "placements", "delivered-ids", "kept"];
+        for n in names {
+            old.save_state(&id, n, format!("plain {n}").as_bytes())
+                .unwrap();
+        }
+        let backup = old_style_backup(&old, &id, &names);
+        assert_eq!(
+            states_in(&backup, PW).len(),
+            4,
+            "control: the old backup holds them"
+        );
+
+        let new = Home::new(b.path());
+        let r = new.restore_backup(&backup, PW, None).unwrap();
+        assert_eq!(
+            &new.load_state(&r.identity, "kept").unwrap().unwrap()[..],
+            b"plain kept"
+        );
+        for n in ["unacked", "placements", "delivered-ids"] {
+            assert!(
+                new.load_state(&r.identity, n).unwrap().is_none(),
+                "restore kept {n}"
+            );
+        }
+
+        let staged = Home::new(c.path().join("home"));
+        staged.create_identity(None).unwrap();
+        staged.stage_restore(&backup, PW, None).unwrap();
+        assert!(apply_staged_restore(&staged).unwrap());
+        let id2 = staged.load_identity(None).unwrap();
+        assert_eq!(
+            &staged.load_state(&id2, "kept").unwrap().unwrap()[..],
+            b"plain kept"
+        );
+        for n in ["unacked", "placements", "delivered-ids"] {
+            assert!(
+                staged.load_state(&id2, n).unwrap().is_none(),
+                "staged restore kept {n}"
+            );
+        }
+    }
+
+    /// The groups node's outbox for members it can't reach
+    /// (`group-held`) is the same kind of state as `unacked`.
+    #[test]
+    fn backup_leaves_out_group_held() {
+        let (a, b) = (temp(), temp());
+        let old = Home::new(a.path());
+        let id = old.create_identity(None).unwrap();
+        old.save_state(&id, "group-held", b"held group message")
+            .unwrap();
+        let backup = old.export_backup_with(&id, PW, FAST).unwrap();
+        let new = Home::new(b.path());
+        let r = new.restore_backup(&backup, PW, None).unwrap();
+        assert!(
+            new.load_state(&r.identity, "group-held").unwrap().is_none(),
+            "backup carried group-held"
+        );
     }
 }

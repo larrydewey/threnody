@@ -712,7 +712,6 @@ class ChatActivity : Activity() {
      * files; the plain recording is deleted either way.
      */
     private fun sendClip(file: java.io.File, measured: Long, video: Boolean) {
-        if (persona == null) Threnody.touch()
         Threading.background {
             var location: String? = null
             // The file's own length when it says, else as timed.
@@ -959,7 +958,9 @@ class ChatActivity : Activity() {
         super.onStart()
         started = true
         callBanner.start()
-        Threnody.visible++
+        // An anonymous identity's chat never brings the main identity
+        // to the foreground.
+        Threnody.started(persona != null)
         Threnody.visibleChat = setOf(key, device) + (convo?.devices ?: emptyList())
         // Behind the app lock's screen nothing here is seen yet (onResume).
         if (!AppLock.covered(this)) ThrenodyService.clearNotification(this, ThrenodyService.notificationKey(key, persona))
@@ -1020,7 +1021,7 @@ class ChatActivity : Activity() {
         voice?.let { if (voiceLocked || it.elapsed >= Clips.MIN_MS) stopVoice() else cancelVoice() }
         typingHandler.removeCallbacks(stopTyping)
         sendTyping(false)
-        Threnody.visible--
+        Threnody.stopped(persona != null)
         Threnody.visibleChat = emptySet()
         unsubscribe?.invoke()
         super.onStop()
@@ -2713,7 +2714,6 @@ class ChatActivity : Activity() {
         replyingTo(null)
         typingHandler.removeCallbacks(stopTyping)
         compose.setText("") // also says we stopped typing
-        if (persona == null) Threnody.touch()
         synchronized(pending) { pending.add(item) }
         refreshSoon()
         Threading.background {

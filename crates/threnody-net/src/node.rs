@@ -603,6 +603,8 @@ pub(crate) struct Shared {
     pub(crate) default_timer: std::sync::atomic::AtomicU32,
     /// The pace at which message requests are stored.
     pub(crate) request_pace: Mutex<crate::history::RequestPace>,
+    /// Message requests from mailboxes waiting to be tried again.
+    pub(crate) deferred_requests: AtomicUsize,
     /// The frame budget strangers' sessions share (see `pace`).
     pub(crate) stranger_frames: Mutex<crate::pace::Bucket>,
     /// Admission frames already used, and when (see `first_admission`).
@@ -1074,6 +1076,7 @@ impl Node {
             pace_messages: std::sync::atomic::AtomicBool::new(false),
             default_timer: std::sync::atomic::AtomicU32::new(0),
             request_pace: Mutex::default(),
+            deferred_requests: AtomicUsize::new(0),
             admissions_seen: Mutex::default(),
             stranger_frames: Mutex::new(crate::pace::shared()),
             tunnel: Mutex::new(tunnel),
@@ -2040,6 +2043,11 @@ impl Node {
     /// A WireGuard packet from `peer` over the session, for the tunnel
     /// with `peer` only. Dropped when the device is behind.
     pub(crate) fn on_tunnel_packet(&self, peer: PublicIdentity, packet: Vec<u8>) {
+        // Only a mutually approved peer's take a place in the queue: the
+        // tunnel would drop anyone else's, after they crowded it.
+        if !self.shared.mutual(&peer) {
+            return;
+        }
         if let Some(tx) = lock(&self.shared.tunnel_inbound).as_ref() {
             let _ = tx.try_send((peer, packet));
         }
@@ -2484,6 +2492,15 @@ where
         _ => None,
     };
     let on_standby = matches!(over, Over::Standby);
+    // The source whose share of the message-request pace this session's
+    // requests take: the relay's for a relayed one.
+    let request_net = match via {
+        Some(v) => crate::history::RequestNet::Via(*v.as_bytes()),
+        None => match crate::gate::Source::ip(addr.ip()) {
+            crate::gate::Source::Ip(ip) => crate::history::RequestNet::Ip(ip),
+            crate::gate::Source::Link => crate::history::RequestNet::Ip(addr.ip()),
+        },
+    };
     let shared: &Shared = &node.shared;
     let peer = *chan.peer();
     let (rd, mut wr) = tokio::io::split(stream);
@@ -2501,11 +2518,15 @@ where
         // here, holding nothing, backs its connection up.
         let mut pace = crate::pace::SessionPace::default();
         loop {
-            // Not while it is in a call with us: a group call's members
-            // needn't be contacts, and audio alone is some 50 frames a
-            // second where datagrams can't carry it.
-            if reader_node.is_stranger(&peer) && !reader_node.in_call_with(&peer) {
-                let wait = pace.wait(&reader_shared.stranger_frames);
+            // While it is in a call with us, at a call's pace: a group
+            // call's members needn't be contacts, and audio alone is some
+            // 50 frames a second where datagrams can't carry it.
+            if reader_node.is_stranger(&peer) {
+                let wait = if reader_node.in_call_with(&peer) {
+                    pace.wait_in_call()
+                } else {
+                    pace.wait(&reader_shared.stranger_frames)
+                };
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }
@@ -2530,6 +2551,12 @@ where
     // Each side's first message is its Hello, so the other learns its
     // features before anything else.
     let mut pending: VecDeque<AppMessage> = VecDeque::new();
+    // Message requests that came while requests arrived too fast, not yet
+    // acknowledged, tried again when the pace allows (at most
+    // [`REQUEST_DEFERRED`]; past that they stay with their sender, who
+    // sends them again). The session goes on meanwhile.
+    let mut deferred: VecDeque<(u64, AppMessage, usize)> = VecDeque::new();
+    let mut retry_at: Option<tokio::time::Instant> = None;
     pending.push_back(AppMessage::Hello {
         features: node.local_features(),
     });
@@ -2795,6 +2822,53 @@ where
                     )));
                 }
                 () = async {
+                    match retry_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    retry_at = None;
+                    while let Some((id, msg, size)) = deferred.pop_front() {
+                        let contact = node.is_accepted(&peer);
+                        let recorded = blocking_for(contact, || {
+                            node.record_incoming_from(&peer, &msg, false, Some(request_net))
+                        });
+                        if recorded == Recorded::Later {
+                            deferred.push_front((id, msg, size));
+                            let wait = lock(&shared.request_pace)
+                                            .wait(crate::history::RequestKind::Message(Some(request_net)));
+                            retry_at = Some(
+                                tokio::time::Instant::now()
+                                    + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
+                            );
+                            break;
+                        }
+                        // Sent again meanwhile, and taken then: nothing more.
+                        if !shared.delivery(|d| d.first_delivery(&peer, id)) {
+                            continue;
+                        }
+                        if recorded == Recorded::Failed {
+                            shared.delivery(|d| d.undeliver(&peer, id));
+                            continue;
+                        }
+                        match pending.back_mut() {
+                            Some(AppMessage::Ack(ids)) if ids.len() < MAX_ACK_IDS => ids.push(id),
+                            _ => pending.push_back(AppMessage::Ack(vec![id])),
+                        }
+                        if recorded == Recorded::New {
+                            if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
+                                shared.emit(Event::Message { peer, msg });
+                            } else {
+                                shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
+                            }
+                        }
+                        shared.delivery(|d| d.delivered(&peer, id, node.is_accepted(&peer)));
+                    }
+                }
+                () = async {
                     match prekeys_at {
                         Some(t) => tokio::time::sleep_until(t).await,
                         None => std::future::pending().await,
@@ -2929,12 +3003,15 @@ where
                         AppMessage::Offer(bytes) => {
                             // Recorded in history by the node itself: the
                             // app downloads it when it wants it.
-                            if blocking_for(contact, || node.on_file_offer(&peer, &bytes)) {
+                            if blocking_for(contact, || node.on_file_offer_from(&peer, &bytes, Some(request_net))) {
                                 let msg = AppMessage::Offer(bytes);
                                 if node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
-                                    shared.emit(Event::MessageRequest { peer, msg });
+                                    shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
                                 }
                             }
                         }
@@ -3069,16 +3146,46 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let recorded = blocking_for(contact, || node.record_incoming(&peer, &msg, false));
+                            let recorded = blocking_for(contact, || {
+                                node.record_incoming_from(&peer, &msg, false, Some(request_net))
+                            });
                             if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
                                 // Not stored (a full disk, no file descriptors
                                 // left, or requests arriving too fast):
                                 // unacknowledged, it stays with the sender,
-                                // who sends it again.
+                                // who sends it again. A request over the pace
+                                // is also tried again here once the pace
+                                // allows, without holding up the session.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
+                                // Kept whole (accepted meanwhile, it is a
+                                // contact's), within a few hundred KiB in all;
+                                // past that, as a request stores it.
+                                let held: usize = deferred.iter().map(|(_, _, n)| *n).sum();
+                                let size_of = |m: &AppMessage| m.encode().map_or(usize::MAX, |b| b.len());
+                                let mut size = size_of(&msg);
+                                let mut msg = msg;
+                                if held.saturating_add(size) > REQUEST_DEFERRED_BYTES {
+                                    msg = crate::history::as_stored_request(msg);
+                                    size = size_of(&msg);
+                                }
+                                if recorded == Recorded::Later
+                                    && deferred.len() < REQUEST_DEFERRED
+                                    && held.saturating_add(size) <= REQUEST_DEFERRED_BYTES
+                                    && !deferred.iter().any(|(i, ..)| *i == id)
+                                {
+                                    deferred.push_back((id, msg, size));
+                                    if retry_at.is_none() {
+                                        let wait = lock(&shared.request_pace)
+                                            .wait(crate::history::RequestKind::Message(Some(request_net)));
+                                        retry_at = Some(
+                                            tokio::time::Instant::now()
+                                                + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             // A text already here (through a mailbox too)
@@ -3088,7 +3195,10 @@ where
                                 if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
-                                    shared.emit(Event::MessageRequest { peer, msg });
+                                    shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
                                 }
                             }
                         }
@@ -3177,21 +3287,21 @@ where
                         && paths_sent
                         && shared.mutual(&peer)
                         && node.supports(&peer, FEATURE_PATHS);
-                    if ticker.is_some() && new_period.is_some() {
-                        // From one rate to another: nothing goes off the
-                        // grid. The next tick, still at the old rate,
-                        // carries the new `Paths` (if the heartbeat it
-                        // announces changed), and the new rate goes on
-                        // from that tick. So the moment of the change
-                        // doesn't show, and the peer's lease is renewed
-                        // before frames come less often.
+                    if ticker.is_some() {
+                        // From one rate to another, or cover traffic
+                        // stopping: nothing goes off the grid. The next
+                        // tick, still at the old rate, carries the new
+                        // `Paths` (if the heartbeat it announces changed),
+                        // and the new rate (or none) goes on from that
+                        // tick. So the moment of the change doesn't show,
+                        // and the peer's lease is renewed before frames
+                        // come less often.
                         rate_change = Some(RateChange {
                             period: new_period,
                             announce: announce || rate_change.is_some_and(|c| c.announce),
                         });
                     } else {
-                        // Cover traffic starting or stopping: there is no
-                        // grid to keep. The peer's lease follows the
+                        // Cover traffic starting: there is no grid to keep. The peer's lease follows the
                         // heartbeat our `Paths` announced: announce a new
                         // one at once, before sending less often, or a
                         // slower rate would outlast the old lease and the
@@ -3218,8 +3328,10 @@ where
                     }
                 }
                 due = tick(&mut ticker) => {
-                    // A change of rate takes over from this tick (see above).
+                    // A change of rate takes over from this tick (see above);
+                    // cover traffic stopping, after it.
                     let change = rate_change.take();
+                    let stop = change.is_some_and(|c| c.period.is_none());
                     if let Some(c) = change
                         && let Some(period) = c.period
                         && Some(period) != ticker.as_ref().map(tokio::time::Interval::period)
@@ -3257,6 +3369,9 @@ where
                             }
                         }
                         write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, true)?).await?;
+                    }
+                    if stop {
+                        ticker = None;
                     }
                 }
             }
@@ -3466,6 +3581,15 @@ fn ready(
 /// session: four maximal frames. Past it their frames are refused (and the
 /// session ends) until some are handled; trusted peers are unaffected.
 const UNTRUSTED_BUDGET: usize = 4 * MAX_FRAME;
+/// Message requests a session keeps to try again once the pace allows,
+/// and how long it waits between tries.
+const REQUEST_DEFERRED: usize = 8;
+const REQUEST_DEFERRED_BYTES: usize = 256 * 1024;
+const REQUEST_RETRY_MIN: Duration = Duration::from_millis(50);
+const REQUEST_RETRY_MAX: Duration = Duration::from_secs(1);
+/// What a trusted peer's frame is given before its bytes arrive; past it
+/// the buffer grows with them.
+const TRUSTED_PREALLOC: usize = 64 * 1024;
 /// An untrusted peer's frame that stops arriving for this long ends the
 /// session. Cover traffic on a metered link spaces frames 10 s apart, and
 /// each onion hop adds its own spacing, so a live transfer never pauses
@@ -3515,8 +3639,18 @@ pub(crate) async fn read_inbound<R: AsyncRead + Unpin>(
         return Ok(None);
     };
     if trusted() {
-        let mut bytes = vec![0u8; len];
-        tokio::io::AsyncReadExt::read_exact(rd, &mut bytes).await?;
+        // Grown as the bytes arrive, not all at once on the length's word:
+        // a contact announcing a maximal frame and sending nothing holds
+        // no more than it sent.
+        let mut bytes = Vec::with_capacity(len.min(TRUSTED_PREALLOC));
+        let got = tokio::io::AsyncReadExt::read_to_end(
+            &mut tokio::io::AsyncReadExt::take(&mut *rd, len as u64),
+            &mut bytes,
+        )
+        .await?;
+        if got != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         return Ok(Some(Inbound { bytes, _held: None }));
     }
     let mut held = Held {
