@@ -875,7 +875,9 @@ impl Node {
             }
             // A message request's offers come at the pace its texts do;
             // a copy of one already here takes nothing.
-            if !contact && !lock(&self.shared.request_pace).ready(net, peer) {
+            if !contact
+                && !lock(&self.shared.request_pace).ready(crate::history::RequestKind::Message(net))
+            {
                 return false;
             }
             let mut v: Vec<PublicIdentity> = t.incoming.iter().map(|i| i.from).collect();
@@ -937,7 +939,7 @@ impl Node {
             return false;
         }
         if !contact {
-            lock(&self.shared.request_pace).spend(net, peer);
+            lock(&self.shared.request_pace).spend(crate::history::RequestKind::Message(net));
         }
         let auto = wants_auto(&offer, contact, self.on_mobile());
         let mut offer = offer;

@@ -2555,7 +2555,7 @@ where
     // acknowledged, tried again when the pace allows (at most
     // [`REQUEST_DEFERRED`]; past that they stay with their sender, who
     // sends them again). The session goes on meanwhile.
-    let mut deferred: VecDeque<(u64, AppMessage)> = VecDeque::new();
+    let mut deferred: VecDeque<(u64, AppMessage, usize)> = VecDeque::new();
     let mut retry_at: Option<tokio::time::Instant> = None;
     pending.push_back(AppMessage::Hello {
         features: node.local_features(),
@@ -2828,14 +2828,15 @@ where
                     }
                 } => {
                     retry_at = None;
-                    while let Some((id, msg)) = deferred.pop_front() {
+                    while let Some((id, msg, size)) = deferred.pop_front() {
                         let contact = node.is_accepted(&peer);
                         let recorded = blocking_for(contact, || {
                             node.record_incoming_from(&peer, &msg, false, Some(request_net))
                         });
                         if recorded == Recorded::Later {
-                            deferred.push_front((id, msg));
-                            let wait = lock(&shared.request_pace).wait(Some(request_net), &peer);
+                            deferred.push_front((id, msg, size));
+                            let wait = lock(&shared.request_pace)
+                                            .wait(crate::history::RequestKind::Message(Some(request_net)));
                             retry_at = Some(
                                 tokio::time::Instant::now()
                                     + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
@@ -2858,7 +2859,10 @@ where
                             if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
                                 shared.emit(Event::Message { peer, msg });
                             } else {
-                                shared.emit(Event::MessageRequest { peer, msg });
+                                shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
                             }
                         }
                         shared.delivery(|d| d.delivered(&peer, id, node.is_accepted(&peer)));
@@ -3004,7 +3008,10 @@ where
                                 if node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
-                                    shared.emit(Event::MessageRequest { peer, msg });
+                                    shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
                                 }
                             }
                         }
@@ -3153,13 +3160,20 @@ where
                                 // allows, without holding up the session.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
+                                // Kept as a request stores it (2 KiB of text),
+                                // and within a few hundred KiB in all.
+                                let msg = crate::history::as_stored_request(msg);
+                                let size = msg.encode().map_or(usize::MAX, |b| b.len());
+                                let held: usize = deferred.iter().map(|(_, _, n)| *n).sum();
                                 if recorded == Recorded::Later
                                     && deferred.len() < REQUEST_DEFERRED
-                                    && !deferred.iter().any(|(i, _)| *i == id)
+                                    && held.saturating_add(size) <= REQUEST_DEFERRED_BYTES
+                                    && !deferred.iter().any(|(i, ..)| *i == id)
                                 {
-                                    deferred.push_back((id, msg));
+                                    deferred.push_back((id, msg, size));
                                     if retry_at.is_none() {
-                                        let wait = lock(&shared.request_pace).wait(Some(request_net), &peer);
+                                        let wait = lock(&shared.request_pace)
+                                            .wait(crate::history::RequestKind::Message(Some(request_net)));
                                         retry_at = Some(
                                             tokio::time::Instant::now()
                                                 + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
@@ -3175,7 +3189,10 @@ where
                                 if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
                                 } else {
-                                    shared.emit(Event::MessageRequest { peer, msg });
+                                    shared.emit(Event::MessageRequest {
+                                    peer,
+                                    msg: crate::history::as_stored_request(msg),
+                                });
                                 }
                             }
                         }
@@ -3561,6 +3578,7 @@ const UNTRUSTED_BUDGET: usize = 4 * MAX_FRAME;
 /// Message requests a session keeps to try again once the pace allows,
 /// and how long it waits between tries.
 const REQUEST_DEFERRED: usize = 8;
+const REQUEST_DEFERRED_BYTES: usize = 256 * 1024;
 const REQUEST_RETRY_MIN: Duration = Duration::from_millis(50);
 const REQUEST_RETRY_MAX: Duration = Duration::from_secs(1);
 /// What a trusted peer's frame is given before its bytes arrive; past it

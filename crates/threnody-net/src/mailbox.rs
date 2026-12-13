@@ -1196,7 +1196,10 @@ impl Node {
                     if contact {
                         self.emit(Event::OfflineMessage { from, via, msg });
                     } else {
-                        self.emit(Event::MessageRequest { peer: from, msg });
+                        self.emit(Event::MessageRequest {
+                            peer: from,
+                            msg: crate::history::as_stored_request(msg),
+                        });
                     }
                     return;
                 }
@@ -1241,7 +1244,10 @@ impl Node {
         if matches!(msg, AppMessage::Group(_)) || self.is_accepted(&from) {
             self.emit(Event::OfflineMessage { from, via, msg });
         } else {
-            self.emit(Event::MessageRequest { peer: from, msg });
+            self.emit(Event::MessageRequest {
+                peer: from,
+                msg: crate::history::as_stored_request(msg),
+            });
         }
     }
 

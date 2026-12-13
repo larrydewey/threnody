@@ -161,22 +161,29 @@ pub const REQUEST_BYTES: usize = 16 * 1024;
 /// counts: a copy already here, or a request past what it keeps, takes
 /// nothing.
 pub const REQUESTS_PER_SECOND: f64 = 10.0;
-pub const REQUEST_BURST: f64 = 20.0;
+pub const REQUEST_BURST: f64 = 30.0;
 /// Of those, what the senders behind one source share (an IPv4 address
-/// or an IPv6 /64, as the strangers' session limit counts them; behind a
-/// relay, each stranger), so one source can't take the whole pace.
+/// or an IPv6 /64, as the strangers' session limit counts them), so one
+/// source can't take the whole pace.
 pub const REQUESTS_PER_NETWORK: f64 = 2.0;
-pub const REQUEST_NETWORK_BURST: f64 = 5.0;
+pub const REQUEST_NETWORK_BURST: f64 = 3.0;
 /// And what the sources in one wider network share (an IPv4 /24, an IPv6
-/// /48; or everyone behind one relay), so many addresses of one network
-/// can't either.
+/// /48), so many addresses of one network can't either: a few wider
+/// networks together can still take the whole pace, as with any cap on
+/// it (see Appendix A).
 pub const REQUESTS_PER_WIDE_NETWORK: f64 = 4.0;
-pub const REQUEST_WIDE_NETWORK_BURST: f64 = 10.0;
-/// What every relayed request shares, and every request whose source
-/// isn't known (from a mailbox), each: relays and mailboxes leave the
-/// rest of the pace to direct sessions.
-pub const REQUESTS_RELAYED: f64 = 5.0;
-pub const REQUEST_RELAYED_BURST: f64 = 10.0;
+pub const REQUEST_WIDE_NETWORK_BURST: f64 = 6.0;
+/// What everyone behind one relay shares (identities behind a relay cost
+/// nothing, so they share it), and what all relayed requests share: one
+/// relay can't take the whole of it.
+pub const REQUESTS_PER_RELAY: f64 = 3.0;
+pub const REQUEST_RELAY_BURST: f64 = 8.0;
+pub const REQUESTS_RELAYED: f64 = 6.0;
+pub const REQUEST_RELAYED_BURST: f64 = 12.0;
+/// What requests of unknown source (from a mailbox) share, and what
+/// deletions from requests share, each.
+pub const REQUESTS_UNKNOWN: f64 = 5.0;
+pub const REQUEST_UNKNOWN_BURST: f64 = 10.0;
 /// Shares tracked at once; past it, the one that has waited longest is
 /// forgotten (and starts full again).
 const REQUEST_NETWORKS: usize = 1024;
@@ -196,20 +203,20 @@ pub(crate) enum RequestNet {
 enum Share {
     Ip(std::net::IpAddr),
     Wide([u8; 8]),
-    ViaPeer([u8; 32], [u8; 32]),
     Relay([u8; 32]),
     Relayed,
     Unknown,
+    Deletions,
 }
 
 impl Share {
     fn rate(self) -> (f64, f64) {
         match self {
-            Share::Ip(_) | Share::ViaPeer(..) => (REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST),
-            Share::Wide(_) | Share::Relay(_) => {
-                (REQUESTS_PER_WIDE_NETWORK, REQUEST_WIDE_NETWORK_BURST)
-            }
-            Share::Relayed | Share::Unknown => (REQUESTS_RELAYED, REQUEST_RELAYED_BURST),
+            Share::Ip(_) => (REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST),
+            Share::Wide(_) => (REQUESTS_PER_WIDE_NETWORK, REQUEST_WIDE_NETWORK_BURST),
+            Share::Relay(_) => (REQUESTS_PER_RELAY, REQUEST_RELAY_BURST),
+            Share::Relayed => (REQUESTS_RELAYED, REQUEST_RELAYED_BURST),
+            Share::Unknown | Share::Deletions => (REQUESTS_UNKNOWN, REQUEST_UNKNOWN_BURST),
         }
     }
 }
@@ -227,18 +234,24 @@ fn wide(ip: std::net::IpAddr) -> [u8; 8] {
     out
 }
 
-/// The shares a request from `from`, arriving from `net`, takes from.
-fn shares(net: Option<RequestNet>, from: &PublicIdentity) -> Vec<Share> {
-    match net {
-        None => vec![Share::Unknown],
-        Some(RequestNet::Ip(ip)) => vec![Share::Ip(ip), Share::Wide(wide(ip))],
-        Some(RequestNet::Via(r)) => {
-            vec![
-                Share::ViaPeer(r, *from.as_bytes()),
-                Share::Relay(r),
-                Share::Relayed,
-            ]
+/// What a request takes the pace for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// A text or file offer, arriving from `net` (if known).
+    Message(Option<RequestNet>),
+    /// A deletion of its own messages.
+    Deletion,
+}
+
+/// The shares a request takes from.
+fn shares(kind: RequestKind) -> Vec<Share> {
+    match kind {
+        RequestKind::Deletion => vec![Share::Deletions],
+        RequestKind::Message(None) => vec![Share::Unknown],
+        RequestKind::Message(Some(RequestNet::Ip(ip))) => {
+            vec![Share::Ip(ip), Share::Wide(wide(ip))]
         }
+        RequestKind::Message(Some(RequestNet::Via(r))) => vec![Share::Relay(r), Share::Relayed],
     }
 }
 
@@ -291,38 +304,33 @@ impl RequestPace {
         })
     }
 
-    /// Whether one more request from `from` (arriving from `net`, if
-    /// known) may be stored now. Takes nothing: [`RequestPace::spend`]
-    /// does, once it is stored.
-    pub(crate) fn ready(&mut self, net: Option<RequestNet>, from: &PublicIdentity) -> bool {
-        self.wait(net, from).is_zero()
+    /// Whether one more request of `kind` may be stored now. Takes
+    /// nothing: [`RequestPace::spend`] does, once it is stored.
+    pub(crate) fn ready(&mut self, kind: RequestKind) -> bool {
+        self.wait(kind).is_zero()
     }
 
     /// How long until [`RequestPace::ready`] could say yes.
-    pub(crate) fn wait(
-        &mut self,
-        net: Option<RequestNet>,
-        from: &PublicIdentity,
-    ) -> std::time::Duration {
+    pub(crate) fn wait(&mut self, kind: RequestKind) -> std::time::Duration {
         let now = std::time::Instant::now();
         self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
         let short = |tokens: f64, rate: f64| {
             std::time::Duration::from_secs_f64((1.0 - tokens).max(0.0) / rate)
         };
         let mut w = short(self.all.tokens, REQUESTS_PER_SECOND);
-        for share in shares(net, from) {
+        for share in shares(kind) {
             let t = self.tokens(share, now);
             w = w.max(short(t, share.rate().0));
         }
         w
     }
 
-    /// Counts one request stored from `from` (arriving from `net`).
-    pub(crate) fn spend(&mut self, net: Option<RequestNet>, from: &PublicIdentity) {
+    /// Counts one request of `kind` stored.
+    pub(crate) fn spend(&mut self, kind: RequestKind) {
         let now = std::time::Instant::now();
         self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
         self.all.tokens = (self.all.tokens - 1.0).max(-REQUEST_BURST);
-        for share in shares(net, from) {
+        for share in shares(kind) {
             if !self.nets.contains_key(&share) && self.nets.len() >= REQUEST_NETWORKS {
                 // Forget the one that has waited longest.
                 if let Some(k) = self.nets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k) {
@@ -364,6 +372,33 @@ fn request_room(h: &History, adding: usize) -> bool {
         .filter(|e| !e.outgoing)
         .fold((0, 0), |(n, b), e| (n + 1, b + entry_bytes(e)));
     count < REQUEST_ENTRIES && bytes + adding <= REQUEST_BYTES
+}
+
+/// A message request's text as the app is told of it: no more than is
+/// stored (see [`REQUEST_TEXT`]), without the link card it doesn't keep.
+pub(crate) fn as_stored_request(msg: AppMessage) -> AppMessage {
+    match msg {
+        AppMessage::Text {
+            sent_ms,
+            body,
+            expires_in_s,
+            id,
+            quote,
+            forwarded,
+            card,
+            ..
+        } => AppMessage::Text {
+            sent_ms,
+            body: bounded_request_text(&body).into_owned(),
+            expires_in_s,
+            id,
+            quote: quote.map(|q| Quote::new(q.id, q.author, &q.text)),
+            forwarded,
+            preview: None,
+            card,
+        },
+        m => m,
+    }
 }
 
 /// `text` cut to at most [`REQUEST_TEXT`] bytes (on a character
@@ -415,7 +450,7 @@ impl Node {
     /// requests are stored (see [`REQUESTS_PER_SECOND`]), counted with
     /// [`RequestPace::spend`] only once something is written.
     pub(crate) fn request_may_write(&self, from: &PublicIdentity) -> bool {
-        self.is_accepted(from) || lock(&self.shared.request_pace).ready(None, from)
+        self.is_accepted(from) || lock(&self.shared.request_pace).ready(RequestKind::Deletion)
     }
 
     /// Deletes messages (by [`Entry::message_id`]) from `peer`'s
@@ -586,7 +621,7 @@ impl Node {
             gone
         };
         if request && gone > 0 {
-            lock(&self.shared.request_pace).spend(None, from);
+            lock(&self.shared.request_pace).spend(RequestKind::Deletion);
         }
         if gone > 0 {
             self.emit(Event::MessagesDeleted {
@@ -2181,7 +2216,7 @@ impl Node {
         // conversation shares) slow for contacts. Only what is stored
         // takes from the pace.
         let request = !self.is_accepted(from);
-        if request && !lock(&self.shared.request_pace).ready(net, from) {
+        if request && !lock(&self.shared.request_pace).ready(RequestKind::Message(net)) {
             return Recorded::Later;
         }
         let now = now_ms();
@@ -2267,7 +2302,7 @@ impl Node {
             return Recorded::Dropped;
         }
         if request {
-            lock(&self.shared.request_pace).spend(net, from);
+            lock(&self.shared.request_pace).spend(RequestKind::Message(net));
         }
         if timer_note.is_some() {
             self.emit(Event::TimerChanged {
@@ -2482,7 +2517,7 @@ mod request_tier_tests {
     /// sustained 10/s), and an honest stranger on another network is put
     /// off.
     #[tokio::test]
-    async fn four_slash64s_of_one_network_keep_others_out() {
+    async fn four_slash64s_of_one_network_leave_others_room() {
         let (_d, node) = mk();
         let mut stored = 0;
         for n in 0..4u16 {
@@ -2508,7 +2543,7 @@ mod request_tier_tests {
     /// Everyone behind one relay shares its key: one stranger behind it
     /// takes the share and the others behind the same relay wait.
     #[tokio::test]
-    async fn one_stranger_behind_a_relay_keeps_the_others_behind_it_out() {
+    async fn strangers_behind_one_relay_share_its_room() {
         let (_d, node) = mk();
         let relay = Some(RequestNet::Via([9; 32]));
         for i in 0..REQUEST_NETWORK_BURST as u64 {
@@ -2547,7 +2582,7 @@ mod request_tier_tests {
     /// node.rs dispatch and in on_file_offer): what one source's strangers
     /// offer isn't held to its share, so one source empties the pace.
     #[tokio::test]
-    async fn offers_from_one_source_are_not_held_to_its_share() {
+    async fn offers_from_one_source_are_held_to_its_share() {
         let (_d, node) = mk();
         node.set_large_file_store(std::sync::Arc::new(NoFiles));
         let mut took = 0;
@@ -2583,6 +2618,123 @@ mod request_tier_tests {
             got,
             Recorded::New,
             "offers (one source, many identities) kept an honest stranger out"
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_share_tests {
+    use super::*;
+    use crate::node::{AcceptPolicy, NodeConfig};
+    use threnody_core::Identity;
+    use threnody_core::store::Home;
+
+    fn text(id: u64, body: &str) -> AppMessage {
+        AppMessage::Text {
+            sent_ms: 1,
+            body: body.into(),
+            expires_in_s: None,
+            id,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        }
+    }
+
+    fn mk() -> (tempfile::TempDir, Node) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        std::mem::forget(rx);
+        (dir, node)
+    }
+
+    fn ip(s: &str) -> Option<RequestNet> {
+        Some(RequestNet::Ip(s.parse().unwrap()))
+    }
+
+    /// Fresh identities from 2 addresses in each of 2 /24s leave room in
+    /// the global burst for someone else.
+    #[tokio::test]
+    async fn four_addresses_in_two_slash24s_leave_others_room() {
+        let (_d, node) = mk();
+        let mut stored = 0;
+        for a in ["198.51.100.1", "198.51.100.2", "203.0.113.1", "203.0.113.2"] {
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                let s = Identity::generate().public();
+                if node.record_incoming_from(&s, &text(i + 1, "x"), false, ip(a)) == Recorded::New {
+                    stored += 1;
+                }
+            }
+        }
+        eprintln!("stored from 4 addresses in 2 /24s: {stored}");
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, ip("192.0.2.77"));
+        assert_eq!(got, Recorded::New, "two /24s kept an honest stranger out");
+    }
+
+    /// One stranger behind one relay, a fresh identity per request, takes
+    /// at most the relay's share: a stranger behind another relay still
+    /// gets in.
+    #[tokio::test]
+    async fn one_relayed_sender_leaves_other_relays_room() {
+        let (_d, node) = mk();
+        let relay = Some(RequestNet::Via([9; 32]));
+        let mut stored = 0;
+        for i in 0..2 * REQUEST_WIDE_NETWORK_BURST as u64 {
+            let s = Identity::generate().public();
+            if node.record_incoming_from(&s, &text(i + 1, "x"), false, relay) == Recorded::New {
+                stored += 1;
+            }
+        }
+        eprintln!("stored behind one relay: {stored}");
+        let honest = Identity::generate().public();
+        let other = Some(RequestNet::Via([7; 32]));
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, other);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "a stranger behind another relay was put off"
+        );
+    }
+
+    /// Strangers' deletions (of their own messages) don't take from the
+    /// share mailbox requests have.
+    #[tokio::test]
+    async fn strangers_deleting_leave_the_mailbox_share_alone() {
+        let (_d, node) = mk();
+        let mut who = Vec::new();
+        for a in ["198.51.100.1", "203.0.113.1", "192.0.2.1"] {
+            let s = Identity::generate().public();
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                assert_eq!(
+                    node.record_incoming_from(&s, &text(i + 1, "x"), false, ip(a)),
+                    Recorded::New
+                );
+            }
+            who.push(s);
+        }
+        for s in &who {
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                node.on_delete(s, &[], &[i + 1], DeleteMode::Trace);
+            }
+        }
+        // A request opened from a mailbox (no source).
+        let honest = Identity::generate().public();
+        let got = node.record_incoming(&honest, &text(9, "hello"), true);
+        assert_eq!(
+            got,
+            Recorded::New,
+            "strangers' deletions kept a mailbox request out"
         );
     }
 }
