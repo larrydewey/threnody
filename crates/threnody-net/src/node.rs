@@ -3160,9 +3160,8 @@ where
                                 // allows, without holding up the session.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
-                                // Kept as a request stores it (2 KiB of text),
-                                // and within a few hundred KiB in all.
-                                let msg = crate::history::as_stored_request(msg);
+                                // Kept whole (accepted meanwhile, it is a
+                                // contact's), within a few hundred KiB in all.
                                 let size = msg.encode().map_or(usize::MAX, |b| b.len());
                                 let held: usize = deferred.iter().map(|(_, _, n)| *n).sum();
                                 if recorded == Recorded::Later

@@ -174,10 +174,10 @@ pub const REQUEST_NETWORK_BURST: f64 = 3.0;
 pub const REQUESTS_PER_WIDE_NETWORK: f64 = 4.0;
 pub const REQUEST_WIDE_NETWORK_BURST: f64 = 6.0;
 /// What everyone behind one relay shares (identities behind a relay cost
-/// nothing, so they share it), and what all relayed requests share: one
-/// relay can't take the whole of it.
-pub const REQUESTS_PER_RELAY: f64 = 3.0;
-pub const REQUEST_RELAY_BURST: f64 = 8.0;
+/// nothing, so they share it), and what all relayed requests share: it
+/// takes six relays or more to fill the whole of it.
+pub const REQUESTS_PER_RELAY: f64 = 1.0;
+pub const REQUEST_RELAY_BURST: f64 = 3.0;
 pub const REQUESTS_RELAYED: f64 = 6.0;
 pub const REQUEST_RELAYED_BURST: f64 = 12.0;
 /// What requests of unknown source (from a mailbox) share, and what
@@ -374,8 +374,9 @@ fn request_room(h: &History, adding: usize) -> bool {
     count < REQUEST_ENTRIES && bytes + adding <= REQUEST_BYTES
 }
 
-/// A message request's text as the app is told of it: no more than is
-/// stored (see [`REQUEST_TEXT`]), without the link card it doesn't keep.
+/// A message request's text or file offer as the app is told of it: no
+/// more text or caption than is stored (see [`REQUEST_TEXT`]), without
+/// the link card it doesn't keep.
 pub(crate) fn as_stored_request(msg: AppMessage) -> AppMessage {
     match msg {
         AppMessage::Text {
@@ -396,6 +397,14 @@ pub(crate) fn as_stored_request(msg: AppMessage) -> AppMessage {
             forwarded,
             preview: None,
             card,
+        },
+        AppMessage::Offer(bytes) => match threnody_core::transfer::Offer::decode(&bytes) {
+            Ok(mut o) if o.caption.len() > REQUEST_TEXT => {
+                o.caption = bounded_request_text(&o.caption).into_owned();
+                o.encode()
+                    .map_or(AppMessage::Offer(bytes), AppMessage::Offer)
+            }
+            _ => AppMessage::Offer(bytes),
         },
         m => m,
     }
@@ -2540,13 +2549,13 @@ mod request_tier_tests {
         );
     }
 
-    /// Everyone behind one relay shares its key: one stranger behind it
-    /// takes the share and the others behind the same relay wait.
+    /// Everyone behind one relay shares its room (identities cost nothing
+    /// there): within it, strangers behind the same relay all get in.
     #[tokio::test]
     async fn strangers_behind_one_relay_share_its_room() {
         let (_d, node) = mk();
         let relay = Some(RequestNet::Via([9; 32]));
-        for i in 0..REQUEST_NETWORK_BURST as u64 {
+        for i in 0..REQUEST_RELAY_BURST as u64 - 1 {
             let s = Identity::generate().public();
             assert_eq!(
                 node.record_incoming_from(&s, &text(i + 1, "x"), false, relay),
@@ -2578,9 +2587,8 @@ mod request_tier_tests {
         }
     }
 
-    /// File offers take from the global pace with no source (net None at
-    /// node.rs dispatch and in on_file_offer): what one source's strangers
-    /// offer isn't held to its share, so one source empties the pace.
+    /// File offers from many identities of one unknown source are held to
+    /// that source's share: someone else still gets in.
     #[tokio::test]
     async fn offers_from_one_source_are_held_to_its_share() {
         let (_d, node) = mk();
@@ -2735,6 +2743,37 @@ mod request_share_tests {
             got,
             Recorded::New,
             "strangers' deletions kept a mailbox request out"
+        );
+    }
+
+    /// One sender using two relays (a fresh identity per request) takes
+    /// both relays' shares, and leaves the rest of what relayed requests
+    /// share: a stranger behind a third relay still gets in.
+    #[tokio::test]
+    async fn one_sender_through_two_relays_leaves_other_relays_room() {
+        let (_d, node) = mk();
+        for r in [[1u8; 32], [2u8; 32]] {
+            for i in 0..REQUEST_RELAY_BURST as u64 {
+                let s = Identity::generate().public();
+                let _ = node.record_incoming_from(
+                    &s,
+                    &text(i + 1, "x"),
+                    false,
+                    Some(RequestNet::Via(r)),
+                );
+            }
+        }
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(
+            &honest,
+            &text(9, "hello"),
+            false,
+            Some(RequestNet::Via([3; 32])),
+        );
+        assert_eq!(
+            got,
+            Recorded::New,
+            "a stranger behind a third relay was put off"
         );
     }
 }
