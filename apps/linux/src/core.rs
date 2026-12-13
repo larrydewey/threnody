@@ -2697,14 +2697,17 @@ mod tests {
             forwarded: false,
             thumbnail: None,
         };
-        alice
-            .send_file_at(
-                bob_fp.clone(),
-                "data.bin".into(),
-                src.display().to_string(),
-                options(),
-            )
-            .unwrap();
+        // Once Alice has Bob's Hello, saying he takes large files.
+        let start = std::time::Instant::now();
+        while let Err(e) = alice.send_file_at(
+            bob_fp.clone(),
+            "data.bin".into(),
+            src.display().to_string(),
+            options(),
+        ) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{e:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let NodeEvent::FileOffered { id, size, .. } =
             wait_for(&bob, |e| matches!(e, NodeEvent::FileOffered { .. }))
         else {
