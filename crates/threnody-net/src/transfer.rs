@@ -847,6 +847,18 @@ impl Node {
     /// contents, kept for a download, and started if the auto policy
     /// wants it. True if it was new.
     pub(crate) fn on_file_offer(&self, peer: &PublicIdentity, bytes: &[u8]) -> bool {
+        self.on_file_offer_from(peer, bytes, None)
+    }
+
+    /// [`Node::on_file_offer`] for an offer that came from `net` (a
+    /// session's source), whose shares of the request pace a message
+    /// request's offer takes.
+    pub(crate) fn on_file_offer_from(
+        &self,
+        peer: &PublicIdentity,
+        bytes: &[u8],
+        net: Option<crate::history::RequestNet>,
+    ) -> bool {
         let Ok(offer) = Offer::decode(bytes) else {
             return false;
         };
@@ -863,7 +875,7 @@ impl Node {
             }
             // A message request's offers come at the pace its texts do;
             // a copy of one already here takes nothing.
-            if !contact && !lock(&self.shared.request_pace).ready(None) {
+            if !contact && !lock(&self.shared.request_pace).ready(net, peer) {
                 return false;
             }
             let mut v: Vec<PublicIdentity> = t.incoming.iter().map(|i| i.from).collect();
@@ -925,7 +937,7 @@ impl Node {
             return false;
         }
         if !contact {
-            lock(&self.shared.request_pace).spend(None);
+            lock(&self.shared.request_pace).spend(net, peer);
         }
         let auto = wants_auto(&offer, contact, self.on_mobile());
         let mut offer = offer;

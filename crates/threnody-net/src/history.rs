@@ -162,23 +162,84 @@ pub const REQUEST_BYTES: usize = 16 * 1024;
 /// nothing.
 pub const REQUESTS_PER_SECOND: f64 = 10.0;
 pub const REQUEST_BURST: f64 = 20.0;
-/// Of those, what the senders behind one source (an IPv4 address or an
-/// IPv6 /64, as the strangers' session limit counts them, or one relay)
-/// share, so one source can't take the whole pace.
+/// Of those, what the senders behind one source share (an IPv4 address
+/// or an IPv6 /64, as the strangers' session limit counts them; behind a
+/// relay, each stranger), so one source can't take the whole pace.
 pub const REQUESTS_PER_NETWORK: f64 = 2.0;
 pub const REQUEST_NETWORK_BURST: f64 = 5.0;
-/// Networks whose share is tracked at once; past it, the one that has
-/// waited longest is forgotten (and starts full again).
+/// And what the sources in one wider network share (an IPv4 /24, an IPv6
+/// /48; or everyone behind one relay), so many addresses of one network
+/// can't either.
+pub const REQUESTS_PER_WIDE_NETWORK: f64 = 4.0;
+pub const REQUEST_WIDE_NETWORK_BURST: f64 = 10.0;
+/// What every relayed request shares, and every request whose source
+/// isn't known (from a mailbox), each: relays and mailboxes leave the
+/// rest of the pace to direct sessions.
+pub const REQUESTS_RELAYED: f64 = 5.0;
+pub const REQUEST_RELAYED_BURST: f64 = 10.0;
+/// Shares tracked at once; past it, the one that has waited longest is
+/// forgotten (and starts full again).
 const REQUEST_NETWORKS: usize = 1024;
 
-/// Where a message request came from, for its network's share of the
-/// pace (see [`REQUESTS_PER_NETWORK`]).
+/// Where a message request came from, for its shares of the pace (see
+/// [`REQUESTS_PER_NETWORK`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RequestNet {
     /// An IPv4 address or an IPv6 /64 (`gate::Source`).
     Ip(std::net::IpAddr),
     /// Relayed through this peer.
     Via([u8; 32]),
+}
+
+/// One share of the pace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Share {
+    Ip(std::net::IpAddr),
+    Wide([u8; 8]),
+    ViaPeer([u8; 32], [u8; 32]),
+    Relay([u8; 32]),
+    Relayed,
+    Unknown,
+}
+
+impl Share {
+    fn rate(self) -> (f64, f64) {
+        match self {
+            Share::Ip(_) | Share::ViaPeer(..) => (REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST),
+            Share::Wide(_) | Share::Relay(_) => {
+                (REQUESTS_PER_WIDE_NETWORK, REQUEST_WIDE_NETWORK_BURST)
+            }
+            Share::Relayed | Share::Unknown => (REQUESTS_RELAYED, REQUEST_RELAYED_BURST),
+        }
+    }
+}
+
+/// The wider network `ip` is in: an IPv4 /24 or an IPv6 /48.
+fn wide(ip: std::net::IpAddr) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => out[1..4].copy_from_slice(&v4.octets()[..3]),
+        std::net::IpAddr::V6(v6) => {
+            out[0] = 6;
+            out[1..7].copy_from_slice(&v6.octets()[..6]);
+        }
+    }
+    out
+}
+
+/// The shares a request from `from`, arriving from `net`, takes from.
+fn shares(net: Option<RequestNet>, from: &PublicIdentity) -> Vec<Share> {
+    match net {
+        None => vec![Share::Unknown],
+        Some(RequestNet::Ip(ip)) => vec![Share::Ip(ip), Share::Wide(wide(ip))],
+        Some(RequestNet::Via(r)) => {
+            vec![
+                Share::ViaPeer(r, *from.as_bytes()),
+                Share::Relay(r),
+                Share::Relayed,
+            ]
+        }
+    }
 }
 
 /// A token bucket.
@@ -204,11 +265,11 @@ impl Bucket {
 }
 
 /// The pace at which message requests are stored (see
-/// [`REQUESTS_PER_SECOND`]).
+/// [`REQUESTS_PER_SECOND`]): one bucket for all, and one per share.
 #[derive(Debug)]
 pub(crate) struct RequestPace {
     all: Bucket,
-    nets: HashMap<RequestNet, Bucket>,
+    nets: HashMap<Share, Bucket>,
 }
 
 impl Default for RequestPace {
@@ -221,57 +282,61 @@ impl Default for RequestPace {
 }
 
 impl RequestPace {
-    /// Whether one more request (from `net`, if known) may be stored now.
-    /// Takes nothing: [`RequestPace::spend`] does, once it is stored.
-    pub(crate) fn ready(&mut self, net: Option<RequestNet>) -> bool {
-        let now = std::time::Instant::now();
-        self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
-        if self.all.tokens < 1.0 {
-            return false;
-        }
-        let Some(net) = net else { return true };
-        self.nets
-            .get_mut(&net)
-            .map(|b| {
-                b.refill(REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST, now);
-                b.tokens >= 1.0
-            })
-            .unwrap_or(true)
+    /// The tokens `share` has now (full if it isn't tracked).
+    fn tokens(&mut self, share: Share, now: std::time::Instant) -> f64 {
+        let (rate, burst) = share.rate();
+        self.nets.get_mut(&share).map_or(burst, |b| {
+            b.refill(rate, burst, now);
+            b.tokens
+        })
     }
 
-    /// How long until [`RequestPace::ready`] could say yes for `net`.
-    pub(crate) fn wait(&mut self, net: Option<RequestNet>) -> std::time::Duration {
+    /// Whether one more request from `from` (arriving from `net`, if
+    /// known) may be stored now. Takes nothing: [`RequestPace::spend`]
+    /// does, once it is stored.
+    pub(crate) fn ready(&mut self, net: Option<RequestNet>, from: &PublicIdentity) -> bool {
+        self.wait(net, from).is_zero()
+    }
+
+    /// How long until [`RequestPace::ready`] could say yes.
+    pub(crate) fn wait(
+        &mut self,
+        net: Option<RequestNet>,
+        from: &PublicIdentity,
+    ) -> std::time::Duration {
         let now = std::time::Instant::now();
         self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
         let short = |tokens: f64, rate: f64| {
             std::time::Duration::from_secs_f64((1.0 - tokens).max(0.0) / rate)
         };
         let mut w = short(self.all.tokens, REQUESTS_PER_SECOND);
-        if let Some(b) = net.and_then(|n| self.nets.get_mut(&n)) {
-            b.refill(REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST, now);
-            w = w.max(short(b.tokens, REQUESTS_PER_NETWORK));
+        for share in shares(net, from) {
+            let t = self.tokens(share, now);
+            w = w.max(short(t, share.rate().0));
         }
         w
     }
 
-    /// Counts one request stored (from `net`, if known).
-    pub(crate) fn spend(&mut self, net: Option<RequestNet>) {
+    /// Counts one request stored from `from` (arriving from `net`).
+    pub(crate) fn spend(&mut self, net: Option<RequestNet>, from: &PublicIdentity) {
         let now = std::time::Instant::now();
         self.all.refill(REQUESTS_PER_SECOND, REQUEST_BURST, now);
         self.all.tokens = (self.all.tokens - 1.0).max(-REQUEST_BURST);
-        let Some(net) = net else { return };
-        if !self.nets.contains_key(&net) && self.nets.len() >= REQUEST_NETWORKS {
-            // Forget the one that has waited longest.
-            if let Some(k) = self.nets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k) {
-                self.nets.remove(&k);
+        for share in shares(net, from) {
+            if !self.nets.contains_key(&share) && self.nets.len() >= REQUEST_NETWORKS {
+                // Forget the one that has waited longest.
+                if let Some(k) = self.nets.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k) {
+                    self.nets.remove(&k);
+                }
             }
+            let (rate, burst) = share.rate();
+            let b = self
+                .nets
+                .entry(share)
+                .or_insert_with(|| Bucket::full(burst, now));
+            b.refill(rate, burst, now);
+            b.tokens = (b.tokens - 1.0).max(-burst);
         }
-        let b = self
-            .nets
-            .entry(net)
-            .or_insert_with(|| Bucket::full(REQUEST_NETWORK_BURST, now));
-        b.refill(REQUESTS_PER_NETWORK, REQUEST_NETWORK_BURST, now);
-        b.tokens = (b.tokens - 1.0).max(-REQUEST_NETWORK_BURST);
     }
 }
 
@@ -350,7 +415,7 @@ impl Node {
     /// requests are stored (see [`REQUESTS_PER_SECOND`]), counted with
     /// [`RequestPace::spend`] only once something is written.
     pub(crate) fn request_may_write(&self, from: &PublicIdentity) -> bool {
-        self.is_accepted(from) || lock(&self.shared.request_pace).ready(None)
+        self.is_accepted(from) || lock(&self.shared.request_pace).ready(None, from)
     }
 
     /// Deletes messages (by [`Entry::message_id`]) from `peer`'s
@@ -521,7 +586,7 @@ impl Node {
             gone
         };
         if request && gone > 0 {
-            lock(&self.shared.request_pace).spend(None);
+            lock(&self.shared.request_pace).spend(None, from);
         }
         if gone > 0 {
             self.emit(Event::MessagesDeleted {
@@ -2116,7 +2181,7 @@ impl Node {
         // conversation shares) slow for contacts. Only what is stored
         // takes from the pace.
         let request = !self.is_accepted(from);
-        if request && !lock(&self.shared.request_pace).ready(net) {
+        if request && !lock(&self.shared.request_pace).ready(net, from) {
             return Recorded::Later;
         }
         let now = now_ms();
@@ -2202,7 +2267,7 @@ impl Node {
             return Recorded::Dropped;
         }
         if request {
-            lock(&self.shared.request_pace).spend(net);
+            lock(&self.shared.request_pace).spend(net, from);
         }
         if timer_note.is_some() {
             self.emit(Event::TimerChanged {
@@ -2370,7 +2435,7 @@ mod request_pace_tests {
 }
 
 #[cfg(test)]
-mod r1_recheck_pace_tests {
+mod request_tier_tests {
     use super::*;
     use crate::node::{AcceptPolicy, NodeConfig};
     use threnody_core::Identity;
@@ -2412,12 +2477,12 @@ mod r1_recheck_pace_tests {
         }
     }
 
-    /// One attacker holding an IPv6 /48 (or /56): its /64s each get a
+    /// One sender holding an IPv6 /48 (or /56): its /64s each get a
     /// share, so four of them empty the global burst (five hold the
     /// sustained 10/s), and an honest stranger on another network is put
     /// off.
     #[tokio::test]
-    async fn four_slash64s_of_one_attacker_keep_others_out() {
+    async fn four_slash64s_of_one_network_keep_others_out() {
         let (_d, node) = mk();
         let mut stored = 0;
         for n in 0..4u16 {
@@ -2431,8 +2496,13 @@ mod r1_recheck_pace_tests {
         }
         eprintln!("stored from 4 /64s: {stored}");
         let honest = Identity::generate().public();
-        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, v6("2001:db8:ffff::1"));
-        assert_eq!(got, Recorded::New, "4 /64s of one /48 kept an honest stranger out");
+        let got =
+            node.record_incoming_from(&honest, &text(9, "hello"), false, v6("2001:db8:ffff::1"));
+        assert_eq!(
+            got,
+            Recorded::New,
+            "4 /64s of one /48 kept an honest stranger out"
+        );
     }
 
     /// Everyone behind one relay shares its key: one stranger behind it
@@ -2443,19 +2513,34 @@ mod r1_recheck_pace_tests {
         let relay = Some(RequestNet::Via([9; 32]));
         for i in 0..REQUEST_NETWORK_BURST as u64 {
             let s = Identity::generate().public();
-            assert_eq!(node.record_incoming_from(&s, &text(i + 1, "x"), false, relay), Recorded::New);
+            assert_eq!(
+                node.record_incoming_from(&s, &text(i + 1, "x"), false, relay),
+                Recorded::New
+            );
         }
         let honest = Identity::generate().public();
         let got = node.record_incoming_from(&honest, &text(9, "hello"), false, relay);
-        assert_eq!(got, Recorded::New, "an honest stranger behind the same relay was put off");
+        assert_eq!(
+            got,
+            Recorded::New,
+            "an honest stranger behind the same relay was put off"
+        );
     }
 
     struct NoFiles;
     impl crate::LargeFileStore for NoFiles {
-        fn size(&self, _: &str) -> Option<u64> { None }
-        fn read_at(&self, _: &str, _: u64, _: usize) -> Option<Vec<u8>> { None }
-        fn keep_stream(&self, _: &str, _: bool, _: &mut dyn std::io::Read) -> Option<String> { None }
-        fn free_space(&self) -> Option<u64> { Some(0) }
+        fn size(&self, _: &str) -> Option<u64> {
+            None
+        }
+        fn read_at(&self, _: &str, _: u64, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn keep_stream(&self, _: &str, _: bool, _: &mut dyn std::io::Read) -> Option<String> {
+            None
+        }
+        fn free_space(&self) -> Option<u64> {
+            Some(0)
+        }
     }
 
     /// File offers take from the global pace with no source (net None at
@@ -2494,6 +2579,10 @@ mod r1_recheck_pace_tests {
             false,
             Some(RequestNet::Ip("10.9.9.9".parse().unwrap())),
         );
-        assert_eq!(got, Recorded::New, "offers (one source, many identities) kept an honest stranger out");
+        assert_eq!(
+            got,
+            Recorded::New,
+            "offers (one source, many identities) kept an honest stranger out"
+        );
     }
 }

@@ -2551,6 +2551,12 @@ where
     // Each side's first message is its Hello, so the other learns its
     // features before anything else.
     let mut pending: VecDeque<AppMessage> = VecDeque::new();
+    // Message requests that came while requests arrived too fast, not yet
+    // acknowledged, tried again when the pace allows (at most
+    // [`REQUEST_DEFERRED`]; past that they stay with their sender, who
+    // sends them again). The session goes on meanwhile.
+    let mut deferred: VecDeque<(u64, AppMessage)> = VecDeque::new();
+    let mut retry_at: Option<tokio::time::Instant> = None;
     pending.push_back(AppMessage::Hello {
         features: node.local_features(),
     });
@@ -2816,6 +2822,49 @@ where
                     )));
                 }
                 () = async {
+                    match retry_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    retry_at = None;
+                    while let Some((id, msg)) = deferred.pop_front() {
+                        let contact = node.is_accepted(&peer);
+                        let recorded = blocking_for(contact, || {
+                            node.record_incoming_from(&peer, &msg, false, Some(request_net))
+                        });
+                        if recorded == Recorded::Later {
+                            deferred.push_front((id, msg));
+                            let wait = lock(&shared.request_pace).wait(Some(request_net), &peer);
+                            retry_at = Some(
+                                tokio::time::Instant::now()
+                                    + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
+                            );
+                            break;
+                        }
+                        // Sent again meanwhile, and taken then: nothing more.
+                        if !shared.delivery(|d| d.first_delivery(&peer, id)) {
+                            continue;
+                        }
+                        if recorded == Recorded::Failed {
+                            shared.delivery(|d| d.undeliver(&peer, id));
+                            continue;
+                        }
+                        match pending.back_mut() {
+                            Some(AppMessage::Ack(ids)) if ids.len() < MAX_ACK_IDS => ids.push(id),
+                            _ => pending.push_back(AppMessage::Ack(vec![id])),
+                        }
+                        if recorded == Recorded::New {
+                            if matches!(msg, AppMessage::Group(_)) || node.is_accepted(&peer) {
+                                shared.emit(Event::Message { peer, msg });
+                            } else {
+                                shared.emit(Event::MessageRequest { peer, msg });
+                            }
+                        }
+                        shared.delivery(|d| d.delivered(&peer, id, node.is_accepted(&peer)));
+                    }
+                }
+                () = async {
                     match prekeys_at {
                         Some(t) => tokio::time::sleep_until(t).await,
                         None => std::future::pending().await,
@@ -2950,7 +2999,7 @@ where
                         AppMessage::Offer(bytes) => {
                             // Recorded in history by the node itself: the
                             // app downloads it when it wants it.
-                            if blocking_for(contact, || node.on_file_offer(&peer, &bytes)) {
+                            if blocking_for(contact, || node.on_file_offer_from(&peer, &bytes, Some(request_net))) {
                                 let msg = AppMessage::Offer(bytes);
                                 if node.is_accepted(&peer) {
                                     shared.emit(Event::Message { peer, msg });
@@ -3090,31 +3139,33 @@ where
                             }
                         }
                         msg @ (AppMessage::Text { .. } | AppMessage::File { .. } | AppMessage::Group(_)) => {
-                            let mut recorded = blocking_for(contact, || {
+                            let recorded = blocking_for(contact, || {
                                 node.record_incoming_from(&peer, &msg, false, Some(request_net))
                             });
-                            // A request while requests come too fast waits
-                            // for the pace here, a few times: this session
-                            // (a stranger's) waits, nothing else does.
-                            for _ in 0..REQUEST_RETRIES {
-                                if recorded != Recorded::Later {
-                                    break;
-                                }
-                                let wait = lock(&shared.request_pace).wait(Some(request_net));
-                                tokio::time::sleep(wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX)).await;
-                                recorded = blocking_for(contact, || {
-                                    node.record_incoming_from(&peer, &msg, false, Some(request_net))
-                                });
-                            }
                             if matches!(recorded, Recorded::Failed | Recorded::Later)
                                 && let Some(id) = handling
                             {
                                 // Not stored (a full disk, no file descriptors
                                 // left, or requests arriving too fast):
                                 // unacknowledged, it stays with the sender,
-                                // who sends it again.
+                                // who sends it again. A request over the pace
+                                // is also tried again here once the pace
+                                // allows, without holding up the session.
                                 unack(&mut pending, id);
                                 shared.delivery(|d| d.undeliver(&peer, id));
+                                if recorded == Recorded::Later
+                                    && deferred.len() < REQUEST_DEFERRED
+                                    && !deferred.iter().any(|(i, _)| *i == id)
+                                {
+                                    deferred.push_back((id, msg));
+                                    if retry_at.is_none() {
+                                        let wait = lock(&shared.request_pace).wait(Some(request_net), &peer);
+                                        retry_at = Some(
+                                            tokio::time::Instant::now()
+                                                + wait.clamp(REQUEST_RETRY_MIN, REQUEST_RETRY_MAX),
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             // A text already here (through a mailbox too)
@@ -3507,9 +3558,9 @@ fn ready(
 /// session: four maximal frames. Past it their frames are refused (and the
 /// session ends) until some are handled; trusted peers are unaffected.
 const UNTRUSTED_BUDGET: usize = 4 * MAX_FRAME;
-/// How often a session waits for the message-request pace before leaving
-/// a request unacknowledged with its sender, and how long each wait is.
-const REQUEST_RETRIES: usize = 4;
+/// Message requests a session keeps to try again once the pace allows,
+/// and how long it waits between tries.
+const REQUEST_DEFERRED: usize = 8;
 const REQUEST_RETRY_MIN: Duration = Duration::from_millis(50);
 const REQUEST_RETRY_MAX: Duration = Duration::from_secs(1);
 /// What a trusted peer's frame is given before its bytes arrive; past it
