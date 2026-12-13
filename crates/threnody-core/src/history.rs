@@ -89,6 +89,22 @@ const MAX_CARD_BYTES: usize = 256 * 1024;
 fn held(e: &Entry, pinned: &[u64]) -> bool {
     pinned.contains(&e.message_id()) || e.file.as_ref().is_some_and(|_| !e.outgoing || !e.delivered)
 }
+/// The order entries go in when a conversation must lose some whatever
+/// it takes (past [`MAX_ENTRIES`], or a save that must fit its file):
+/// incoming entries that aren't held, then other incoming ones that
+/// aren't pinned (files sent to us), then ours that aren't held, then
+/// ours not pinned (files not yet delivered), then pinned ones.
+fn evict_class(e: &Entry, pinned: &[u64]) -> u8 {
+    let pin = pinned.contains(&e.message_id());
+    match (e.outgoing, held(e, pinned), pin) {
+        (false, false, _) => 0,
+        (false, true, false) => 1,
+        (true, false, _) => 2,
+        (true, true, false) => 3,
+        (_, _, true) => 4,
+    }
+}
+const EVICT_CLASSES: u8 = 4;
 const VERSION: u64 = 1;
 
 /// Which conversation a message belongs to.
@@ -1013,8 +1029,33 @@ impl History {
             .retain(|e| e.expires_at_ms.is_none_or(|t| t > now_ms));
         self.forget_quotes(&expired);
         if self.entries.len() > MAX_ENTRIES {
-            let extra = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(..extra);
+            // What others sent goes before anything of ours or pinned
+            // (see `evict_class`), oldest first; the newest stays.
+            let mut extra = self.entries.len() - MAX_ENTRIES;
+            let newest = self.entries.len() - 1;
+            let mut gone = vec![false; self.entries.len()];
+            for class in 0..=EVICT_CLASSES {
+                for (i, e) in self.entries.iter().enumerate().take(newest) {
+                    if extra == 0 {
+                        break;
+                    }
+                    if !gone[i] && evict_class(e, &self.pinned) == class {
+                        gone[i] = true;
+                        extra -= 1;
+                    }
+                }
+            }
+            let mut i = 0;
+            let dropped: Vec<Entry> = self
+                .entries
+                .extract_if(.., |_| {
+                    i += 1;
+                    gone[i - 1]
+                })
+                .collect();
+            self.forget_quotes(&dropped);
+            let ids: Vec<u64> = dropped.iter().map(Entry::message_id).collect();
+            self.pinned.retain(|p| !ids.contains(p));
         }
         let cut = self.fit(MAX_STORED_BYTES);
         cut || self.entries.len() != before
@@ -1086,15 +1127,26 @@ impl History {
         let incoming = guard && !last.outgoing;
         let newest = self.entries.len() - 1;
         let mut gone = vec![false; self.entries.len()];
-        for pass_held in [false, true] {
-            if incoming && pass_held {
-                break;
-            }
+        // Which entries go in which pass (oldest first in each): for an
+        // incoming newest, only other incoming entries that aren't held;
+        // for one of ours, any not held, then the rest; and for a save
+        // that must fit whatever it takes, what others sent before
+        // anything of ours or pinned (see `evict_class`).
+        let passes: Vec<Box<dyn Fn(&Entry, &[u64]) -> bool>> = if incoming {
+            vec![Box::new(|e, p| evict_class(e, p) == 0)]
+        } else if guard {
+            vec![Box::new(|e, p| !held(e, p)), Box::new(|e, p| held(e, p))]
+        } else {
+            (0..=EVICT_CLASSES)
+                .map(|c| Box::new(move |e: &Entry, p: &[u64]| evict_class(e, p) == c) as Box<_>)
+                .collect()
+        };
+        for pass in &passes {
             for (i, e) in self.entries.iter().enumerate().take(newest) {
                 if total <= bound {
                     break;
                 }
-                if !gone[i] && held(e, &self.pinned) == pass_held && !(incoming && e.outgoing) {
+                if !gone[i] && pass(e, &self.pinned) {
                     total -= stored_bytes(e);
                     gone[i] = true;
                 }
@@ -3087,7 +3139,10 @@ mod tests {
             h.push(entry(i, "x", None), 0);
         }
         assert_eq!(h.entries().len(), MAX_ENTRIES);
-        assert_eq!(h.entries()[0].at_ms, 5, "oldest dropped first");
+        // Incoming entries (odd times here) go first, oldest first: ours
+        // stay.
+        let first: Vec<u64> = h.entries()[..6].iter().map(|e| e.at_ms).collect();
+        assert_eq!(first, [0, 2, 4, 6, 8, 10], "incoming dropped first");
         assert_eq!(h.recent(2).len(), 2);
         h.push(
             Entry {
