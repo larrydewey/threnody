@@ -2368,3 +2368,132 @@ mod request_pace_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod r1_recheck_pace_tests {
+    use super::*;
+    use crate::node::{AcceptPolicy, NodeConfig};
+    use threnody_core::Identity;
+    use threnody_core::store::Home;
+
+    fn text(id: u64, body: &str) -> AppMessage {
+        AppMessage::Text {
+            sent_ms: 1,
+            body: body.into(),
+            expires_in_s: None,
+            id,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        }
+    }
+
+    fn mk() -> (tempfile::TempDir, Node) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        let identity = home.create_identity(None).unwrap();
+        let (node, rx) = Node::new(NodeConfig {
+            home,
+            identity,
+            policy: AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        std::mem::forget(rx);
+        (dir, node)
+    }
+
+    fn v6(s: &str) -> Option<RequestNet> {
+        match crate::gate::Source::ip(s.parse().unwrap()) {
+            crate::gate::Source::Ip(ip) => Some(RequestNet::Ip(ip)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// One attacker holding an IPv6 /48 (or /56): its /64s each get a
+    /// share, so four of them empty the global burst (five hold the
+    /// sustained 10/s), and an honest stranger on another network is put
+    /// off.
+    #[tokio::test]
+    async fn four_slash64s_of_one_attacker_keep_others_out() {
+        let (_d, node) = mk();
+        let mut stored = 0;
+        for n in 0..4u16 {
+            let net = v6(&format!("2001:db8:1:{n:x}::1"));
+            for i in 0..REQUEST_NETWORK_BURST as u64 {
+                let s = Identity::generate().public();
+                if node.record_incoming_from(&s, &text(i + 1, "x"), false, net) == Recorded::New {
+                    stored += 1;
+                }
+            }
+        }
+        eprintln!("stored from 4 /64s: {stored}");
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, v6("2001:db8:ffff::1"));
+        assert_eq!(got, Recorded::New, "4 /64s of one /48 kept an honest stranger out");
+    }
+
+    /// Everyone behind one relay shares its key: one stranger behind it
+    /// takes the share and the others behind the same relay wait.
+    #[tokio::test]
+    async fn one_stranger_behind_a_relay_keeps_the_others_behind_it_out() {
+        let (_d, node) = mk();
+        let relay = Some(RequestNet::Via([9; 32]));
+        for i in 0..REQUEST_NETWORK_BURST as u64 {
+            let s = Identity::generate().public();
+            assert_eq!(node.record_incoming_from(&s, &text(i + 1, "x"), false, relay), Recorded::New);
+        }
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(&honest, &text(9, "hello"), false, relay);
+        assert_eq!(got, Recorded::New, "an honest stranger behind the same relay was put off");
+    }
+
+    struct NoFiles;
+    impl crate::LargeFileStore for NoFiles {
+        fn size(&self, _: &str) -> Option<u64> { None }
+        fn read_at(&self, _: &str, _: u64, _: usize) -> Option<Vec<u8>> { None }
+        fn keep_stream(&self, _: &str, _: bool, _: &mut dyn std::io::Read) -> Option<String> { None }
+        fn free_space(&self) -> Option<u64> { Some(0) }
+    }
+
+    /// File offers take from the global pace with no source (net None at
+    /// node.rs dispatch and in on_file_offer): what one source's strangers
+    /// offer isn't held to its share, so one source empties the pace.
+    #[tokio::test]
+    async fn offers_from_one_source_are_not_held_to_its_share() {
+        let (_d, node) = mk();
+        node.set_large_file_store(std::sync::Arc::new(NoFiles));
+        let mut took = 0;
+        for i in 0..2 * REQUEST_BURST as u64 {
+            let s = Identity::generate().public();
+            let o = threnody_core::transfer::Offer {
+                sent_ms: 1,
+                id: 10 + i,
+                name: format!("f{i}.bin"),
+                size: 100_000_000,
+                root: [i as u8; 32],
+                key: [7; 32],
+                sensitive: false,
+                forwarded: false,
+                clip: None,
+                caption: String::new(),
+                album: 0,
+                thumbnail: Vec::new(),
+            };
+            if node.on_file_offer(&s, &o.encode().unwrap()) {
+                took += 1;
+            }
+        }
+        eprintln!("offers stored (no source share): {took}");
+        let honest = Identity::generate().public();
+        let got = node.record_incoming_from(
+            &honest,
+            &text(9, "hello"),
+            false,
+            Some(RequestNet::Ip("10.9.9.9".parse().unwrap())),
+        );
+        assert_eq!(got, Recorded::New, "offers (one source, many identities) kept an honest stranger out");
+    }
+}

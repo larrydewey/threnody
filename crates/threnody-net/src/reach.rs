@@ -278,7 +278,7 @@ pub(crate) struct ReachState {
     pub(crate) regather: Notify,
     pub(crate) republish: Notify,
     poll: Notify,
-    cfg: Mutex<Option<Arc<ReachConfig>>>,
+    pub(crate) cfg: Mutex<Option<Arc<ReachConfig>>>,
     /// The always-on contact we keep a session with ([`Node::set_anchor`]).
     anchor: Mutex<Option<PublicIdentity>>,
     /// The anchor changed, or the network did: dial it now.

@@ -41,10 +41,17 @@ fn cut_text(text: &mut String, max: usize) {
     }
 }
 
-/// Bounds what an incoming entry keeps ([`MAX_INCOMING_TEXT`]).
+/// The longest file name an incoming entry keeps (bytes).
+pub const MAX_INCOMING_FILE_NAME: usize = 255;
+
+/// Bounds what an incoming entry keeps ([`MAX_INCOMING_TEXT`],
+/// [`MAX_INCOMING_FILE_NAME`]).
 fn cap_incoming(e: &mut Entry) {
     if !e.outgoing {
         cut_text(&mut e.text, MAX_INCOMING_TEXT);
+        if let Some(f) = e.file.as_mut() {
+            cut_text(&mut f.name, MAX_INCOMING_FILE_NAME);
+        }
     }
 }
 
@@ -75,18 +82,13 @@ fn stored_bytes(e: &Entry) -> usize {
 /// largest one takes.
 const MAX_CARD_BYTES: usize = 256 * 1024;
 
-/// Whether pruning for size keeps `e` while it can: a pinned message, or
-/// a file still on its way (sent and not yet delivered, or offered to us
-/// and not yet here).
+/// Whether pruning for size keeps `e` while it can: a pinned message, a
+/// file we sent that isn't delivered yet, or any file sent to us (offered
+/// and not yet here, or saved: the app deletes a saved file once no entry
+/// names it, so texts flooding in must not push it out).
 fn held(e: &Entry, pinned: &[u64]) -> bool {
     pinned.contains(&e.message_id())
-        || e.file.as_ref().is_some_and(|f| {
-            if e.outgoing {
-                !e.delivered
-            } else {
-                f.location.is_none()
-            }
-        })
+        || e.file.as_ref().is_some_and(|_| !e.outgoing || !e.delivered)
 }
 const VERSION: u64 = 1;
 
@@ -1031,6 +1033,34 @@ impl History {
         self.fit_with(bound, true)
     }
 
+    /// One step of making room from what others sent: the longest
+    /// incoming text is halved (down to 1 KiB), then incoming entries that
+    /// aren't [`held`] go, oldest first. Never what we sent, nor a pinned
+    /// or file entry. False once there is nothing more to take.
+    fn shrink_incoming(&mut self) -> bool {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .filter(|e| !e.outgoing && e.text.len() > 1024)
+            .max_by_key(|e| e.text.len())
+        {
+            let half = e.text.len() / 2;
+            cut_text(&mut e.text, half);
+            return true;
+        }
+        let pinned = self.pinned.clone();
+        let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| !e.outgoing && !held(e, &pinned))
+        else {
+            return false;
+        };
+        let gone = self.entries.remove(i);
+        self.forget_quotes(std::slice::from_ref(&gone));
+        true
+    }
+
     /// [`History::fit`]; with `guard` false any entry but the newest may
     /// go, as a save that must fit by its encoded size needs.
     fn fit_with(&mut self, bound: usize, guard: bool) -> bool {
@@ -1709,11 +1739,25 @@ impl Home {
         let bytes = match h.encode_stored(c) {
             Ok(b) => b,
             // Larger than a file holds after all (the size estimate is
-            // only that): what goes is decided by the encoded size,
-            // halving the bound until it fits, so a save never fails for
-            // size and a message is never left unacknowledged for it.
+            // only that): what goes is decided by the encoded size. What
+            // others sent gives way first (see `shrink_incoming`); only
+            // then the bound halves until it fits, so a save never fails
+            // for size and a message is never left unacknowledged for it.
             Err(_) => {
                 let mut fitted = h.clone();
+                let mut fits = None;
+                for _ in 0..256 {
+                    if let Ok(b) = fitted.encode_stored(c) {
+                        fits = Some(b);
+                        break;
+                    }
+                    if !fitted.shrink_incoming() {
+                        break;
+                    }
+                }
+                if let Some(b) = fits {
+                    return self.save_state(identity, &c.state_name(identity), &b);
+                }
                 let mut bound = MAX_STORED_BYTES;
                 loop {
                     bound /= 2;
@@ -2328,6 +2372,8 @@ impl Home {
             .filter(|e| e.file.is_none() && e.notice.is_none() && pick(e))
         {
             e.text = body.to_owned();
+            // A peer's edit keeps no more than its message could.
+            cap_incoming(e);
             e.edited_ms = now_ms;
             n += 1;
         }

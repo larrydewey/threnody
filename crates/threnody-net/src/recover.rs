@@ -1532,4 +1532,99 @@ mod tests {
             "standby candidates advertised only while warm"
         );
     }
+
+    #[tokio::test]
+    async fn r2_warm_on_relearn_tells_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut arx) = test_node(&dir, "a");
+        let (c, mut crx) = test_node(&dir, "c");
+        assert!(a.reach_enabled() && c.reach_enabled());
+        // `a` has a standby path (mobile data while on Wi-Fi), kept cold.
+        let cand = Candidate {
+            kind: CandidateKind::Reflexive,
+            addr: "203.0.113.9:40000".parse().unwrap(),
+        };
+        let quic = a
+            .open_endpoint(
+                crate::quic::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+                false,
+                true,
+            )
+            .unwrap();
+        *lock(&a.rec().standby) = Some(Standby {
+            quic,
+            ipv6: vec![],
+            candidates: vec![cand],
+            pings: HashMap::new(),
+            reflected: HashMap::new(),
+        });
+        let relay = threnody_core::Identity::generate().public();
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let ((x, ax), (y, cy)) = tokio::join!(
+            async {
+                let mut x = x;
+                let ch = crate::handshake::initiate(&mut x, a.identity_ref(), None).await;
+                (x, ch.unwrap())
+            },
+            async {
+                let mut y = y;
+                let ch = crate::handshake::accept(&mut y, c.identity_ref()).await;
+                (y, ch.unwrap())
+            },
+        );
+        a.spawn_relayed_session(x, ax, relay, true, None);
+        c.spawn_relayed_session(y, cy, relay, false, None);
+        a.set_approval(&c.identity(), true).unwrap();
+        c.set_approval(&a.identity(), true).unwrap();
+        for rx in [&mut arx, &mut crx] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await,
+                    Some(Event::ApprovalChanged { mutual: true, .. }) | None
+                ) {}
+            })
+            .await
+            .unwrap();
+        }
+        let a_id = a.identity();
+        let seen = |c: &Node| {
+            lock(&c.rec().peers)
+                .get(&a_id)
+                .map(|p| (p.updated_ms, p.theirs.clone()))
+        };
+        // Wait for `a`'s first `Paths` to reach `c`.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while seen(&c).is_none_or(|(t, _)| t == 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no Paths from a");
+        let (_, before) = seen(&c).unwrap();
+        // Mark the entry: any `Paths` that arrives from now on rewrites it.
+        lock(&c.rec().peers).get_mut(&a_id).unwrap().updated_ms = 1;
+        // Rendezvous running (as on a phone), the standby's mapping changed
+        // while it was cold (the carrier forgot it). Warm turns on: the
+        // keepalive loop, forced and kicked, runs a round at once.
+        *lock(&a.rdv().cfg) = Some(std::sync::Arc::new(crate::reach::ReachConfig::default()));
+        lock(&a.rdv().inner).reflectors =
+            vec!["127.0.0.1:9".parse().unwrap(), "127.0.0.1:10".parse().unwrap()];
+        a.set_standby_warm(true);
+        assert!(a.rec().force.swap(false, Ordering::Relaxed));
+        a.keepalive_round(true);
+        tokio::time::sleep(STANDBY_WAIT + Duration::from_secs(2)).await;
+        a.send_text(&c.identity(), "barrier").unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !matches!(crx.recv().await, Some(Event::Message { .. }) | None) {}
+        })
+        .await
+        .expect("barrier message never came");
+        let (t, after) = seen(&c).unwrap();
+        assert!(
+            t == 1 && after == before,
+            "warm on: a contact got Paths (standby {:?} -> {:?})",
+            before.standby,
+            after.standby
+        );
+    }
 }
