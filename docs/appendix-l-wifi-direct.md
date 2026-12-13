@@ -11,7 +11,7 @@ Wi-Fi Direct is used as an **upgrade** of a session that already exists, usually
 
 The steps are:
 
-1. **One side hosts.** It creates a Wi-Fi Direct group with an explicit network name, random after `DIRECT-` (`DIRECT-xy-xxxxxx`; before 2.0.2 it was `DIRECT-th-xxxx`, which said the network was Threnody's), and a random 20-character passphrase.
+1. **One side hosts.** It creates a Wi-Fi Direct group with an explicit network name made up as Android names its own groups: `DIRECT-`, two random letters or digits (upper or lower case), `-` and the phone's model (`DIRECT-Xy-Pixel 8a`), at most 32 bytes. Before 2.0.2 it was `DIRECT-th-xxxx`, which said the network was Threnody's, and in development builds `DIRECT-xy-xxxxxx` from a smaller alphabet, which no phone makes. The passphrase is a random 20 characters.
 2. **It sends an offer.** The offer travels over the existing session and carries the group credentials and the address it listens on inside the group.
 3. **The other side joins.** It joins the group with those credentials, then dials the address. The dial pins the peer's fingerprint.
 4. **The new session replaces the old one.** Sessions are keyed by peer, so the TCP session over the group takes over. Replacing a session isn't reported as a disconnection.

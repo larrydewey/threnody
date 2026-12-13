@@ -249,6 +249,8 @@ object Threnody {
         personaNodes.remove(id)?.shutdown()
         coverSwitch.remove(id)?.cancel(false)
         coverMetered.remove(id)
+        coverOnSwitch.remove(id)?.cancel(false)
+        coverOn.remove(id)
         main.burnPersona(id)
         forgetPersona(ctx, id)
         refreshLabels(main)
@@ -315,6 +317,36 @@ object Threnody {
     /** Each identity's pending cover-rate switch after a metered change. */
     private val coverSwitch = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
     private val coverRng = java.security.SecureRandom()
+    /**
+     * Each anonymous identity's cover traffic on or off, while a change of
+     * the setting hasn't reached it yet (absent: [Privacy.coverTraffic]).
+     * The main identity follows the setting at once; each anonymous one a
+     * random 1 to 10 minutes later, so their traffic doesn't change at the
+     * same moment ([coverToggled]).
+     */
+    private val coverOn = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** Each anonymous identity's pending switch after the setting changed. */
+    private val coverOnSwitch = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
+
+    /** The user turned cover traffic on or off (see [coverOn]). */
+    fun coverToggled(ctx: Context, on: Boolean) {
+        for (id in personaNodes.keys) {
+            coverOn.putIfAbsent(id, !on)
+            val delayS = 60L + coverRng.nextInt(9 * 60 + 1)
+            coverOnSwitch.remove(id)?.cancel(false)
+            coverOnSwitch[id] = Threading.scheduleOnce(delayS, TimeUnit.SECONDS) {
+                // Turned back meanwhile: that change has its own switch.
+                if (Privacy.coverTraffic(ctx) != on) return@scheduleOnce
+                coverOn.remove(id)
+                try {
+                    personaNodes[id]?.setCoverTraffic(coverMs(ctx, id))
+                } catch (e: Exception) {
+                    say("! cover traffic: ${e.message}")
+                }
+            }
+        }
+        applyPrivacy(ctx)
+    }
 
     /**
      * The cover interval for the main identity (`persona` null) or an
@@ -326,7 +358,8 @@ object Threnody {
      */
     private fun coverMs(ctx: Context, persona: String?): UInt? =
         Privacy.coverMs(ctx, coverMetered[persona ?: MAIN_ID] ?: Privacy.metered,
-            followScreen = persona == null && !hasPersonas() && screenFollow.follows)
+            followScreen = persona == null && !hasPersonas() && screenFollow.follows,
+            on = persona?.let { coverOn[it] } ?: Privacy.coverTraffic(ctx))
 
     /** Whether any anonymous identity exists (running or not). */
     fun hasPersonas(): Boolean = personaLabels.isNotEmpty() || personaNodes.isNotEmpty()
@@ -468,6 +501,9 @@ object Threnody {
     @Volatile private var onWifi = false
     /** The Wi-Fi signal is weak enough that losing it soon is likely. */
     @Volatile private var wifiWeak = false
+    /** After a network change, anonymous identities reconnect this long after the main one, plus up to the spread. */
+    private const val PERSONA_REDIAL_MIN_MS = 3_000
+    private const val PERSONA_REDIAL_SPREAD_MS = 27_000
     /** Below this Wi-Fi signal (dBm), the standby path is kept warm. */
     private const val WEAK_WIFI_DBM = -72
 
@@ -618,7 +654,15 @@ object Threnody {
         chooseStandby(cm, node)
         say("* network available (${if (cellular) "mobile data" else if (onWifi) "Wi-Fi" else "other"}); reconnecting")
         node.reconnect()
-        for (n in personaNodes.values) n.reconnect()
+        // Anonymous identities each a random few seconds later, apart:
+        // all reconnecting the moment the phone changes network would tie
+        // them to it, and to each other.
+        for (n in personaNodes.values) {
+            val delayMs = PERSONA_REDIAL_MIN_MS + coverRng.nextInt(PERSONA_REDIAL_SPREAD_MS + 1)
+            Threading.scheduleOnce(delayMs.toLong(), TimeUnit.MILLISECONDS) {
+                try { n.reconnect() } catch (e: Exception) { say("! reconnect: ${e.message}") }
+            }
+        }
         updateStandby()
     }
 

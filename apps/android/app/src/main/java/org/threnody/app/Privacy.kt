@@ -208,7 +208,7 @@ object Privacy {
 
     fun setCoverTraffic(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(COVER, on).apply()
-        Threnody.applyPrivacy(ctx)
+        Threnody.coverToggled(ctx, on)
     }
 
     fun setSlowCoverScreenOff(ctx: Context, on: Boolean) {
@@ -232,8 +232,13 @@ object Privacy {
      * anonymous identity, and the main identity while one exists) it never
      * slows for the screen or a call.
      */
-    fun coverMs(ctx: Context, metered: Boolean = Privacy.metered, followScreen: Boolean = true): UInt? = when {
-        !coverTraffic(ctx) -> null
+    fun coverMs(
+        ctx: Context,
+        metered: Boolean = Privacy.metered,
+        followScreen: Boolean = true,
+        on: Boolean = coverTraffic(ctx),
+    ): UInt? = when {
+        !on -> null
         // Not in a call: the proximity sensor turns the screen off at the
         // ear. Only the main identity's calls count: an anonymous
         // identity's must not show in the main identity's rate.
