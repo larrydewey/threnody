@@ -64,7 +64,7 @@ fn heard(n: &Node, data: &[u8], addr: &str, now: Instant) -> Option<(PublicIdent
 /// Four other addresses fill the per-peer address budget, and
 /// the contact's own (new) address is then refused for 5 minutes.
 #[tokio::test(flavor = "multi_thread")]
-async fn four_replay_addresses_exhaust_the_budget_and_block_the_contact() {
+async fn four_copy_addresses_leave_the_contact_its_dial() {
     let dir = tempfile::tempdir().unwrap();
     let (dialer, contact) = pair(dir.path()).await;
     let cid = contact.identity();
@@ -98,7 +98,7 @@ async fn four_replay_addresses_exhaust_the_budget_and_block_the_contact() {
 /// are looked at before the contact's. The contact is never dialed in 30
 /// minutes (the replay dials all fail: they reach no one).
 #[tokio::test(flavor = "multi_thread")]
-async fn four_replay_addresses_hold_the_contact_off_indefinitely() {
+async fn four_copy_addresses_never_hold_the_contact_off() {
     let dir = tempfile::tempdir().unwrap();
     let (dialer, contact) = pair(dir.path()).await;
     let rec = contact.ble_beacon(0x81);
@@ -139,7 +139,7 @@ async fn four_replay_addresses_hold_the_contact_off_indefinitely() {
 /// grows: the address is dialed every ~32 s for as long as it advertises.
 /// This models Bluetooth.kt's watch() exactly, with injected time.
 #[tokio::test(flavor = "multi_thread")]
-async fn skipped_in_flight_dials_erase_the_back_off() {
+async fn skipped_in_flight_dials_keep_the_back_off() {
     let dir = tempfile::tempdir().unwrap();
     let (dialer, contact) = pair(dir.path()).await;
     let cid = contact.identity();
@@ -172,5 +172,78 @@ async fn skipped_in_flight_dials_erase_the_back_off() {
         dials.len() <= 8,
         "back-off defeated: {} dials in 15 min: {dials:?}",
         dials.len()
+    );
+}
+
+fn rng(seed0: u64) -> impl FnMut() -> u64 {
+    let mut seed: u64 = 0x9e3779b97f4a7c15u64.wrapping_mul(seed0) | 1;
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    }
+}
+
+/// Seconds from the contact's arrival (60 s after the copies start) to
+/// its first dial, within `horizon` s (horizon if never). `k` copies are
+/// looked at each second; `first`: the copies are looked at before the
+/// contact's, otherwise the contact's falls at random among the k+1.
+async fn wait_for_genuine(k: usize, rotating: bool, first: bool, seed0: u64, horizon: u64) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (dialer, contact) = pair(dir.path()).await;
+    let rec = contact.ble_beacon(0x81);
+    let genuine = contact.ble_beacon(0x81);
+    let mut rnd = rng(seed0);
+    let t0 = Instant::now();
+    let arrive = 60u64;
+    for s in 0..arrive + horizon {
+        let now = t0 + Duration::from_secs(s);
+        let pos = if first {
+            k
+        } else {
+            (rnd() % (k as u64 + 1)) as usize
+        };
+        for j in 0..=k {
+            let at = now + Duration::from_micros(j as u64);
+            if j == pos {
+                if s >= arrive && heard(&dialer, &genuine, "CONTACT:02", at).is_some() {
+                    return s - arrive;
+                }
+            } else {
+                let i = if j < pos { j } else { j - 1 };
+                let a = if rotating {
+                    format!("R{s}:{i}")
+                } else {
+                    format!("REPLAY:{i}")
+                };
+                let _ = heard(&dialer, &rec, &a, at);
+            }
+        }
+    }
+    horizon
+}
+
+/// With 8 addresses whose copies are looked at before the contact's own
+/// beacon, the contact is still dialed within 5 minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn eight_copy_addresses_first_still_let_the_contact_through() {
+    let w = wait_for_genuine(8, false, true, 1, 1800).await;
+    assert!(
+        w <= 300,
+        "contact's own beacon held back {w} s (1800 = whole run)"
+    );
+}
+
+/// The same with copies from a new address each second, and with the
+/// contact's beacon looked at in random order among 16 copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn rotating_or_many_copies_still_let_the_contact_through() {
+    let w = wait_for_genuine(8, true, true, 2, 1800).await;
+    assert!(w <= 300, "rotating copies held the contact back {w} s");
+    let w = wait_for_genuine(16, false, false, 3, 1800).await;
+    assert!(
+        w <= 300,
+        "16 copies in random order held the contact back {w} s"
     );
 }

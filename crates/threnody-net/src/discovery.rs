@@ -124,8 +124,15 @@ struct DialRecord {
 /// equals). A new address is never refused for want of room.
 const ADDRESSES_PER_PEER: usize = 8;
 /// Dials to one peer, at all its addresses together, within
-/// [`REDIAL_MAX`].
+/// [`REDIAL_MAX`]. Of those, [`DIALS_FOR_ORIGINALS`] are kept for beacons
+/// first heard where they are heard: a beacon heard again from another
+/// address (a copy) can use the rest only, so copies played from any
+/// number of addresses never hold back the peer's own beacon for longer
+/// than a window.
 const DIALS_PER_WINDOW: usize = 8;
+const DIALS_FOR_ORIGINALS: usize = 2;
+/// Beacon nonces remembered with where each was first heard.
+const MAX_NONCES: usize = 1024;
 /// Dial records kept at most; past it, those that have waited longest go.
 const MAX_DIALS: usize = 1024;
 
@@ -140,9 +147,9 @@ impl Dials {
         self.recent.remove(peer);
     }
 
-    /// Whether `peer` may be dialed at `addr` at `now`, and if so counts
-    /// the dial.
-    fn take(&mut self, peer: &PublicIdentity, addr: &str, now: Instant) -> bool {
+    /// Whether `peer` may be dialed at `addr` at `now` (`original`: the
+    /// beacon was first heard there), and if so counts the dial.
+    fn take(&mut self, peer: &PublicIdentity, addr: &str, now: Instant, original: bool) -> bool {
         let key = (*peer, addr.to_owned());
         let last = self.at.get(&key).copied();
         if last.is_some_and(|r| now.saturating_duration_since(r.last) < redial_after(r.failed)) {
@@ -155,7 +162,12 @@ impl Dials {
         {
             recent.pop_front();
         }
-        if recent.len() >= DIALS_PER_WINDOW {
+        let room = if original {
+            DIALS_PER_WINDOW
+        } else {
+            DIALS_PER_WINDOW - DIALS_FOR_ORIGINALS
+        };
+        if recent.len() >= room {
             return false;
         }
         recent.push_back(now);
@@ -252,6 +264,9 @@ pub(crate) struct BleState {
     /// recognised it under, when, and its epoch, for the admission frame
     /// when we dial. One from an older epoch (a replay) doesn't replace it.
     pub(crate) heard: HashMap<PublicIdentity, ([u8; 16], [u8; 32], Instant, u64)>,
+    /// Where each recent beacon nonce was first heard, and when: the same
+    /// beacon heard from another address is a copy (see [`Dials`]).
+    first_heard: HashMap<[u8; 16], (String, Instant)>,
     /// Until when our radio listener answers anyone (see
     /// [`Node::set_discoverable`]).
     pub(crate) discoverable_until: Option<Instant>,
@@ -327,16 +342,12 @@ impl Node {
             .collect()
     }
 
-    /// Whether to dial `peer`, just recognised from a beacon. Exactly one
-    /// side dials (the one with the smaller key), only when not already
-    /// connected, and at most once per [`REDIAL_AFTER`], backing off while
-    /// dials bring no session (see [`redial_after`]).
-    fn should_dial(&self, peer: &PublicIdentity, addr: &str, last_dial: &mut Dials) -> bool {
-        self.should_dial_at(peer, addr, last_dial, false, Instant::now())
-    }
-
-    /// [`Node::should_dial`] at `addr` at `now`, the other side having
-    /// failed to dial for long enough with `fallback` (see [`Dials`]).
+    /// Whether to dial `peer`, just recognised from a beacon heard from
+    /// `addr` at `now` (`original`: first heard there). Exactly one side
+    /// dials (the one with the smaller key, or either with `fallback`, the
+    /// other having failed to for long enough), only when not already
+    /// connected, and at most once per [`REDIAL_AFTER`] at an address,
+    /// backing off while dials bring no session (see [`Dials`]).
     fn should_dial_at(
         &self,
         peer: &PublicIdentity,
@@ -344,6 +355,7 @@ impl Node {
         last_dial: &mut Dials,
         fallback: bool,
         now: Instant,
+        original: bool,
     ) -> bool {
         let connected = self.sessions().iter().any(|s| s.peer == *peer);
         if connected {
@@ -352,7 +364,7 @@ impl Node {
             return false;
         }
         let we_dial = fallback || self.identity().as_bytes() < peer.as_bytes();
-        we_dial && last_dial.take(peer, addr, now)
+        we_dial && last_dial.take(peer, addr, now, original)
     }
 
     /// Service data for a Bluetooth LE advert: a private beacon (Appendix E)
@@ -587,6 +599,29 @@ impl Node {
                 }
             }
         }
+        // Whether this beacon was first heard here (or carries no nonce).
+        let original = match beacon_nonce(data) {
+            Some(nonce) if !found.is_empty() => {
+                st.first_heard
+                    .retain(|_, (_, t)| now.saturating_duration_since(*t) < ADMIT_NONCE_FOR);
+                if st.first_heard.len() >= MAX_NONCES
+                    && !st.first_heard.contains_key(&nonce)
+                    && let Some(k) = st
+                        .first_heard
+                        .iter()
+                        .min_by_key(|(_, (_, t))| *t)
+                        .map(|(k, _)| *k)
+                {
+                    st.first_heard.remove(&k);
+                }
+                st.first_heard
+                    .entry(nonce)
+                    .or_insert_with(|| (addr.to_owned(), now))
+                    .0
+                    == addr
+            }
+            _ => true,
+        };
         st.heard_since
             .retain(|p, _| !sessions.iter().any(|s| s.peer == *p));
         let BleState {
@@ -600,7 +635,7 @@ impl Node {
             *last = now;
             let since = *since;
             let fallback = now.saturating_duration_since(since) >= BLE_FALLBACK_AFTER;
-            self.should_dial_at(peer, addr, dials, fallback, now)
+            self.should_dial_at(peer, addr, dials, fallback, now, original)
         })
     }
 
@@ -635,6 +670,8 @@ impl Node {
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let mut last_dial = Dials::new();
+            // Where each recent beacon nonce was first heard (see `Dials`).
+            let mut first_heard: HashMap<[u8; 16], (IpAddr, Instant)> = HashMap::new();
             let closed = node.closed();
             tokio::pin!(closed);
             loop {
@@ -660,8 +697,25 @@ impl Node {
                         addr,
                         connected,
                     });
+                    let now = Instant::now();
+                    let original = beacon_nonce(&buf[..n]).is_none_or(|nonce| {
+                        first_heard.retain(|_, (_, t)| {
+                            now.saturating_duration_since(*t) < ADMIT_NONCE_FOR
+                        });
+                        if first_heard.len() >= MAX_NONCES && !first_heard.contains_key(&nonce) {
+                            return false;
+                        }
+                        first_heard.entry(nonce).or_insert((src.ip(), now)).0 == src.ip()
+                    });
                     if cfg.auto_connect
-                        && node.should_dial(&peer, &src.ip().to_string(), &mut last_dial)
+                        && node.should_dial_at(
+                            &peer,
+                            &src.ip().to_string(),
+                            &mut last_dial,
+                            false,
+                            now,
+                            original,
+                        )
                     {
                         let node = node.clone();
                         tokio::spawn(async move {
@@ -704,20 +758,33 @@ mod tests {
         // made), the budget allowing.
         for i in 0..40u64 {
             let at = t0 + REDIAL_MAX * (i as u32);
-            assert!(d.take(&peer, &format!("A{i}"), at), "address {i} refused");
+            assert!(
+                d.take(&peer, &format!("A{i}"), at, true),
+                "address {i} refused"
+            );
         }
         assert!(d.at.len() <= ADDRESSES_PER_PEER);
         // Within one window, at most DIALS_PER_WINDOW dials in all.
         let mut d = Dials::new();
         let n = (0..20)
-            .filter(|i| d.take(&peer, &format!("B{i}"), t0))
+            .filter(|i| d.take(&peer, &format!("B{i}"), t0, true))
             .count();
         assert_eq!(n, DIALS_PER_WINDOW);
-        assert!(d.take(&peer, "B99", t0 + REDIAL_MAX), "the window moves on");
+        assert!(
+            d.take(&peer, "B99", t0 + REDIAL_MAX, true),
+            "the window moves on"
+        );
+        // Copies leave room for the peer's own beacon.
+        let mut d = Dials::new();
+        let n = (0..20)
+            .filter(|i| d.take(&peer, &format!("D{i}"), t0, false))
+            .count();
+        assert_eq!(n, DIALS_PER_WINDOW - DIALS_FOR_ORIGINALS);
+        assert!(d.take(&peer, "OWN", t0, true));
         // A skipped dial leaves things as they were.
         let mut d = Dials::new();
-        assert!(d.take(&peer, "C", t0));
-        assert!(d.take(&peer, "C", t0 + REDIAL_AFTER));
+        assert!(d.take(&peer, "C", t0, true));
+        assert!(d.take(&peer, "C", t0 + REDIAL_AFTER, true));
         d.skipped(&peer, "C");
         let r = d.at[&(peer, "C".to_string())];
         assert_eq!((r.last, r.failed), (t0, 0));
