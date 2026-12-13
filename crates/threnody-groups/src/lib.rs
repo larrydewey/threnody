@@ -1085,7 +1085,7 @@ impl Groups {
         let mut version = None;
         let mut key_packages = Vec::new();
         let mut local: HashMap<GroupId, Local> = HashMap::new();
-        let (mut pending_adds, mut repairs) = (Vec::new(), Vec::new());
+        let mut repairs = Vec::new();
         let (mut repair_pending, mut timed_adds) = (Vec::new(), None::<Vec<_>>);
         let mut revocations = Vec::new();
         {
@@ -1141,18 +1141,9 @@ impl Groups {
                             local.insert(id, decode_local(d)?);
                         }
                     }
-                    5 => {
-                        for _ in 0..d.array_len()? {
-                            if d.array_len()? != 2 {
-                                return Err(E::Malformed("pending add"));
-                            }
-                            pending_adds.push((
-                                fixed_bytes::<16>(d)?,
-                                decode_pid(d)?,
-                                threnody_core::now_ms(),
-                            ));
-                        }
-                    }
+                    // As older versions read invitations: key 9 has them
+                    // with their times (see below).
+                    5 => d.skip()?,
                     6 => {
                         for _ in 0..d.array_len()? {
                             if d.array_len()? != 3 {
@@ -1215,8 +1206,11 @@ impl Groups {
             me.groups.insert(id, group);
         }
         me.key_packages = key_packages;
-        // Written by this version: with when each was sent.
-        me.pending_adds = timed_adds.unwrap_or(pending_adds);
+        // Written by this version: with when each was sent. Older ones
+        // kept repairs among invitations, and nothing tells them apart (a
+        // removal may have cleared the repair record already): they all
+        // go, and an invitation still wanted is sent again.
+        me.pending_adds = timed_adds.unwrap_or_default();
         me.repairs = repairs;
         me.repair_pending = repair_pending;
         me.revocations = revocations;
@@ -2621,9 +2615,17 @@ impl Groups {
                     .iter()
                     .any(|(gr, q, _)| gr == group && q == p)
         };
-        if !known(&from) && g.future.iter().filter(|(p, _)| !known(p)).count() >= MAX_FUTURE_UNKNOWN
+        // Senders we don't know share a few places: a member just added in
+        // a commit we haven't seen is among them, so the oldest of theirs
+        // makes room for the newest rather than turning it away.
+        let oldest_unknown = (!known(&from)
+            && g.future.iter().filter(|(p, _)| !known(p)).count() >= MAX_FUTURE_UNKNOWN)
+            .then(|| g.future.iter().position(|(p, _)| !known(p)))
+            .flatten();
+        if let Some(i) = oldest_unknown
+            && let Some(g) = self.groups.get_mut(group)
         {
-            return;
+            g.future.remove(i);
         }
         let size = bytes.len();
         loop {
