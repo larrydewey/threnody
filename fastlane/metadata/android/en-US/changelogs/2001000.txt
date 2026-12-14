@@ -1,0 +1,6 @@
+- Much lower battery use with the screen off: slower cover traffic and lighter Bluetooth (Settings > Privacy).
+- Bluetooth and local networks answer only contacts, unless you make the device discoverable for a while.
+- Stronger limits on message requests from strangers.
+- Changing the app lock to something weaker asks for the current secret.
+- Group invitations expire after 7 days and can be cancelled.
+- Many hardening fixes across groups, radio, history and backups.

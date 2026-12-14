@@ -1,0 +1,239 @@
+# Carried over from .github/workflows (ci, release, fuzz, pages, proofs).
+# Helper scripts live next to this file; env.sh holds the cargo settings
+# the workflows set in env:. Caches hold only downloaded crates and Gradle
+# files: build directories run to several GB, past the forge's cache limits.
+
+[defaults]
+image = "docker.io/library/rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2"
+# Crates, libwebrtc's prebuilt and apt packages all come over the network.
+network = true
+timeout_minutes = 60
+runner = ["linux"]
+
+# ---- ci.yml ----------------------------------------------------------------
+# Also on version tags, where release.yml ran ci.yml first.
+# Dropped: the iOS job and the macOS/Windows portability builds (no such runners).
+
+[[job]]
+name = "lint"
+on = ["push:master", "pr", "manual", "tag:v*"]
+steps = [
+  ".gneist/linux-deps.sh",
+  "rustup component add rustfmt clippy",
+  ". .gneist/env.sh; cargo fmt --all --check",
+  ". .gneist/env.sh; RUSTFLAGS='-D warnings' cargo clippy --workspace --all-targets --all-features --locked",
+  # --all-features never compiles the code builds without calls run.
+  ". .gneist/env.sh; RUSTFLAGS='-D warnings' cargo clippy -p threnody-ffi -p threnody-desktop --no-default-features --all-targets --locked",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+
+[[job]]
+name = "test"
+on = ["push:master", "pr", "manual", "tag:v*"]
+# Took 38 minutes in a local trial on 4 CPUs.
+timeout_minutes = 90
+steps = [
+  # The base and good GStreamer plugins: the QR scanner test runs a pipeline.
+  ".gneist/linux-deps.sh gstreamer1.0-plugins-base gstreamer1.0-plugins-good",
+  ". .gneist/env.sh; RUSTFLAGS='-D warnings' cargo test --workspace --all-features --locked --no-fail-fast",
+  ". .gneist/env.sh; RUSTFLAGS='-D warnings' cargo test -p threnody-ffi --locked --no-fail-fast",
+  # CLI without Bluetooth (the ble gate still builds).
+  ". .gneist/env.sh; RUSTFLAGS='-D warnings' cargo build -p threnody-cli --no-default-features --locked",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+
+[[job]]
+name = "bindings"
+on = ["push:master", "pr", "manual", "tag:v*"]
+# The image's Python is 3.13, as setup-python gave.
+steps = [". .gneist/env.sh; RUSTFLAGS='-D warnings' crates/threnody-ffi/bindings.sh"]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+
+[[job]]
+name = "android"
+on = ["push:master", "pr", "manual", "tag:v*"]
+image = "ghcr.io/cirruslabs/android-sdk:36@sha256:f9b3ea9ed2b5fc9522adae82c7b4622ab7aa54207ef532c8e615a347dca08f31"
+timeout_minutes = 120
+steps = [
+  ".gneist/android-setup.sh",
+  ".gneist/android-ci.sh build",
+  ".gneist/android-ci.sh nocalls",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db", ".gradle/caches", ".gradle/wrapper"]
+artifacts = [{ path = "dist/threnody-android-debug.apk", keep = "days:7" }]
+
+[[job]]
+name = "audit"
+on = ["push:master", "pr", "manual", "tag:v*"]
+steps = [
+  # A pinned cargo-audit release (GitHub's install-action took the latest).
+  """
+  mkdir -p /tmp/cargo-audit
+  curl -fsSL https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz \
+    | tar -xz --no-same-owner -C /tmp/cargo-audit --strip-components=1
+  . .gneist/env.sh
+  /tmp/cargo-audit/cargo-audit audit
+  """,
+]
+
+# ---- release.yml -----------------------------------------------------------
+# Each job's dist/* is attached to the tag's release, with a .sha256 file
+# per download instead of one SHA256SUMS (jobs don't share files).
+# Not carried over: the manual rebuild of an existing tag, build provenance
+# attestations, and the release title, notes and pre-release flag.
+# Dropped: the macOS and Windows CLI builds and the macOS FFI library.
+
+[[job]]
+name = "version"
+on = ["tag:v*"]
+image = "docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+network = false
+steps = [".gneist/version.sh"]
+
+# Debian 12's glibc (2.36), close to the Ubuntu 22.04 (2.35) GitHub built on,
+# so the binaries run on older systems than Debian 13's would.
+[[job]]
+name = "cli-x86_64-unknown-linux-gnu"
+on = ["tag:v*"]
+needs = ["lint", "test", "bindings", "android", "audit", "version"]
+image = "docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85"
+steps = [
+  ".gneist/release-cli.sh x86_64-unknown-linux-gnu",
+  "cd dist; for f in *; do sha256sum -- \"$f\" > \"$f.sha256\"; done; cat *.sha256",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+artifacts = [{ path = "dist/*", keep = "release" }]
+
+# Cross-compiled: GitHub built this on an arm64 runner.
+[[job]]
+name = "cli-aarch64-unknown-linux-gnu"
+on = ["tag:v*"]
+needs = ["lint", "test", "bindings", "android", "audit", "version"]
+image = "docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85"
+steps = [
+  ".gneist/release-cli.sh aarch64-unknown-linux-gnu",
+  "cd dist; for f in *; do sha256sum -- \"$f\" > \"$f.sha256\"; done; cat *.sha256",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+artifacts = [{ path = "dist/*", keep = "release" }]
+
+[[job]]
+name = "ffi-x86_64-unknown-linux-gnu"
+on = ["tag:v*"]
+needs = ["lint", "test", "bindings", "android", "audit", "version"]
+image = "docker.io/library/rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85"
+steps = [
+  """
+  . .gneist/env.sh
+  cargo build --release --locked -p threnody-ffi
+  name="threnody-ffi-${GNEIST_TAG#v}-x86_64-unknown-linux-gnu"
+  mkdir -p "dist/$name"
+  for lang in python kotlin swift; do
+    cargo run --locked -q -p threnody-ffi --features bindgen --bin uniffi-bindgen -- generate \
+      --library target/release/libthrenody_ffi.so --language "$lang" --no-format \
+      --out-dir "dist/$name/$lang"
+  done
+  cp target/release/libthrenody_ffi.so LICENSE-APACHE LICENSE-MIT "dist/$name/"
+  tar czf "dist/$name.tar.gz" -C dist "$name"
+  rm -rf "dist/$name"
+  """,
+  "cd dist; for f in *; do sha256sum -- \"$f\" > \"$f.sha256\"; done; cat *.sha256",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db"]
+artifacts = [{ path = "dist/*", keep = "release" }]
+
+[[job]]
+name = "android-release"
+on = ["tag:v*"]
+needs = ["lint", "test", "bindings", "android", "audit", "version"]
+image = "ghcr.io/cirruslabs/android-sdk:36@sha256:f9b3ea9ed2b5fc9522adae82c7b4622ab7aa54207ef532c8e615a347dca08f31"
+timeout_minutes = 120
+secrets = ["ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD", "GIPHY_API_KEY"]
+steps = [
+  ".gneist/android-setup.sh",
+  ".gneist/android-release.sh",
+  "cd dist; for f in *; do sha256sum -- \"$f\" > \"$f.sha256\"; done; cat *.sha256",
+]
+cache = [".cargo-home/registry/index", ".cargo-home/registry/cache", ".cargo-home/git/db", ".gradle/caches", ".gradle/wrapper"]
+artifacts = [{ path = "dist/*", keep = "release" }]
+
+# ---- fuzz.yml --------------------------------------------------------------
+# Was weekly (Monday 04:17) and on demand; now on demand only, 300 seconds
+# per target (the workflow's input: edit the second argument to change it).
+
+[[job]]
+name = "fuzz-envelope"
+on = ["manual"]
+steps = [".gneist/fuzz.sh envelope 300"]
+
+[[job]]
+name = "fuzz-handshake_respond"
+on = ["manual"]
+steps = [".gneist/fuzz.sh handshake_respond 300"]
+
+[[job]]
+name = "fuzz-handshake_finish"
+on = ["manual"]
+steps = [".gneist/fuzz.sh handshake_finish 300"]
+
+[[job]]
+name = "fuzz-app_message"
+on = ["manual"]
+steps = [".gneist/fuzz.sh app_message 300"]
+
+[[job]]
+name = "fuzz-credential"
+on = ["manual"]
+steps = [".gneist/fuzz.sh credential 300"]
+
+[[job]]
+name = "fuzz-directory"
+on = ["manual"]
+steps = [".gneist/fuzz.sh directory 300"]
+
+[[job]]
+name = "fuzz-nfc_card"
+on = ["manual"]
+steps = [".gneist/fuzz.sh nfc_card 300"]
+
+[[job]]
+name = "fuzz-media"
+on = ["manual"]
+steps = [".gneist/fuzz.sh media 300"]
+
+[[job]]
+name = "fuzz-transfer"
+on = ["manual"]
+steps = [".gneist/fuzz.sh transfer 300"]
+
+[[job]]
+name = "fuzz-link_preview"
+on = ["manual"]
+steps = [".gneist/fuzz.sh link_preview 300"]
+
+[[job]]
+name = "fuzz-call"
+on = ["manual"]
+steps = [".gneist/fuzz.sh call 300"]
+
+# ---- pages.yml -------------------------------------------------------------
+# Plain HTML and CSS, published as is. (Every push to master now, not only
+# those touching site/.)
+
+[[job]]
+name = "pages"
+on = ["push:master", "manual"]
+image = "docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+network = false
+steps = ["test -f site/index.html"]
+pages = "site"
+
+# ---- proofs.yml ------------------------------------------------------------
+# Was also weekly (Monday 05:41) and limited to changes under proofs/; now
+# on every master push and pull request, and on demand.
+
+[[job]]
+name = "tamarin"
+on = ["push:master", "pr", "manual"]
+timeout_minutes = 120
+steps = [".gneist/proofs.sh"]
