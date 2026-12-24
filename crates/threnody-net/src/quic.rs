@@ -39,7 +39,9 @@ use crate::node::{Event, Node, Route, lock};
 const ALPN: &[u8] = b"threnody/1";
 /// QUIC keepalive, for sessions without cover traffic: NAT mappings for
 /// UDP often expire within 30 s.
-const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Under the 30 s many NATs keep a UDP mapping, but no more often than
+/// that calls for: each one wakes a sleeping phone.
+const KEEPALIVE: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a QUIC dial may take before it counts as failed.
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(8);

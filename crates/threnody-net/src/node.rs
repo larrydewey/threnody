@@ -1283,7 +1283,11 @@ impl Node {
     }
 
     pub fn set_pace_messages(&self, on: bool) {
-        self.shared.pace_messages.store(on, Ordering::Relaxed);
+        if self.shared.pace_messages.swap(on, Ordering::Relaxed) != on {
+            // It decides whether sessions follow a contact's slower cover
+            // (see `Node::link_rate`): they look again.
+            self.shared.constant_rate.send_modify(|_| {});
+        }
     }
 
     /// WireGuard listen port, when tunnels are enabled.
@@ -2624,7 +2628,12 @@ where
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     };
-    let mut beat = node.beat_for(inner);
+    let mut beat = node.beat_for(&peer, inner);
+    // The cover rate or heartbeat may have changed: look again.
+    let mut retune = false;
+    // When our last tick or heartbeat went, on the wall clock (which runs
+    // on while the device sleeps) and the timers' (which may not).
+    let mut beat_sent = (now_ms(), tokio::time::Instant::now());
     let mut heartbeat = make_heartbeat(beat, true);
     let mut discovery_keyed = false;
     let mut prekeys_sent = false;
@@ -2672,12 +2681,61 @@ where
                 && let Some(payload) = early_paths.take()
             {
                 lease = node.on_paths(peer, &payload).or(lease);
+                retune = true;
             }
             if early_chain.is_some()
                 && node.is_accepted(&peer)
                 && let Some(payload) = early_chain.take()
             {
                 node.on_account(peer, &payload);
+            }
+            // Our cover rate changed, or the one the peer asks for did.
+            if std::mem::take(&mut retune) {
+                let new_beat = node.beat_for(&peer, inner);
+                let new_rate = if inner { None } else { node.link_rate(&peer) };
+                let announce = new_beat != beat
+                    && paths_sent
+                    && shared.mutual(&peer)
+                    && node.supports(&peer, FEATURE_PATHS);
+                if ticker.is_some() {
+                    // From one rate to another, or cover traffic
+                    // stopping: nothing goes off the grid. The next
+                    // tick, still at the old rate, carries the new
+                    // `Paths` (if the heartbeat it announces changed),
+                    // and the new rate (or none) goes on from that
+                    // tick. So the moment of the change doesn't show,
+                    // and the peer's lease is renewed before frames
+                    // come less often.
+                    rate_change = Some(RateChange {
+                        period: new_rate,
+                        announce: announce || rate_change.is_some_and(|c| c.announce),
+                    });
+                } else {
+                    // Cover traffic starting: there is no grid to keep. The peer's lease follows the
+                    // heartbeat our `Paths` announced: announce a new
+                    // one at once, before sending less often, or a
+                    // slower rate would outlast the old lease and the
+                    // peer would end the session.
+                    rate_change = None;
+                    if announce {
+                        if chan.can_send() {
+                            if let Some(m) = node.paths_message(&peer, inner, None) {
+                                // Padded if either rate paces the link.
+                                let paced = ticker.is_some() || new_rate.is_some();
+                                write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
+                            }
+                        } else {
+                            paths_sent = false;
+                        }
+                    }
+                    if new_rate != ticker.as_ref().map(tokio::time::Interval::period) {
+                        ticker = make_ticker(new_rate, false);
+                    }
+                }
+                if new_beat != beat {
+                    beat = new_beat;
+                    heartbeat = make_heartbeat(beat, false);
+                }
             }
             // Tell an approved peer how to find us if this session breaks.
             // Over relay and onion circuits too: the endpoints are mutual
@@ -2693,7 +2751,12 @@ where
                 // get its lease and recovery paths across.
                 // Behind `Hello` and our `Approval`, though: the peer only
                 // takes paths from a peer it knows approves it.
-                if let Some(m) = node.paths_message(inner) {
+                let announced = node.beat_for(&peer, inner);
+                if announced != beat {
+                    beat = announced;
+                    heartbeat = make_heartbeat(beat, false);
+                }
+                if let Some(m) = node.paths_message(&peer, inner, None) {
                     let at = pending
                         .iter()
                         .rposition(|m| matches!(m, AppMessage::Hello { .. } | AppMessage::Approval { .. }))
@@ -2881,6 +2944,7 @@ where
                 }
                 _ = heartbeat.tick(), if ticker.is_none() && paths_sent => {
                     // No cover traffic: an empty frame keeps the peer's lease.
+                    beat_sent = (now_ms(), tokio::time::Instant::now());
                     if chan.can_send() && pending.is_empty() {
                         write_frame(&mut wr, &seal_frame(inner, &mut chan, &AppMessage::Cover, false)?).await?;
                     }
@@ -2888,6 +2952,13 @@ where
                 frame = inbox.recv() => {
                     last_rx = tokio::time::Instant::now();
                     heard_ms.store(now_ms(), Ordering::Relaxed);
+                    // A frame woke a sleeping phone, whose timers stood
+                    // still: a beat due by now goes now, while it is awake.
+                    let period = ticker.as_ref().map_or(beat, tokio::time::Interval::period);
+                    let wall = Duration::from_millis(now_ms().saturating_sub(beat_sent.0));
+                    if let Some(left) = after_sleep(period, wall, beat_sent.1.elapsed()) {
+                        ticker.as_mut().unwrap_or(&mut heartbeat).reset_after(left);
+                    }
                     let frame = match frame {
                         Some(Ok(f)) => f,
                         Some(Err(NetError::Closed)) | None => return Ok(()),
@@ -3099,6 +3170,8 @@ where
                         AppMessage::Paths(payload) => {
                             if shared.mutual(&peer) {
                                 lease = node.on_paths(peer, &payload).or(lease);
+                                // It may ask for another cover rate.
+                                retune = true;
                             } else {
                                 early_paths = Some(payload);
                             }
@@ -3226,6 +3299,14 @@ where
                     if out.as_ref().is_some_and(|m| !matches!(m, AppMessage::Cover)) {
                         last_app = tokio::time::Instant::now();
                     }
+                    // Broadcast to every contact: with this session's beat.
+                    let out = match out {
+                        Some(AppMessage::Paths(p)) => {
+                            let now = ticker.as_ref().map(tokio::time::Interval::period);
+                            node.paths_message(&peer, inner, now).or(Some(AppMessage::Paths(p)))
+                        }
+                        out => out,
+                    };
                     match out {
                     // Calls can't hide behind cover traffic (their media
                     // shows anyway), and a call can't wait for ticks.
@@ -3280,54 +3361,10 @@ where
                     }
                 }
                 Ok(()) = rate.changed() => {
-                    let new_beat = node.beat_for(inner);
-                    let new_rate = rate.borrow_and_update().filter(|_| !inner);
-                    let new_period = new_rate.map(|d| d.min(crate::recover::MAX_BEAT));
-                    let announce = new_beat != beat
-                        && paths_sent
-                        && shared.mutual(&peer)
-                        && node.supports(&peer, FEATURE_PATHS);
-                    if ticker.is_some() {
-                        // From one rate to another, or cover traffic
-                        // stopping: nothing goes off the grid. The next
-                        // tick, still at the old rate, carries the new
-                        // `Paths` (if the heartbeat it announces changed),
-                        // and the new rate (or none) goes on from that
-                        // tick. So the moment of the change doesn't show,
-                        // and the peer's lease is renewed before frames
-                        // come less often.
-                        rate_change = Some(RateChange {
-                            period: new_period,
-                            announce: announce || rate_change.is_some_and(|c| c.announce),
-                        });
-                    } else {
-                        // Cover traffic starting: there is no grid to keep. The peer's lease follows the
-                        // heartbeat our `Paths` announced: announce a new
-                        // one at once, before sending less often, or a
-                        // slower rate would outlast the old lease and the
-                        // peer would end the session.
-                        rate_change = None;
-                        if announce {
-                            if chan.can_send() {
-                                if let Some(m) = node.paths_message(inner) {
-                                    // Padded if either rate paces the link.
-                                    let paced = ticker.is_some() || new_rate.is_some();
-                                    write_frame(&mut wr, &seal_frame(inner, &mut chan, &m, paced)?).await?;
-                                }
-                            } else {
-                                paths_sent = false;
-                            }
-                        }
-                        if new_period != ticker.as_ref().map(tokio::time::Interval::period) {
-                            ticker = make_ticker(new_rate, false);
-                        }
-                    }
-                    if new_beat != beat {
-                        beat = new_beat;
-                        heartbeat = make_heartbeat(beat, false);
-                    }
+                    retune = true;
                 }
                 due = tick(&mut ticker) => {
+                    beat_sent = (now_ms(), tokio::time::Instant::now());
                     // A change of rate takes over from this tick (see above);
                     // cover traffic stopping, after it.
                     let change = rate_change.take();
@@ -3340,7 +3377,7 @@ where
                     }
                     let paths = change
                         .filter(|c| c.announce)
-                        .and_then(|_| node.paths_message(inner));
+                        .and_then(|_| node.paths_message(&peer, inner, None));
                     if change.is_some_and(|c| c.announce) && !chan.can_send() {
                         paths_sent = false;
                     }
@@ -3853,6 +3890,22 @@ async fn tick(t: &mut Option<tokio::time::Interval>) -> tokio::time::Instant {
     }
 }
 
+/// How long until a beat every `period` is due, when the device slept since
+/// the last one: `wall` passed on the clock, but only `timers` on ours.
+/// Soon counts as now, as the device may be asleep again by then. `None`
+/// if it didn't sleep: the timer is right.
+fn after_sleep(period: Duration, wall: Duration, timers: Duration) -> Option<Duration> {
+    if wall.checked_sub(timers)? < Duration::from_secs(1) {
+        return None;
+    }
+    let left = period.saturating_sub(wall);
+    Some(if left < period / 4 {
+        Duration::ZERO
+    } else {
+        left
+    })
+}
+
 /// A ticker at `period` whose first tick is a period after `due`, the
 /// instant the last tick was due: a change of rate keeps the grid.
 pub(crate) fn ticker_from(due: tokio::time::Instant, period: Duration) -> tokio::time::Interval {
@@ -3892,6 +3945,23 @@ fn device_name() -> String {
 mod tests {
     use super::*;
     use threnody_core::message::FEATURE_RECEIPTS;
+
+    #[test]
+    fn a_beat_missed_asleep_goes_on_waking() {
+        let s = Duration::from_secs;
+        // Awake: the timer is right, however long ago the last beat was.
+        assert_eq!(after_sleep(s(30), s(25), s(25)), None);
+        // The clock was set back, or runs a little ahead.
+        assert_eq!(after_sleep(s(30), s(0), s(25)), None);
+        assert_eq!(
+            after_sleep(s(30), Duration::from_millis(25_500), s(25)),
+            None
+        );
+        // Asleep: overdue or nearly due goes now, else when it is due.
+        assert_eq!(after_sleep(s(30), s(300), s(2)), Some(s(0)));
+        assert_eq!(after_sleep(s(30), s(29), s(2)), Some(s(0)));
+        assert_eq!(after_sleep(s(30), s(10), s(2)), Some(s(20)));
+    }
 
     fn test_node() -> (tempfile::TempDir, Node) {
         let dir = tempfile::tempdir().unwrap();

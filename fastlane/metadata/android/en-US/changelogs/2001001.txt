@@ -1,0 +1,4 @@
+- Lower battery use with the screen off: contacts now slow their cover traffic to match yours, so they stop waking your phone every 2 seconds. Contacts need 2.1.1 too.
+- Sessions survive the phone's sleep better, so they reconnect less.
+- Contacts who are away for long are redialed less often while the screen is off.
+- Much less background use of mobile data while on Wi-Fi.

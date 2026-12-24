@@ -499,7 +499,23 @@ object Threnody {
     private val redialer: java.util.concurrent.ScheduledExecutorService = Threading.scheduled
     /** Seconds between redial attempts; the last repeats. */
     private val redialDelays = longArrayOf(3, 10, 30, 60, 120, 300)
+    /**
+     * After those, with the screen off: a contact that is away for long
+     * must not cost a round of dialing every 5 minutes all night (it dials
+     * us when it is back, and its address record is still polled).
+     */
+    private val redialDelaysDark = longArrayOf(900, 1800)
     @Volatile private var redialing = false
+    /** The number of the next attempt, while [redialing]. */
+    private var redialAttempt = 0
+    /** Counts the attempts scheduled: only the latest one runs and goes on. */
+    private var redialRun = 0
+
+    private fun redialDelay(n: Int): Long = when {
+        n < redialDelays.size -> redialDelays[n]
+        !Privacy.screenOff -> redialDelays.last()
+        else -> redialDelaysDark[minOf(n - redialDelays.size, redialDelaysDark.size - 1)]
+    }
 
     /**
      * After an approved contact's session ends, redials with backoff until
@@ -511,19 +527,40 @@ object Threnody {
     private fun redialSoon(node: ThrenodyNode) {
         if (redialing) return
         redialing = true
-        fun attempt(n: Int) {
-            redialer.schedule({
-                val missing = node.contacts().any { it.mutuallyApproved && !it.connected }
-                if (!missing) {
-                    redialing = false
-                    return@schedule
-                }
+        redialAfter(node, 0)
+    }
+
+    @Synchronized
+    private fun redialAfter(node: ThrenodyNode, n: Int) {
+        redialAttempt = n
+        val run = ++redialRun
+        redialer.schedule({
+            if (!isLatestRedial(run)) return@schedule
+            val missing = node.contacts().any { it.mutuallyApproved && !it.connected }
+            if (missing) {
                 say("* redialing approved contacts")
                 node.reconnect()
-                attempt(n + 1)
-            }, redialDelays[minOf(n, redialDelays.size - 1)], TimeUnit.SECONDS)
-        }
-        attempt(0)
+            }
+            redialed(node, n, run, missing)
+        }, redialDelay(n), TimeUnit.SECONDS)
+    }
+
+    @Synchronized
+    private fun isLatestRedial(run: Int) = run == redialRun
+
+    /** Attempt [n] is done: the next one, or the end if nobody was [missing]. */
+    @Synchronized
+    private fun redialed(node: ThrenodyNode, n: Int, run: Int, missing: Boolean) {
+        if (run != redialRun) return
+        if (missing) redialAfter(node, n + 1) else redialing = false
+    }
+
+    /** The screen came on: an attempt put off for longer ([redialDelaysDark]) goes soon. */
+    @Synchronized
+    private fun redialScreenOn() {
+        val node = instance ?: return
+        if (!redialing || redialAttempt < redialDelays.size) return
+        redialAfter(node, 0)
     }
 
     /** The default network is Wi-Fi (else mobile data, or none). */
@@ -788,6 +825,7 @@ object Threnody {
             screenFollow.screen(off)
             applyPrivacy(ctx)
             Bluetooth.screen(off)
+            if (!off) redialScreenOn()
             say("* screen ${if (off) "off" else "on"}: cover traffic every ${coverMs(ctx, null) ?: "—"} ms")
         }
         apply(pm?.isInteractive == false)

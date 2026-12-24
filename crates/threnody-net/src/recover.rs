@@ -52,6 +52,9 @@ pub(crate) const HEARTBEAT: Duration = Duration::from_secs(10);
 /// The longest heartbeat a peer may announce: cover traffic slower than
 /// this still sends a frame this often.
 pub(crate) const MAX_BEAT: Duration = Duration::from_secs(120);
+/// A contact's own cover interval slows ours to it to this at most, so
+/// none can stop our cover traffic by asking for a very slow one.
+pub(crate) const MAX_FOLLOW: Duration = Duration::from_secs(30);
 /// Missed heartbeats before a session counts as lost. QUIC and TCP
 /// retransmit, so a frame arrives late rather than not at all.
 const LEASE_BEATS: u32 = 2;
@@ -72,7 +75,8 @@ const HOLE_KEEPALIVE: Duration = Duration::from_secs(20);
 const STANDBY_WAIT: Duration = Duration::from_secs(4);
 /// How often the standby socket learns its outside address again, warm
 /// or not: what contacts are told of it never follows the warm policy.
-const STANDBY_RELEARN: Duration = Duration::from_secs(5 * 60);
+/// Each time wakes the mobile radio, all day long, so it is rare.
+const STANDBY_RELEARN: Duration = Duration::from_secs(30 * 60);
 /// A contact's `Paths` wakes the keepalive round at most this often: a
 /// contact sending one after another can't keep our radio busy.
 const PATHS_KICK_GAP: Duration = Duration::from_secs(10);
@@ -280,24 +284,38 @@ impl Node {
         self.emit(Event::ReachNote { note });
     }
 
-    /// Our heartbeat: the cover-traffic interval, else [`HEARTBEAT`]; at
-    /// most [`MAX_BEAT`]. Sessions send at least this often, and the
-    /// `Paths` we send say so.
-    pub(crate) fn beat(&self) -> Duration {
-        self.constant_rate().unwrap_or(HEARTBEAT).min(MAX_BEAT)
+    /// The cover interval on a link to `peer` (`None`: cover off): ours,
+    /// or the peer's own if that is slower (at most [`MAX_FOLLOW`]). Every
+    /// frame we send wakes a sleeping phone, so a phone that slowed its
+    /// cover to save battery gains little unless we slow down too. Not
+    /// while our messages wait for ticks ("hide when I send"), which would
+    /// hold them up, nor for an anonymous identity, whose rate follows
+    /// nobody's.
+    pub(crate) fn link_rate(&self, peer: &PublicIdentity) -> Option<Duration> {
+        let own = self.constant_rate()?.min(MAX_BEAT);
+        if self.is_persona() || self.pace_messages() || !self.shared.mutual(peer) {
+            return Some(own);
+        }
+        let theirs = lock(&self.rec().peers)
+            .get(peer)
+            .and_then(|p| p.theirs.cover_ms)
+            .map_or(Duration::ZERO, Duration::from_millis);
+        Some(own.max(theirs.min(MAX_FOLLOW)))
     }
 
-    /// Our heartbeat in a session inside a relay or onion circuit
-    /// (`inner`), else on a link.
-    pub(crate) fn beat_for(&self, inner: bool) -> Duration {
+    /// Our heartbeat in a session with `peer`: on a link the cover
+    /// interval there, else [`HEARTBEAT`]; slower inside a relay or onion
+    /// circuit (`inner`). Sessions send at least this often, and the
+    /// `Paths` we send say so.
+    pub(crate) fn beat_for(&self, peer: &PublicIdentity, inner: bool) -> Duration {
         if inner {
             inner_beat_for(self.constant_rate())
         } else {
-            self.beat()
+            self.link_rate(peer).unwrap_or(HEARTBEAT)
         }
     }
 
-    fn our_paths(&self, inner: bool) -> Paths {
+    fn our_paths(&self, beat: Duration) -> Paths {
         let main = lock(&self.rdv().inner).candidates.clone();
         // Whether the standby is kept warm stays ours: contacts see its
         // candidates whenever there is one, so nothing they get follows
@@ -309,18 +327,31 @@ impl Node {
         Paths {
             main,
             standby,
-            beat_ms: self.beat_for(inner).as_millis() as u64,
+            beat_ms: beat.as_millis() as u64,
+            // Our own, never one we follow: two sides each following the
+            // other would never speed up again.
+            cover_ms: self
+                .constant_rate()
+                .map(|r| r.min(MAX_BEAT).as_millis() as u64),
         }
     }
 
-    /// The `Paths` message for a peer, when rendezvous is on: for a
+    /// The `Paths` message for `peer`, when rendezvous is on: for a
     /// session inside a relay or onion circuit when `inner`, which beats
-    /// more slowly.
-    pub(crate) fn paths_message(&self, inner: bool) -> Option<AppMessage> {
+    /// more slowly. `now` is the cover interval the session still runs at:
+    /// the heartbeat announced is never shorter, or the peer would end the
+    /// session before a faster rate starts.
+    pub(crate) fn paths_message(
+        &self,
+        peer: &PublicIdentity,
+        inner: bool,
+        now: Option<Duration>,
+    ) -> Option<AppMessage> {
         if !self.reach_enabled() {
             return None;
         }
-        self.our_paths(inner).encode().ok().map(AppMessage::Paths)
+        let beat = self.beat_for(peer, inner).max(now.unwrap_or_default());
+        self.our_paths(beat).encode().ok().map(AppMessage::Paths)
     }
 
     /// Tells every approved peer on a direct session our current paths.
@@ -328,7 +359,7 @@ impl Node {
         for s in self.sessions() {
             if self.supports(&s.peer, FEATURE_PATHS)
                 && self.shared.mutual(&s.peer)
-                && let Some(msg) = self.paths_message(s.via.is_some())
+                && let Some(msg) = self.paths_message(&s.peer, s.via.is_some(), None)
             {
                 let _ = self.send(&s.peer, msg);
             }
@@ -1114,6 +1145,7 @@ mod tests {
                     at("203.0.113.9:40000"),
                 ],
                 beat_ms: 2000,
+                cover_ms: None,
             },
             ..PeerPaths::default()
         };
@@ -1272,6 +1304,7 @@ mod tests {
                 }],
                 standby: vec![],
                 beat_ms: 2000,
+                cover_ms: None,
             }
             .encode()
             .unwrap()
@@ -1308,6 +1341,7 @@ mod tests {
                     }],
                     standby: vec![],
                     beat_ms: 2000,
+                    cover_ms: None,
                 },
                 remote: None,
             },
@@ -1428,6 +1462,59 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let n = sent_in(&sent, at, Duration::from_secs(5));
         assert_eq!(n, 0, "{n} frame(s) sent at once on an unchanged rate");
+    }
+
+    // A phone that slows its cover with the screen off is woken by every
+    // frame a contact sends it: the contact must slow down too, keep the
+    // session, and speed up again when the phone does.
+    #[tokio::test(start_paused = true)]
+    async fn a_contact_follows_a_phones_slower_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let secs = Duration::from_secs;
+        // `sent` records what `a`, the contact, sends the phone.
+        let (a, phone, sent, mut arx, _prx) = tapped_session(&dir, Some(secs(2)), false).await;
+        let per_5_min = async || {
+            tokio::time::sleep(secs(65)).await;
+            let from = tokio::time::Instant::now();
+            tokio::time::sleep(secs(300)).await;
+            sent_in(&sent, from, secs(300))
+        };
+        let on = per_5_min().await;
+        assert!(on >= 145, "{on} frames in 5 minutes at 2 s");
+        phone.set_constant_rate(Some(secs(30)));
+        let off = per_5_min().await;
+        assert!(
+            (9..=12).contains(&off),
+            "{off} frames in 5 minutes with the screen off"
+        );
+        // Paths to every contact (new addresses) keep the slower beat.
+        a.broadcast_paths();
+        let off = per_5_min().await;
+        assert!((9..=12).contains(&off), "{off} frames after a broadcast");
+        // A contact that hides when it sends keeps its own rate.
+        a.set_pace_messages(true);
+        let paced = per_5_min().await;
+        assert!(paced >= 145, "{paced} frames in 5 minutes, paced");
+        a.set_pace_messages(false);
+        assert!(per_5_min().await <= 12);
+        // Asking for an even slower rate gets no less than MAX_FOLLOW.
+        phone.set_constant_rate(Some(secs(120)));
+        let slowest = per_5_min().await;
+        assert!(slowest >= 9, "{slowest} frames in 5 minutes at most");
+        // The screen comes on; a broadcast before the next slow tick
+        // mustn't promise a beat the session doesn't keep yet.
+        phone.set_constant_rate(Some(secs(2)));
+        phone.broadcast_paths();
+        tokio::time::sleep(secs(125)).await;
+        let on = per_5_min().await;
+        assert!(on >= 145, "{on} frames in 5 minutes, back at 2 s");
+        assert!(a.connected(&phone.identity()) && phone.connected(&a.identity()));
+        while let Ok(e) = arx.try_recv() {
+            assert!(
+                !matches!(e, Event::Disconnected { .. }),
+                "the session ended: {e:?}"
+            );
+        }
     }
 
     // The same on a direct link with cover traffic: an unchanged rate

@@ -280,29 +280,35 @@ fn decode_list(d: &mut Decoder<'_>) -> Result<Vec<Candidate>> {
 /// recovery):
 ///
 /// ```text
-/// Paths = { 0: [* candidate], 1: [* candidate], 2: beat_ms uint }
+/// Paths = { 0: [* candidate], 1: [* candidate], 2: beat_ms uint, ? 3: cover_ms uint }
 /// ```
 ///
 /// `main` are our current addresses; `standby` the addresses of a second
 /// network we keep a path open on (mobile data while on Wi-Fi), empty when
 /// none is warm; `beat_ms` the longest gap between our frames, so the peer
-/// knows when silence means we are gone.
+/// knows when silence means we are gone; `cover_ms` our own cover-traffic
+/// interval, absent with cover off: the peer needn't send us cover more
+/// often, as each frame wakes a sleeping phone. Older versions skip it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paths {
     pub main: Vec<Candidate>,
     pub standby: Vec<Candidate>,
     pub beat_ms: u64,
+    pub cover_ms: Option<u64>,
 }
 
 impl Paths {
     pub fn encode(&self) -> Result<Vec<u8>> {
         cbor::to_vec(PADDED_LEN, |e| {
-            e.map_len(3)?;
+            e.map_len(3 + usize::from(self.cover_ms.is_some()))?;
             e.u8(0)?;
             encode_list(e, &self.main)?;
             e.u8(1)?;
             encode_list(e, &self.standby)?;
             e.u8(2)?.uint(self.beat_ms)?;
+            if let Some(ms) = self.cover_ms {
+                e.u8(3)?.uint(ms)?;
+            }
             Ok(())
         })
     }
@@ -315,6 +321,7 @@ impl Paths {
                 0 => p.main = decode_list(d)?,
                 1 => p.standby = decode_list(d)?,
                 2 => p.beat_ms = d.u64()?,
+                3 => p.cover_ms = Some(d.u64()?),
                 _ => return Ok(false),
             }
             Ok(true)
@@ -570,6 +577,7 @@ mod tests {
             main: sample().list,
             standby: vec![sample().list[0]],
             beat_ms: 10_000,
+            cover_ms: Some(30_000),
         };
         assert_eq!(Paths::decode(&p.encode().unwrap()).unwrap(), p);
         assert_eq!(

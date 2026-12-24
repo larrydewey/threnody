@@ -1079,7 +1079,7 @@ class MainActivity : Activity() {
                 else "An observer can see when messages are sent"
             }) { Privacy.setCoverTraffic(ctx, it) }
             toggle("Save battery with the screen off", { Privacy.slowCoverScreenOff(ctx) }, {
-                if (it) "Cover traffic slows to one beat every 30 s while the screen is off, so the phone can sleep. " +
+                if (it) "Cover traffic slows to one beat every 30 s while the screen is off, both ways with contacts on 2.1.1 or later, so the phone can sleep. " +
                     "An observer can tell when your screen is off. Not while you have an anonymous identity: " +
                     "then cover traffic keeps its full rate, which uses more battery, so the two can't be tied together"
                 else "Cover traffic keeps its full rate with the screen off: it hides more, but uses much more battery"
