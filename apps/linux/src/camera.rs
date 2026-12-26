@@ -83,6 +83,62 @@ pub fn source(which: usize) -> Result<gst::Element, String> {
     }
 }
 
+/// How a camera takes its largest pictures: the caps to ask it for, and
+/// whether they arrive as JPEG (webcams send large pictures only so).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StillMode {
+    pub caps: gst::Caps,
+    pub jpeg: bool,
+}
+
+/// The mode with the most pixels, at most `max_side` a side, that still
+/// makes a usable preview (10 frames a second); `jpeg`: whether JPEG can
+/// be decoded here. None leaves the choice to GStreamer.
+fn still_mode(caps: &gst::Caps, max_side: i32, jpeg: bool) -> Option<StillMode> {
+    let fast = |st: &gst::StructureRef| {
+        let ok = |f: gst::Fraction| f.numer() >= 10 * f.denom();
+        if let Ok(f) = st.get::<gst::Fraction>("framerate") {
+            ok(f)
+        } else if let Ok(l) = st.get::<gst::List>("framerate") {
+            l.iter().any(|v| v.get::<gst::Fraction>().is_ok_and(ok))
+        } else {
+            true
+        }
+    };
+    caps.iter()
+        .filter_map(|st| {
+            let is_jpeg = st.name() == "image/jpeg";
+            let raw = st.name() == "video/x-raw" && st.has_field("format") && !greyscale(st);
+            let (w, h) = (st.get::<i32>("width").ok()?, st.get::<i32>("height").ok()?);
+            let usable = (raw || (is_jpeg && jpeg)) && w.max(h) <= max_side && fast(st);
+            // As large either way: uncompressed is the better picture.
+            usable.then_some((i64::from(w) * i64::from(h), !is_jpeg, w, h))
+        })
+        .max()
+        .map(|(_, raw, w, h)| StillMode {
+            caps: gst::Caps::builder(if raw { "video/x-raw" } else { "image/jpeg" })
+                .field("width", w)
+                .field("height", h)
+                .build(),
+            jpeg: !raw,
+        })
+}
+
+/// A source for camera number `which` as [`source`] gives, and how to
+/// take photos with it.
+pub fn still_source(
+    which: usize,
+    max_side: i32,
+) -> Result<(gst::Element, Option<StillMode>), String> {
+    gst::init().map_err(|e| e.to_string())?;
+    let jpeg = gst::ElementFactory::find("jpegdec").is_some();
+    let mode = cameras()
+        .get(which)
+        .and_then(|d| d.caps())
+        .and_then(|c| still_mode(&c, max_side, jpeg));
+    Ok((source(which)?, mode))
+}
+
 impl Camera {
     /// Starts camera number `which` (of [`count`]; the default camera
     /// when there's no such one). `send` gets I420 frames for the call,
@@ -148,6 +204,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn photos_use_the_largest_mode_that_keeps_up() {
+        gst::init().unwrap();
+        let mode = |caps: &str, jpeg| {
+            use std::str::FromStr;
+            still_mode(&gst::Caps::from_str(caps).unwrap(), 4096, jpeg)
+        };
+        let size = |m: Option<StillMode>| {
+            m.map(|m| {
+                let s = m.caps.structure(0).unwrap().to_owned();
+                (
+                    s.get::<i32>("width").unwrap(),
+                    s.get::<i32>("height").unwrap(),
+                    m.jpeg,
+                )
+            })
+        };
+        let webcam = "image/jpeg,width=2592,height=1944,framerate=30/1; \
+                      image/jpeg,width=1280,height=720,framerate=30/1; \
+                      video/x-raw,format=YUY2,width=2592,height=1944,framerate=2/1; \
+                      video/x-raw,format=YUY2,width=640,height=480,framerate={30/1,15/1}";
+        assert_eq!(size(mode(webcam, true)), Some((2592, 1944, true)));
+        assert_eq!(size(mode(webcam, false)), Some((640, 480, false)));
+        // An infrared sensor, or one too large: left to GStreamer.
+        assert_eq!(
+            mode("video/x-raw,format=GRAY8,width=640,height=360", true),
+            None
+        );
+        assert_eq!(mode("image/jpeg,width=8000,height=6000", true), None);
+    }
 
     /// Opens this machine's camera for two seconds and counts the frames;
     /// none are kept. Run by hand: `cargo test -p threnody-desktop --

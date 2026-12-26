@@ -13,7 +13,7 @@ use threnody_ffi::{
 
 use crate::core::{self, ChatRef, Conversation, Core, Node, Target};
 use crate::ui::{self, bg};
-use crate::viewer::{self, MAX_SIDE, Thumbs};
+use crate::viewer::{self, Delete, MAX_SIDE, Thumbs};
 use crate::window::App;
 use crate::{clip, editor, gifs, schedule, settings};
 
@@ -1936,7 +1936,7 @@ impl ChatView {
             b.connect_clicked(move |_| {
                 p.popdown();
                 if let Some(t) = weak.upgrade() {
-                    t.delete(std::slice::from_ref(&entry), false, false);
+                    t.delete(std::slice::from_ref(&entry), Delete::ForMe);
                 }
             });
             pop.set_child(Some(&b));
@@ -2177,7 +2177,7 @@ impl ChatView {
                 });
                 return b.upcast();
             }
-            return self.clip_view(c, p);
+            return self.clip_view(e, c, p);
         }
         if core::is_image(&f.name) && path.is_some() {
             let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2234,10 +2234,15 @@ impl ChatView {
             row.set_tooltip_text(Some("Open"));
             let open = gtk::GestureClick::new();
             open.set_button(gdk::BUTTON_PRIMARY);
-            let (weak, p2) = (self.weak_self.clone(), p.clone());
+            let (weak, p2, e) = (self.weak_self.clone(), p.clone(), e.clone());
             open.connect_released(move |_, _, _, _| {
                 if let Some(t) = weak.upgrade() {
-                    t.open_file(&p2);
+                    // A video plays here, not in another application.
+                    if viewer::Photo::of(&e).is_some() {
+                        t.view_photo(&e);
+                    } else {
+                        t.open_file(&p2);
+                    }
                 }
             });
             row.add_controller(open);
@@ -2315,10 +2320,10 @@ impl ChatView {
             return l.upcast();
         };
         let open = {
-            let (weak, e, f, p) = (self.weak_self.clone(), e.clone(), f.clone(), p.clone());
+            let (weak, e) = (self.weak_self.clone(), e.clone());
             move || {
                 if let Some(t) = weak.upgrade() {
-                    t.view_photo(&e, &f, &p);
+                    t.view_photo(&e);
                 }
             }
         };
@@ -2356,25 +2361,77 @@ impl ChatView {
         pic.upcast()
     }
 
-    /// Opens a photo in the viewer; an edited copy is offered for sending
-    /// here, sensitive if the photo was.
-    fn view_photo(&self, e: &HistoryEntry, f: &threnody_ffi::FileInfo, path: &std::path::Path) {
-        let Some(app) = self.app.upgrade() else {
+    /// Opens a message's photo in the viewer, which goes on to the chat's
+    /// others; an edited copy is offered for sending here, sensitive if
+    /// the photo was.
+    fn view_photo(&self, e: &HistoryEntry) {
+        let (Some(app), Some(photo)) = (self.app.upgrade(), viewer::Photo::of(e)) else {
             return;
         };
         let weak = self.weak_self.clone();
-        let send: viewer::SendEdited = Rc::new(move |draft, sensitive| {
+        let send_edited: viewer::SendEdited = Rc::new(move |draft, sensitive| {
             if let Some(t) = weak.upgrade() {
                 t.confirm_files(vec![draft], String::new(), sensitive);
             }
         });
-        let photo = viewer::Photo {
-            path: path.to_owned(),
-            name: f.name.clone(),
-            caption: e.text.clone(),
-            sensitive: f.sensitive,
+        let (forward, may, delete) = (
+            self.weak_self.clone(),
+            self.weak_self.clone(),
+            self.weak_self.clone(),
+        );
+        let chat = viewer::Chat {
+            send_edited,
+            forward: Box::new(move |e| {
+                if let Some(t) = forward.upgrade() {
+                    t.forward(std::slice::from_ref(e));
+                }
+            }),
+            for_everyone: Box::new(move |e| {
+                may.upgrade()
+                    .is_some_and(|t| t.can_delete_for_everyone(std::slice::from_ref(e)))
+            }),
+            delete: Box::new(move |e, how, done| {
+                let Some(t) = delete.upgrade() else { return };
+                let Some(node) = t.node() else { return };
+                let (dest, entries, weak) = (t.dest(), vec![e.clone()], delete.clone());
+                bg(
+                    move || delete_entries(&node, &dest, &entries, how).map_err(|e| e.to_string()),
+                    move |r| {
+                        done(r);
+                        if let Some(app) = weak.upgrade().and_then(|t| t.app.upgrade()) {
+                            app.refresh();
+                        }
+                        if let Some(t) = weak.upgrade() {
+                            t.reload();
+                        }
+                    },
+                );
+            }),
         };
-        viewer::show(&app, self.persona(), photo, Some(send));
+        let shown = Rc::downgrade(&viewer::show(&app, self.persona(), photo, chat));
+        let Some(node) = self.node() else { return };
+        let dest = self.dest();
+        bg(
+            move || {
+                let photos: Vec<(viewer::Photo, HistoryEntry)> =
+                    history(&node, &dest, MEDIA_HISTORY)
+                        .into_iter()
+                        .filter_map(|e| Some((viewer::Photo::of(&e)?, e)))
+                        .collect();
+                let mut names = std::collections::HashMap::new();
+                for (p, _) in &photos {
+                    if !names.contains_key(&p.device) {
+                        names.insert(p.device.clone(), core::Core::name_of(&node, &p.device));
+                    }
+                }
+                (photos, names)
+            },
+            move |(photos, names)| {
+                if let Some(v) = shown.upgrade() {
+                    v.set_photos(photos, names);
+                }
+            },
+        );
     }
 
     /// A file whose contents another of our devices may have: what it is,
@@ -2636,7 +2693,7 @@ impl ChatView {
     }
 
     /// A voice or video message that plays in the chat.
-    fn clip_view(&self, c: Clip, path: &std::path::Path) -> gtk::Widget {
+    fn clip_view(&self, e: &HistoryEntry, c: Clip, path: &std::path::Path) -> gtk::Widget {
         // A decrypted copy deleted on lock is made again.
         let wiped = self
             .players
@@ -2650,7 +2707,7 @@ impl ChatView {
             .players
             .borrow_mut()
             .entry(path.to_owned())
-            .or_insert_with(|| player_for(path))
+            .or_insert_with(|| viewer::player_for(path))
             .clone();
         if c.video {
             let v = gtk::Video::new();
@@ -2658,7 +2715,26 @@ impl ChatView {
             v.set_autoplay(false);
             v.set_size_request(320, 240);
             v.add_css_class("photo");
-            return v.upcast();
+            // Its own controls play it here; the viewer has room for it.
+            let larger = gtk::Button::from_icon_name("view-fullscreen-symbolic");
+            larger.set_tooltip_text(Some("Open"));
+            larger.add_css_class("osd");
+            larger.add_css_class("circular");
+            larger.set_halign(gtk::Align::End);
+            larger.set_valign(gtk::Align::Start);
+            larger.set_margin_top(6);
+            larger.set_margin_end(6);
+            let (weak, e) = (self.weak_self.clone(), e.clone());
+            larger.connect_clicked(move |_| {
+                media.pause();
+                if let Some(t) = weak.upgrade() {
+                    t.view_photo(&e);
+                }
+            });
+            let over = gtk::Overlay::new();
+            over.set_child(Some(&v));
+            over.add_overlay(&larger);
+            return over.upcast();
         }
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("voice-message");
@@ -2865,16 +2941,7 @@ impl ChatView {
         let Some(why) = warn else {
             return save();
         };
-        ui::confirm(
-            &app.window,
-            "Save a copy?",
-            &format!(
-                "{why} The copy stays after the message is gone, and other applications can read it."
-            ),
-            "Save a copy…",
-            false,
-            save,
-        );
+        viewer::confirm_copy(&app, why, save);
     }
 
     /// A message's menu. For an album (`run`: its photos), reply, react
@@ -3055,25 +3122,21 @@ impl ChatView {
             "Delete for me",
             Box::new(move || {
                 if let Some(t) = weak.upgrade() {
-                    t.delete(&entries, false, false);
+                    t.delete(&entries, Delete::ForMe);
                 }
             }),
         );
-        if run
-            .iter()
-            .all(|e| e.outgoing && e.id != 0 && e.notice.is_none())
-            && !group
-        {
-            for (label, no_trace) in [
-                ("Delete for everyone", false),
-                ("Delete without a trace", true),
+        if self.can_delete_for_everyone(run) {
+            for (label, how) in [
+                ("Delete for everyone", Delete::ForEveryone),
+                ("Delete without a trace", Delete::WithoutTrace),
             ] {
                 let (weak, entries) = (self.weak_self.clone(), run.to_vec());
                 item(
                     label,
                     Box::new(move || {
                         if let Some(t) = weak.upgrade() {
-                            t.delete(&entries, true, no_trace);
+                            t.delete(&entries, how);
                         }
                     }),
                 );
@@ -3590,51 +3653,35 @@ impl ChatView {
     /// Deletes messages: one, or every photo of an album. With `everyone`,
     /// for the other side too (a placeholder stays); with `no_trace` as
     /// well, none stays, except for someone who had already seen it.
-    fn delete(self: &Rc<Self>, entries: &[HistoryEntry], everyone: bool, no_trace: bool) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-        let (group, device, entries) = (self.group(), self.device(), entries.to_vec());
-        let note = self.is_note();
-        let ok = everyone.then(|| {
-            if no_trace {
+    fn delete(self: &Rc<Self>, entries: &[HistoryEntry], how: Delete) {
+        let (dest, entries) = (self.dest(), entries.to_vec());
+        let ok = match how {
+            Delete::ForMe => None,
+            Delete::ForEveryone => Some(
+                "Deleted. They see \u{201c}This message was deleted\u{201d} in its place."
+                    .to_owned(),
+            ),
+            Delete::WithoutTrace => Some(
                 "Deleted without a trace where it hadn't been seen yet. Anyone who saw it sees \
                  \u{201c}This message was deleted\u{201d}."
-                    .to_owned()
-            } else {
-                "Deleted. They see \u{201c}This message was deleted\u{201d} in its place."
-                    .to_owned()
-            }
-        });
-        app.run(
-            self.persona(),
+                    .to_owned(),
+            ),
+        };
+        self.run(
             "delete",
-            move |n| {
-                // With a chat's message ids, all in one go.
-                if !note && group.is_none() && entries.iter().all(|e| e.id != 0) {
-                    let ids = entries.iter().map(|e| e.id).collect();
-                    return n
-                        .delete_messages(device, ids, everyone, no_trace)
-                        .map(|_| ());
-                }
-                for e in entries {
-                    match &group {
-                        _ if note => n.delete_note(e.at_ms, e.device).map(|_| ()),
-                        Some(g) => n
-                            .delete_group_entry(g.clone(), e.at_ms, e.device)
-                            .map(|_| ()),
-                        None if e.id != 0 => n
-                            .delete_messages(device.clone(), vec![e.id], everyone, no_trace)
-                            .map(|_| ()),
-                        None => n
-                            .delete_entry(device.clone(), e.at_ms, e.device)
-                            .map(|_| ()),
-                    }?;
-                }
-                Ok(())
-            },
+            move |n| delete_entries(n, &dest, &entries, how),
             ok,
         );
+    }
+
+    /// Whether these are our own messages to a contact, which can be
+    /// deleted for them too.
+    fn can_delete_for_everyone(&self, entries: &[HistoryEntry]) -> bool {
+        self.group().is_none()
+            && !self.is_note()
+            && entries
+                .iter()
+                .all(|e| e.outgoing && e.id != 0 && e.notice.is_none())
     }
 
     // ----- Search -----
@@ -4223,6 +4270,12 @@ impl ChatView {
                 "tile-violet",
                 Self::pick_files,
             ),
+            (
+                "Camera",
+                "camera-photo-symbolic",
+                "tile-pink",
+                Self::take_photo,
+            ),
             ("GIF", "", "tile-teal", |t| t.gifs()),
             (
                 "Contact",
@@ -4483,6 +4536,19 @@ impl ChatView {
                 .collect();
             if !paths.is_empty() {
                 t.confirm_files(paths, String::new(), false);
+            }
+        });
+    }
+
+    /// *Camera*: takes a photo, then asks as for a picked one.
+    fn take_photo(self: &Rc<Self>) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let weak = self.weak_self.clone();
+        crate::photo::open(&app, self.persona(), move |draft| {
+            if let Some(t) = weak.upgrade() {
+                t.confirm_files(vec![draft], String::new(), false);
             }
         });
     }
@@ -5681,16 +5747,10 @@ impl ChatView {
     /// newest first, from its last [`MEDIA_HISTORY`] messages.
     fn media(self: &Rc<Self>) {
         let Some(node) = self.node() else { return };
-        let (group, device, note) = (self.group(), self.device(), self.is_note());
+        let dest = self.dest();
         let weak = self.weak_self.clone();
         bg(
-            move || match &group {
-                _ if note => node.note_history(MEDIA_HISTORY).unwrap_or_default(),
-                Some(g) => node
-                    .group_history(g.clone(), MEDIA_HISTORY)
-                    .unwrap_or_default(),
-                None => node.history(device, MEDIA_HISTORY).unwrap_or_default(),
-            },
+            move || history(&node, &dest, MEDIA_HISTORY),
             move |entries| {
                 if let Some(t) = weak.upgrade() {
                     t.show_media(Rc::new(entries));
@@ -5758,10 +5818,14 @@ impl ChatView {
                     .filter(|p| p.exists())
                 {
                     Some(p) => {
-                        let weak = self.weak_self.clone();
+                        let (weak, e) = (self.weak_self.clone(), e.clone());
                         row.connect_activated(move |_| {
                             if let Some(t) = weak.upgrade() {
-                                t.open_file(&p);
+                                if viewer::Photo::of(&e).is_some() {
+                                    t.view_photo(&e);
+                                } else {
+                                    t.open_file(&p);
+                                }
                             }
                         });
                     }
@@ -5936,16 +6000,8 @@ impl ChatView {
             let Some(entry) = order.get(pos as usize).and_then(|&i| e.get(i)) else {
                 return;
             };
-            let Some(f) = &entry.file else { return };
-            if let Some(p) = f
-                .location
-                .as_ref()
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.exists())
-            {
-                // Sensitive ones too: uncovered only in the viewer.
-                t.view_photo(entry, f, &p);
-            }
+            // Sensitive ones too: uncovered only in the viewer.
+            t.view_photo(entry);
         });
         gtk::ScrolledWindow::builder()
             .child(&grid)
@@ -5953,6 +6009,47 @@ impl ChatView {
             .vexpand(true)
             .build()
     }
+}
+
+/// Deletes messages of the chat `dest`.
+fn delete_entries(
+    n: &Node,
+    dest: &Dest,
+    entries: &[HistoryEntry],
+    how: Delete,
+) -> Result<(), threnody_ffi::ThrenodyError> {
+    let (everyone, no_trace) = (how != Delete::ForMe, how == Delete::WithoutTrace);
+    // With a contact's message ids, all in one go.
+    if let Dest::Contact(d) = dest
+        && entries.iter().all(|e| e.id != 0)
+    {
+        let ids = entries.iter().map(|e| e.id).collect();
+        return n
+            .delete_messages(d.clone(), ids, everyone, no_trace)
+            .map(|_| ());
+    }
+    for e in entries {
+        let (at, device) = (e.at_ms, e.device.clone());
+        match dest {
+            Dest::Note => n.delete_note(at, device)?,
+            Dest::Group(g) => n.delete_group_entry(g.clone(), at, device)?,
+            Dest::Contact(d) if e.id != 0 => {
+                n.delete_messages(d.clone(), vec![e.id], everyone, no_trace)?
+            }
+            Dest::Contact(d) => n.delete_entry(d.clone(), at, device)?,
+        };
+    }
+    Ok(())
+}
+
+/// A chat's last `limit` messages, oldest first; none if they can't be read.
+fn history(node: &Node, dest: &Dest, limit: u32) -> Vec<HistoryEntry> {
+    match dest {
+        Dest::Note => node.note_history(limit),
+        Dest::Group(g) => node.group_history(g.clone(), limit),
+        Dest::Contact(d) => node.history(d.clone(), limit),
+    }
+    .unwrap_or_default()
 }
 
 /// A chat's photos, files and links, as indices into its entries, the
@@ -6089,26 +6186,6 @@ fn prepare(
         .map_err(|_| unreadable())?;
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
     Ok((format!("{stem}.jpg"), jpeg, true))
-}
-
-/// A player for the voice or video message at `path`. A sealed one plays
-/// from a decrypted copy in the scratch directory (`core::plain_path`),
-/// made off the main thread: GTK's GStreamer backend plays files.
-fn player_for(path: &std::path::Path) -> gtk::MediaFile {
-    if !core::is_sealed(path) {
-        return gtk::MediaFile::for_filename(path);
-    }
-    let media = gtk::MediaFile::new();
-    let (weak, p) = (media.downgrade(), path.to_owned());
-    bg(
-        move || core::plain_path(&p),
-        move |r| {
-            if let (Some(m), Ok(plain)) = (weak.upgrade(), r) {
-                m.set_filename(Some(&plain));
-            }
-        },
-    );
-    media
 }
 
 /// What a file whose contents another of our devices may have says.

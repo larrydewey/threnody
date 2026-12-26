@@ -21,6 +21,7 @@ mod lists;
 mod lock;
 #[cfg(feature = "nfc")]
 mod nfc;
+mod photo;
 mod ringback;
 mod scan;
 mod schedule;
