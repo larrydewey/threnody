@@ -223,12 +223,17 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           # Only this workflow's files, not CI's test builds.
           pattern: release-*
           merge-multiple: true
+      # A partial re-run finds only the artifacts that are still kept (for a
+      # day): 2.1.1 first went out without its APK that way.
+      - name: Every file is here
+        run: scripts/check-release-files dist "${{ needs.version.outputs.version }}"
       - name: Checksums
         run: |
           cd dist

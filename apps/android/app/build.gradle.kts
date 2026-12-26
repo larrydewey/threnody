@@ -89,6 +89,8 @@ dependencies {
     // AndroidX Core for AppCompatDelegate
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.core:core-ktx:1.19.1")
+    // Swiping between a chat's photos; Material brings it in already.
+    implementation("androidx.viewpager2:viewpager2:1.0.0")
     // UnifiedPush wake-ups (Appendix R), off unless the user turns them on.
     implementation("org.unifiedpush.android:connector:3.3.6")
     // WebRTC's Java half for calls (audio devices), from LiveKit's prebuilt

@@ -315,7 +315,7 @@ object Media {
 
     /**
      * A decrypted copy of the sealed file at `location`, for what can only
-     * read a file (VideoView, another app); null if it isn't sealed. Delete
+     * read a file (another app); null if it isn't sealed. Delete
      * it with [dropPlain] when done; [wipePlain] deletes any left.
      */
     fun plainCopy(ctx: Context, location: String): File? {

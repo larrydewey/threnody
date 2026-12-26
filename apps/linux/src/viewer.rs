@@ -1,6 +1,7 @@
 //! Photos shown in the app rather than handed to another one (a sensitive
 //! photo especially): bounded decoding off the main thread, thumbnails,
-//! and the photo viewer with zoom, *Save a copy…* and *Edit*.
+//! and the viewer: a chat's photos and videos one after another, with
+//! zoom, *Forward*, *Save a copy…*, *Edit* and *Delete*.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -10,6 +11,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::gdk::gdk_pixbuf::Pixbuf;
 use gtk::{cairo, gdk, gio, glib};
+
+use threnody_ffi::HistoryEntry;
 
 use crate::ui;
 use crate::window::App;
@@ -399,18 +402,79 @@ pub fn thumbnail(
 }
 
 /// What the viewer shows. `sensitive`: the message was marked sensitive,
-/// so an edited copy starts sensitive too.
-#[derive(Clone)]
+/// so it stays covered until clicked, and an edited copy starts sensitive
+/// too.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Photo {
     pub path: PathBuf,
     pub name: String,
     pub caption: String,
     pub sensitive: bool,
+    pub at_ms: u64,
+    /// The device that sent it.
+    pub device: String,
+    pub video: bool,
+}
+
+impl Photo {
+    /// The photo or video in a message, if it has one that is on this
+    /// computer.
+    pub fn of(e: &HistoryEntry) -> Option<Self> {
+        let f = e.file.as_ref()?;
+        let video = f
+            .clip
+            .map_or_else(|| crate::thumb::is_video(&f.name), |c| c.video);
+        if !video && (f.clip.is_some() || !crate::core::is_image(&f.name)) {
+            return None;
+        }
+        let path = PathBuf::from(f.location.as_ref()?);
+        path.exists().then(|| Self {
+            path,
+            name: f.name.clone(),
+            caption: e.text.clone(),
+            sensitive: f.sensitive,
+            at_ms: e.at_ms,
+            device: e.device.clone(),
+            video,
+        })
+    }
+}
+
+/// `photos`, and where `opened` is among them; it alone if it isn't there
+/// (its message may have disappeared meanwhile).
+fn around(photos: Vec<Photo>, opened: &Photo) -> (Vec<Photo>, usize) {
+    // A file sent twice is one path in two messages: the time tells.
+    match photos
+        .iter()
+        .position(|p| p.path == opened.path && p.at_ms == opened.at_ms)
+    {
+        Some(at) => (photos, at),
+        None => (vec![opened.clone()], 0),
+    }
 }
 
 /// Sends an edited copy into the chat the photo was opened from (through
 /// the send dialog): the draft, and whether *Sensitive* starts checked.
 pub type SendEdited = Rc<dyn Fn(PathBuf, bool)>;
+
+/// How a message is deleted: for everyone, and without a trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delete {
+    ForMe,
+    ForEveryone,
+    WithoutTrace,
+}
+
+/// What the viewer asks of the chat it was opened from.
+pub struct Chat {
+    pub send_edited: SendEdited,
+    pub forward: Box<dyn Fn(&HistoryEntry)>,
+    /// Whether the message can be deleted for everyone.
+    pub for_everyone: Box<dyn Fn(&HistoryEntry) -> bool>,
+    /// Deletes a message, then says whether that worked.
+    #[allow(clippy::type_complexity)]
+    pub delete: Box<dyn Fn(&HistoryEntry, Delete, Box<dyn FnOnce(Result<(), String>)>)>,
+}
 
 pub fn is_gif(name: &str) -> bool {
     name.rsplit('.')
@@ -434,7 +498,10 @@ fn screen_side(window: &impl IsA<gtk::Native>) -> i32 {
 /// Zoom and pan state of the viewer.
 struct Zoom {
     scroll: gtk::ScrolledWindow,
-    pic: gtk::Picture,
+    /// The photo's own: each photo gets a new one, so a late decode or a
+    /// GIF's next frame never lands on another. Out of view, and empty,
+    /// while a video plays in its place.
+    pic: RefCell<gtk::Picture>,
     /// Display pixels per image pixel; 0 = fitted to the view.
     scale: Cell<f64>,
     /// Where the pointer last was, in view coordinates.
@@ -442,8 +509,27 @@ struct Zoom {
 }
 
 impl Zoom {
+    fn pic(&self) -> gtk::Picture {
+        self.pic.borrow().clone()
+    }
+
+    /// An empty picture, for the next photo, fitted to the view.
+    fn renew(&self) -> gtk::Picture {
+        let pic = gtk::Picture::builder()
+            .can_shrink(true)
+            .content_fit(gtk::ContentFit::Contain)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        pic.add_css_class("viewer-photo");
+        self.scroll.set_child(Some(&pic));
+        self.pic.replace(pic.clone());
+        self.fit();
+        pic
+    }
+
     fn image(&self) -> Option<(f64, f64)> {
-        let p = self.pic.paintable()?;
+        let p = self.pic().paintable()?;
         let (w, h) = (
             f64::from(p.intrinsic_width()),
             f64::from(p.intrinsic_height()),
@@ -502,17 +588,17 @@ impl Zoom {
         self.scale.set(scale);
         self.scroll
             .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-        self.pic.set_content_fit(gtk::ContentFit::Fill);
-        self.pic.set_halign(gtk::Align::Center);
-        self.pic.set_valign(gtk::Align::Center);
+        let pic = self.pic();
+        pic.set_content_fit(gtk::ContentFit::Fill);
+        pic.set_halign(gtk::Align::Center);
+        pic.set_valign(gtk::Align::Center);
         #[allow(clippy::cast_possible_truncation)]
-        self.pic
-            .set_size_request((iw * scale).round() as i32, (ih * scale).round() as i32);
+        pic.set_size_request((iw * scale).round() as i32, (ih * scale).round() as i32);
         // Scroll once the new size is laid out.
         let (want_x, want_y) = (point.0 * scale - at.0, point.1 * scale - at.1);
         let this = self.clone();
         let frames = Cell::new(0);
-        self.pic.add_tick_callback(move |_, _| {
+        pic.add_tick_callback(move |_, _| {
             frames.set(frames.get() + 1);
             let (h, v) = (this.scroll.hadjustment(), this.scroll.vadjustment());
             let laid_out = (h.upper() - iw * scale).abs() < 2.0 || iw * scale <= vw;
@@ -527,10 +613,11 @@ impl Zoom {
 
     fn fit(&self) {
         self.scale.set(0.0);
-        self.pic.set_size_request(-1, -1);
-        self.pic.set_content_fit(gtk::ContentFit::Contain);
-        self.pic.set_halign(gtk::Align::Fill);
-        self.pic.set_valign(gtk::Align::Fill);
+        let pic = self.pic();
+        pic.set_size_request(-1, -1);
+        pic.set_content_fit(gtk::ContentFit::Contain);
+        pic.set_halign(gtk::Align::Fill);
+        pic.set_valign(gtk::Align::Fill);
         self.scroll
             .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
     }
@@ -632,46 +719,386 @@ impl Zoom {
     }
 }
 
-/// Shows `photo` in the app. `send_edited`, given when opened from a
-/// chat, sends an edited copy there.
-pub fn show(app: &Rc<App>, persona: Option<String>, photo: Photo, send_edited: Option<SendEdited>) {
-    let gif = is_gif(&photo.name);
+/// The open viewer: a chat's photos, one at a time. The dialog's key
+/// controller keeps it alive; it holds the dialog weakly.
+pub struct Viewer {
+    app: std::rc::Weak<App>,
+    dialog: glib::WeakRef<adw::Dialog>,
+    toasts: adw::ToastOverlay,
+    title: adw::WindowTitle,
+    caption: gtk::Label,
+    cover: gtk::Button,
+    edit: gtk::Button,
+    older: gtk::Button,
+    newer: gtk::Button,
+    zoom: Rc<Zoom>,
+    /// Oldest first, as the chat is.
+    photos: RefCell<Vec<Photo>>,
+    at: Cell<usize>,
+    /// The senders' names, by device.
+    names: RefCell<HashMap<String, String>>,
+    /// The messages they are in, by path and time.
+    entries: RefCell<HashMap<(PathBuf, u64), HistoryEntry>>,
+    chat: Chat,
+    /// The video shown now.
+    media: RefCell<Option<gtk::MediaFile>>,
+    /// Forward and Delete, once the messages are read.
+    actions: Vec<gio::SimpleAction>,
+}
+
+impl Viewer {
+    fn current(&self) -> Option<Photo> {
+        self.photos.borrow().get(self.at.get()).cloned()
+    }
+
+    fn entry(&self) -> Option<HistoryEntry> {
+        let p = self.current()?;
+        self.entries.borrow().get(&(p.path, p.at_ms)).cloned()
+    }
+
+    /// The rest of the chat's photos and videos, to go through from the
+    /// one open, with the messages they are in.
+    pub fn set_photos(&self, found: Vec<(Photo, HistoryEntry)>, names: HashMap<String, String>) {
+        let Some(open) = self.current() else { return };
+        let photos = found.iter().map(|(p, _)| p.clone()).collect();
+        self.entries.replace(
+            found
+                .into_iter()
+                .map(|(p, e)| ((p.path, p.at_ms), e))
+                .collect(),
+        );
+        let (photos, at) = around(photos, &open);
+        self.photos.replace(photos);
+        self.at.set(at);
+        self.names.replace(names);
+        self.describe();
+    }
+
+    /// The title, the caption, and which buttons there are.
+    fn describe(&self) {
+        let Some(p) = self.current() else { return };
+        let (at, n) = (self.at.get(), self.photos.borrow().len());
+        let name = self.names.borrow().get(&p.device).cloned();
+        let what = if p.video { "Video" } else { "Photo" };
+        self.title.set_title(name.as_deref().unwrap_or(what));
+        let time = ui::time_label(p.at_ms);
+        self.title.set_subtitle(&if n > 1 {
+            format!("{} of {n} · {time}", at + 1)
+        } else {
+            time
+        });
+        self.caption.set_text(&p.caption);
+        self.caption.set_visible(!p.caption.is_empty());
+        self.older.set_visible(at > 0);
+        self.newer.set_visible(at + 1 < n);
+        // An edited GIF would be a still photo, and what's covered isn't
+        // shown by editing it.
+        self.edit
+            .set_visible(!p.video && !is_gif(&p.name) && !self.cover.is_visible());
+        let known = self.entry().is_some();
+        for a in &self.actions {
+            a.set_enabled(known);
+        }
+    }
+
+    /// To the next photo (`by` 1) or the one before (-1), if there is one.
+    /// A sensitive one stays covered until clicked.
+    fn go(self: &Rc<Self>, by: isize) {
+        let Some(at) = self.at.get().checked_add_signed(by) else {
+            return;
+        };
+        if at >= self.photos.borrow().len() {
+            return;
+        }
+        self.at.set(at);
+        let covered = self.current().is_some_and(|p| p.sensitive);
+        self.show(covered, false);
+    }
+
+    /// Stops the video, if one is shown.
+    fn stop(&self) {
+        if let Some(m) = self.media.take() {
+            m.set_playing(false);
+            m.clear();
+        }
+    }
+
+    /// Asks how to delete the current photo's message (of an album, only
+    /// this photo), then goes on to the next; the last closes the viewer.
+    fn ask_delete(self: &Rc<Self>) {
+        let (Some(app), Some(p), Some(e)) = (self.app.upgrade(), self.current(), self.entry())
+        else {
+            return;
+        };
+        let mut options = vec![("Delete for me", Delete::ForMe)];
+        if (self.chat.for_everyone)(&e) {
+            options.push(("Delete for everyone", Delete::ForEveryone));
+            options.push(("Delete without a trace", Delete::WithoutTrace));
+        }
+        let names: Vec<String> = options.iter().map(|(n, _)| (*n).to_owned()).collect();
+        let heading = if p.video {
+            "Delete this video?"
+        } else {
+            "Delete this photo?"
+        };
+        let this = Rc::downgrade(self);
+        ui::choose(&app.window, heading, "", &names, None, move |i| {
+            let (Some(v), Some((_, how))) = (this.upgrade(), options.get(i)) else {
+                return;
+            };
+            let (weak, p) = (this.clone(), p.clone());
+            (v.chat.delete)(
+                &e,
+                *how,
+                Box::new(move |r| {
+                    let Some(v) = weak.upgrade() else { return };
+                    match r {
+                        Ok(()) => v.remove(&p),
+                        Err(e) => v
+                            .toasts
+                            .add_toast(adw::Toast::new(&format!("Couldn't delete: {e}"))),
+                    }
+                }),
+            );
+        });
+    }
+
+    fn remove(self: &Rc<Self>, gone: &Photo) {
+        let Some(i) = self.photos.borrow().iter().position(|p| p == gone) else {
+            return;
+        };
+        let at = self.at.get();
+        self.photos.borrow_mut().remove(i);
+        let left = self.photos.borrow().len();
+        if left == 0 {
+            if let Some(d) = self.dialog.upgrade() {
+                d.close();
+            }
+            return;
+        }
+        self.at.set(after_removal(at, i, left));
+        if i == at {
+            let covered = self.current().is_some_and(|p| p.sensitive);
+            self.show(covered, false);
+        } else {
+            self.describe();
+        }
+    }
+
+    /// Shows the current photo, or its cover: a covered one isn't
+    /// decoded. A video starts by itself only if `play`.
+    fn show(self: &Rc<Self>, covered: bool, play: bool) {
+        let (Some(app), Some(p)) = (self.app.upgrade(), self.current()) else {
+            return;
+        };
+        self.stop();
+        let pic = self.zoom.renew();
+        self.cover.set_label(if p.video {
+            "Sensitive video · click to play"
+        } else {
+            "Sensitive photo · click to view"
+        });
+        self.cover.set_visible(covered);
+        self.describe();
+        if covered {
+            return;
+        }
+        let failed = {
+            let (this, p) = (Rc::downgrade(self), p.clone());
+            let what = if p.video {
+                "Couldn't play this video"
+            } else {
+                "Couldn't show this image"
+            };
+            move || {
+                if let Some(this) = this.upgrade()
+                    && this.current().as_ref() == Some(&p)
+                {
+                    this.toasts.add_toast(adw::Toast::new(what));
+                }
+            }
+        };
+        if p.video {
+            let media = player_for(&p.path);
+            media.connect_error_notify(move |m| {
+                if m.error().is_some() {
+                    failed();
+                }
+            });
+            let video = gtk::Video::new();
+            video.set_vexpand(true);
+            video.set_media_stream(Some(&media));
+            // Once it is ready: asked to play before, it forgets.
+            let play = Cell::new(play);
+            media.connect_prepared_notify(move |m| {
+                if m.is_prepared() && play.take() {
+                    m.play();
+                }
+            });
+            self.zoom.scroll.set_child(Some(&video));
+            self.media.replace(Some(media));
+            return;
+        }
+        if is_gif(&p.name) {
+            show_gif(&pic, &p.path, failed);
+            return;
+        }
+        let side = screen_side(&app.window);
+        let weak = pic.downgrade();
+        ui::bg(
+            move || load_bounded(&p.path, side),
+            move |r| match r {
+                Ok(decoded) => {
+                    if let Some(pic) = weak.upgrade() {
+                        pic.set_paintable(Some(&decoded.texture()));
+                    }
+                }
+                Err(_) => failed(),
+            },
+        );
+    }
+
+    /// Arrows, or a swipe, for the other photos; +, - and 0 zoom in, out
+    /// and back.
+    fn controls(self: &Rc<Self>, d: &adw::Dialog) {
+        for (button, by) in [(&self.older, -1), (&self.newer, 1)] {
+            let this = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.go(by);
+                }
+            });
+        }
+        let this = Rc::downgrade(self);
+        self.cover.connect_clicked(move |_| {
+            if let Some(this) = this.upgrade() {
+                this.show(false, true);
+            }
+        });
+        let swipe = gtk::GestureSwipe::new();
+        let this = Rc::downgrade(self);
+        swipe.connect_swipe(move |_, vx, vy| {
+            // Zoomed in, dragging looks around the photo.
+            if let Some(this) = this.upgrade()
+                && this.zoom.scale.get() == 0.0
+                && vx.abs() > SWIPE_SPEED
+                && vx.abs() > 2.0 * vy.abs()
+            {
+                this.go(if vx < 0.0 { 1 } else { -1 });
+            }
+        });
+        self.zoom.scroll.add_controller(swipe);
+
+        let keys = gtk::EventControllerKey::new();
+        // Before a focused button takes the arrows to move the focus.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = self.clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            use gdk::Key;
+            if state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let z = &this.zoom;
+            match key {
+                Key::Left | Key::KP_Left | Key::Page_Up => this.go(-1),
+                Key::Right | Key::KP_Right | Key::Page_Down => this.go(1),
+                Key::plus | Key::KP_Add | Key::equal => z.by(1.25, z.centre()),
+                Key::minus | Key::KP_Subtract => z.by(0.8, z.centre()),
+                Key::_0 | Key::KP_0 => z.fit(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        d.add_controller(keys);
+    }
+}
+
+/// How fast (pixels a second) a sideways flick must be to change photos.
+const SWIPE_SPEED: f64 = 300.0;
+
+/// Which photo is shown once the one at `removed` is gone and `left` are
+/// left: the same one, or the next if it was that one.
+fn after_removal(at: usize, removed: usize, left: usize) -> usize {
+    let at = if removed < at { at - 1 } else { at };
+    at.min(left.saturating_sub(1))
+}
+
+/// A player for the voice message or video at `path`. A sealed one plays
+/// from a decrypted copy in the scratch directory (`core::plain_path`),
+/// made off the main thread: GTK's GStreamer backend plays files.
+pub fn player_for(path: &Path) -> gtk::MediaFile {
+    if !crate::core::is_sealed(path) {
+        return gtk::MediaFile::for_filename(path);
+    }
+    let media = gtk::MediaFile::new();
+    let (weak, p) = (media.downgrade(), path.to_owned());
+    ui::bg(
+        move || crate::core::plain_path(&p),
+        move |r| {
+            if let (Some(m), Ok(plain)) = (weak.upgrade(), r) {
+                m.set_filename(Some(&plain));
+            }
+        },
+    );
+    media
+}
+
+/// Shows `photo` in the app; [`Viewer::set_photos`] adds the chat's
+/// others.
+pub fn show(app: &Rc<App>, persona: Option<String>, photo: Photo, chat: Chat) -> Rc<Viewer> {
     let d = adw::Dialog::builder()
-        .title(&photo.name)
+        .title("Photo")
         .content_width(900)
         .content_height(700)
         .build();
     let header = adw::HeaderBar::new();
+    let title = adw::WindowTitle::new("Photo", "");
+    header.set_title_widget(Some(&title));
     let toasts = adw::ToastOverlay::new();
-    let pic = gtk::Picture::builder()
-        .can_shrink(true)
-        .content_fit(gtk::ContentFit::Contain)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    pic.add_css_class("viewer-photo");
     let scroll = gtk::ScrolledWindow::builder()
-        .child(&pic)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .build();
     let zoom = Rc::new(Zoom {
         scroll: scroll.clone(),
-        pic: pic.clone(),
+        pic: RefCell::new(gtk::Picture::new()),
         scale: Cell::new(0.0),
         pointer: Cell::new((0.0, 0.0)),
     });
     zoom.controls();
+    let turn = |icon: &str, tip: &str, side: gtk::Align| {
+        let b = gtk::Button::from_icon_name(icon);
+        b.set_tooltip_text(Some(tip));
+        b.add_css_class("osd");
+        b.add_css_class("circular");
+        b.set_halign(side);
+        b.set_valign(gtk::Align::Center);
+        b.set_margin_start(12);
+        b.set_margin_end(12);
+        b
+    };
+    let older = turn("go-previous-symbolic", "Previous", gtk::Align::Start);
+    let newer = turn("go-next-symbolic", "Next", gtk::Align::End);
+    let cover = gtk::Button::with_label("Sensitive photo · click to view");
+    cover.add_css_class("sensitive-cover");
+    cover.add_css_class("viewer-cover");
+    cover.set_halign(gtk::Align::Center);
+    cover.set_valign(gtk::Align::Center);
+    cover.set_size_request(320, 240);
+    cover.set_visible(false);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&scroll));
+    overlay.add_overlay(&cover);
+    overlay.add_overlay(&older);
+    overlay.add_overlay(&newer);
+    let caption = ui::label("", &["viewer-caption"]);
+    caption.set_selectable(true);
+    caption.set_xalign(0.5);
+    caption.set_justify(gtk::Justification::Center);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    column.append(&scroll);
-    if !photo.caption.is_empty() {
-        let caption = ui::label(&photo.caption, &["viewer-caption"]);
-        caption.set_selectable(true);
-        caption.set_xalign(0.5);
-        caption.set_justify(gtk::Justification::Center);
-        column.append(&caption);
-    }
+    column.append(&overlay);
+    column.append(&caption);
     toasts.set_child(Some(&column));
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
@@ -679,53 +1106,113 @@ pub fn show(app: &Rc<App>, persona: Option<String>, photo: Photo, send_edited: O
     d.set_child(Some(&view));
 
     // Header: Edit (not GIFs) and a menu.
-    if !gif {
-        let edit = gtk::Button::from_icon_name("document-edit-symbolic");
-        edit.set_tooltip_text(Some("Edit: draw or add text"));
-        let (weak, dd, p, persona, send) = (
-            Rc::downgrade(app),
-            d.clone(),
-            photo.clone(),
-            persona.clone(),
-            send_edited.clone(),
-        );
-        edit.connect_clicked(move |_| {
-            if let Some(app) = weak.upgrade() {
-                edit_photo(&app, &dd, persona.clone(), &p, send.clone());
-            }
-        });
-        header.pack_start(&edit);
-    }
+    let edit = gtk::Button::from_icon_name("document-edit-symbolic");
+    edit.set_tooltip_text(Some("Edit: draw or add text"));
+    header.pack_start(&edit);
     let menu = gio::Menu::new();
+    menu.append(Some("Forward"), Some("viewer.forward"));
     menu.append(Some("Save a copy…"), Some("viewer.save"));
     menu.append(Some("Open in another app"), Some("viewer.open"));
+    menu.append(Some("Delete"), Some("viewer.delete"));
     let more = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("More")
         .menu_model(&menu)
         .build();
     header.pack_end(&more);
+
+    let forward = gio::SimpleAction::new("forward", None);
+    let delete = gio::SimpleAction::new("delete", None);
+    let viewer = Rc::new(Viewer {
+        app: Rc::downgrade(app),
+        dialog: d.downgrade(),
+        toasts: toasts.clone(),
+        title,
+        caption,
+        cover,
+        edit: edit.clone(),
+        older,
+        newer,
+        zoom,
+        photos: RefCell::new(vec![photo]),
+        at: Cell::new(0),
+        names: RefCell::default(),
+        entries: RefCell::default(),
+        chat,
+        media: RefCell::default(),
+        actions: vec![forward.clone(), delete.clone()],
+    });
+    viewer.controls(&d);
+    let this = Rc::downgrade(&viewer);
+    d.connect_closed(move |_| {
+        if let Some(this) = this.upgrade() {
+            this.stop();
+        }
+    });
+    let this = Rc::downgrade(&viewer);
+    edit.connect_clicked(move |_| {
+        if let Some(this) = this.upgrade()
+            && let (Some(app), Some(d), Some(p)) =
+                (this.app.upgrade(), this.dialog.upgrade(), this.current())
+        {
+            edit_photo(&app, &d, persona.clone(), &p, this.chat.send_edited.clone());
+        }
+    });
     let actions = gio::SimpleActionGroup::new();
+    let this = Rc::downgrade(&viewer);
+    forward.connect_activate(move |_, _| {
+        if let Some(this) = this.upgrade()
+            && let Some(e) = this.entry()
+        {
+            (this.chat.forward)(&e);
+        }
+    });
+    actions.add_action(&forward);
+    let this = Rc::downgrade(&viewer);
+    delete.connect_activate(move |_, _| {
+        if let Some(this) = this.upgrade() {
+            this.ask_delete();
+        }
+    });
+    actions.add_action(&delete);
     let save = gio::SimpleAction::new("save", None);
-    let (weak, p, t) = (Rc::downgrade(app), photo.path.clone(), toasts.clone());
-    let name = photo.name.clone();
+    let (this, t) = (Rc::downgrade(&viewer), toasts.clone());
     save.connect_activate(move |_, _| {
-        if let Some(app) = weak.upgrade() {
-            let t = t.clone();
-            save_copy(&app, &p, &name, move |msg| {
-                t.add_toast(adw::Toast::new(&msg));
-            });
+        if let Some(this) = this.upgrade()
+            && let (Some(app), Some(p)) = (this.app.upgrade(), this.current())
+        {
+            let disappears = this.entry().is_some_and(|e| e.disappearing);
+            let (weak, t) = (Rc::downgrade(&app), t.clone());
+            let path = p.path.clone();
+            let save = move || {
+                let t = t.clone();
+                if let Some(app) = weak.upgrade() {
+                    save_copy(&app, &path, &p.name, move |msg| {
+                        t.add_toast(adw::Toast::new(&msg));
+                    });
+                }
+            };
+            let warn = if p.sensitive {
+                "This file was sent as sensitive."
+            } else if disappears {
+                "This message disappears."
+            } else {
+                return save();
+            };
+            confirm_copy(&app, warn, save);
         }
     });
     actions.add_action(&save);
     // A sealed photo goes to the other app as a decrypted copy, deleted
     // on lock and at exit (`ui::open_externally`).
     let open = gio::SimpleAction::new("open", None);
-    let (weak, p, t) = (Rc::downgrade(app), photo.path.clone(), toasts.clone());
+    let (this, t) = (Rc::downgrade(&viewer), toasts);
     open.connect_activate(move |_, _| {
-        if let Some(app) = weak.upgrade() {
+        if let Some(this) = this.upgrade()
+            && let (Some(app), Some(p)) = (this.app.upgrade(), this.current())
+        {
             let t = t.clone();
-            ui::open_externally(&app.window, &p, move |why| {
+            ui::open_externally(&app.window, &p.path, move |why| {
                 t.add_toast(adw::Toast::new(why));
             });
         }
@@ -733,44 +1220,24 @@ pub fn show(app: &Rc<App>, persona: Option<String>, photo: Photo, send_edited: O
     actions.add_action(&open);
     d.insert_action_group("viewer", Some(&actions));
 
-    // +, - and 0 zoom in, out and back. This keeps the zoom state for
-    // as long as the dialog lives (the controls hold it weakly).
-    let keys = gtk::EventControllerKey::new();
-    let z = zoom.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        use gdk::Key;
-        match key {
-            Key::plus | Key::KP_Add | Key::equal => z.by(1.25, z.centre()),
-            Key::minus | Key::KP_Subtract => z.by(0.8, z.centre()),
-            Key::_0 | Key::KP_0 => z.fit(),
-            _ => return glib::Propagation::Proceed,
-        }
-        glib::Propagation::Stop
-    });
-    d.add_controller(keys);
-
     d.present(Some(&app.window));
-    let failed = {
-        let (weak, dd) = (Rc::downgrade(app), d.clone());
-        move || {
-            if let Some(app) = weak.upgrade() {
-                app.toast("Couldn't show this image");
-            }
-            dd.close();
-        }
-    };
-    if gif {
-        show_gif(&pic, &photo.path, failed);
-        return;
-    }
-    let side = screen_side(&app.window);
-    let path = photo.path.clone();
-    ui::bg(
-        move || load_bounded(&path, side),
-        move |r| match r {
-            Ok(decoded) => pic.set_paintable(Some(&decoded.texture())),
-            Err(_) => failed(),
-        },
+    // It was clicked to be seen.
+    viewer.show(false, true);
+    viewer
+}
+
+/// Asks before a copy that outlives its message is saved; `warn` says
+/// why that matters.
+pub fn confirm_copy(app: &Rc<App>, warn: &str, save: impl Fn() + 'static) {
+    ui::confirm(
+        &app.window,
+        "Save a copy?",
+        &format!(
+            "{warn} The copy stays after the message is gone, and other applications can read it."
+        ),
+        "Save a copy…",
+        false,
+        save,
     );
 }
 
@@ -823,7 +1290,7 @@ fn edit_photo(
     viewer: &adw::Dialog,
     persona: Option<String>,
     photo: &Photo,
-    send_edited: Option<SendEdited>,
+    send_edited: SendEdited,
 ) {
     let (weak, viewer, sensitive) = (Rc::downgrade(app), viewer.clone(), photo.sensitive);
     let name = photo.name.clone();
@@ -842,33 +1309,31 @@ fn edited(
     viewer: &adw::Dialog,
     draft: PathBuf,
     sensitive: bool,
-    send_edited: Option<SendEdited>,
+    send_edited: SendEdited,
 ) {
-    let mut responses = vec![("discard", "Discard"), ("save", "Save a copy…")];
-    if send_edited.is_some() {
-        responses.push(("send", "Send in this chat"));
-    }
     let d = ui::alert(
         "Edited photo",
         "Send it, or keep a copy. Otherwise it's thrown away.",
-        &responses,
+        &[
+            ("discard", "Discard"),
+            ("save", "Save a copy…"),
+            ("send", "Send in this chat"),
+        ],
     );
     d.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-    if send_edited.is_some() {
-        d.set_response_appearance("send", adw::ResponseAppearance::Suggested);
-    }
+    d.set_response_appearance("send", adw::ResponseAppearance::Suggested);
     let (weak, viewer) = (Rc::downgrade(app), viewer.clone());
     d.connect_response(None, move |_, r| {
         let Some(app) = weak.upgrade() else {
             let _ = std::fs::remove_file(&draft);
             return;
         };
-        match (r, &send_edited) {
-            ("send", Some(send)) => {
+        match r {
+            "send" => {
                 viewer.close();
-                send(draft.clone(), sensitive);
+                send_edited(draft.clone(), sensitive);
             }
-            ("save", _) => {
+            "save" => {
                 let name = draft
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -902,6 +1367,31 @@ fn edited(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_viewer_opens_at_the_photo_clicked() {
+        let photo = |path: &str, at_ms| Photo {
+            path: path.into(),
+            name: "photo.jpg".into(),
+            caption: String::new(),
+            sensitive: false,
+            at_ms,
+            device: "D".into(),
+            video: false,
+        };
+        // Deleting one keeps the one shown, or goes on to the next.
+        assert_eq!(after_removal(2, 0, 4), 1);
+        assert_eq!(after_removal(2, 3, 4), 2);
+        assert_eq!(after_removal(2, 2, 4), 2);
+        assert_eq!(after_removal(4, 4, 4), 3);
+        // A file sent twice: the message clicked, not the first.
+        let all = vec![photo("a", 1), photo("b", 2), photo("a", 3)];
+        assert_eq!(around(all.clone(), &photo("a", 3)), (all.clone(), 2));
+        assert_eq!(around(all.clone(), &photo("b", 2)), (all.clone(), 1));
+        // Gone from the chat meanwhile: still shown, alone.
+        let gone = photo("x", 9);
+        assert_eq!(around(all, &gone), (vec![gone.clone()], 0));
+    }
 
     #[test]
     fn the_thumbnail_cache_drops_the_least_recently_used() {

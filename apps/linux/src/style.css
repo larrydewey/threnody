@@ -288,6 +288,21 @@ windowtitle.warning .subtitle {
 .scan-preview {
   background-color: black;
 }
+/* How far the camera is zoomed in, over its picture. */
+.zoom-level {
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+/* What is said over the camera's black, in either theme. */
+.scan-preview statuspage {
+  color: white;
+}
+/* On the viewer's black, in either theme. */
+.viewer-cover {
+  background-color: #1d1d25;
+  color: #e6e1e9;
+  border: 1px solid #3d3d4a;
+}
 .viewer-caption {
   padding: 8px 12px;
 }

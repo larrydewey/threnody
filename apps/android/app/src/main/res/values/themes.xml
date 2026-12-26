@@ -262,4 +262,10 @@
         <item name="cornerFamily">rounded</item>
         <item name="cornerSize">28dp</item>
     </style>
+
+    <!-- The photo viewer: the chat shows through as a photo is dragged away. -->
+    <style name="Theme.Threnody.Viewer">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
 </resources>

@@ -187,8 +187,6 @@ class VideoClipActivity : Activity() {
         file = out
         st.setDefaultBufferSize(CallCamera.WIDTH, CallCamera.HEIGHT)
         val shown = Surface(st).also { surface = it }
-        // Our picture as in a mirror, as people expect to see themselves.
-        preview.scaleX = if (front) -1f else 1f
         val targets = listOf(shown, rec.surface)
         cm.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {
