@@ -30,13 +30,13 @@ class MediaActivity : Activity() {
     private lateinit var tabs: LinearLayout
     private var entries: List<HistoryEntry> = emptyList()
     private var tab = 0
+    /** The viewer was opened: something may have been deleted in it. */
+    private var viewed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Privacy.apply(this)
         val persona = intent.getStringExtra(ChatActivity.PERSONA)
-        val group = intent.getStringExtra(ChatActivity.GROUP)
-        val device = intent.getStringExtra(ChatActivity.DEVICE)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val bar = TopBar(this) { finish() }.apply {
             title.text = "Media, files and links"
@@ -64,17 +64,31 @@ class MediaActivity : Activity() {
                 runOnUiThread { finish() }
                 return@background
             }
-            entries = try {
-                when {
-                    group != null -> node.groupHistory(group, 10_000u)
-                    device != null -> node.history(device, 10_000u)
-                    else -> emptyList()
-                }
-            } catch (_: Exception) {
-                emptyList()
-            }.asReversed()
-            runOnUiThread { show() }
+            load()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!viewed) return
+        viewed = false
+        Threading.background { load() }
+    }
+
+    /** Reads the messages and shows them. On the background thread. */
+    private fun load() {
+        val group = intent.getStringExtra(ChatActivity.GROUP)
+        val device = intent.getStringExtra(ChatActivity.DEVICE)
+        entries = try {
+            when {
+                group != null -> node.groupHistory(group, 10_000u)
+                device != null -> node.history(device, 10_000u)
+                else -> emptyList()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }.asReversed()
+        runOnUiThread { show() }
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -141,10 +155,7 @@ class MediaActivity : Activity() {
             }
             if (location != null) {
                 cell.setOnClickListener {
-                    startActivity(Intent(this, ImageActivity::class.java)
-                        .putExtra(ImageActivity.LOCATION, location)
-                        .putExtra(ImageActivity.NAME, f.name)
-                        .putExtra(ImageActivity.CAPTION, e.text))
+                    view(e)
                 }
             }
             grid.addView(cell, GridLayout.LayoutParams().apply {
@@ -154,6 +165,17 @@ class MediaActivity : Activity() {
             })
         }
         content.addView(grid, matchWrap)
+    }
+
+    /** Opens a message's photo or video in the viewer; false if it is something else. */
+    private fun view(e: HistoryEntry): Boolean {
+        val shown = ImageActivity.of(e) ?: return false
+        viewed = true
+        startActivity(ImageActivity.intent(this, shown)
+            .putExtra(ChatActivity.DEVICE, intent.getStringExtra(ChatActivity.DEVICE))
+            .putExtra(ChatActivity.GROUP, intent.getStringExtra(ChatActivity.GROUP))
+            .putExtra(ChatActivity.PERSONA, intent.getStringExtra(ChatActivity.PERSONA)))
+        return true
     }
 
     private fun fileRows() {
@@ -167,6 +189,7 @@ class MediaActivity : Activity() {
                 Formatter.formatShortFileSize(this, f.size.toLong()) + " · " + date(e) +
                     (if (e.text.isNotBlank()) " · ${e.text}" else ""),
             ) {
+                if (view(e)) return@row
                 val uri = f.location?.let(Uri::parse) ?: return@row toast("This file isn't on this device")
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, FilesProvider.shareable(this, uri))

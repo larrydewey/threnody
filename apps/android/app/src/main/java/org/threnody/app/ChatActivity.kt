@@ -129,6 +129,7 @@ class ChatActivity : Activity() {
     private val viewPhotoLauncher = ActivityResultRegistry.get(this)
     private val annotateLauncher = ActivityResultRegistry.get(this)
     private val clipLauncher = ActivityResultRegistry.get(this)
+    private val photoLauncher = ActivityResultRegistry.get(this)
     /** Send (with text to send) or record a voice message (without). */
     private lateinit var sendButton: ImageButton
     private lateinit var micButton: ImageButton
@@ -689,6 +690,23 @@ class ChatActivity : Activity() {
         typingHandler.post(draftTick)
     }
 
+    /**
+     * Takes a photo with our own camera screen (nothing goes to the
+     * gallery or another app), then into the send sheet like a picked one.
+     */
+    private fun takePhoto() {
+        if (!::node.isInitialized) return
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            return requestPermissions(arrayOf(android.Manifest.permission.CAMERA), PHOTO_PERMISSION)
+        }
+        photoLauncher.launch(
+            Intent(this, PhotoActivity::class.java).putExtra(PhotoActivity.MAX_BYTES, node.maxFileSize().toLong())
+        ) { resultCode, _ ->
+            val photo = PhotoActivity.take()
+            if (resultCode == RESULT_OK && photo != null) sendSheet(listOf(Picked("photo.jpg", photo, Uri.EMPTY)))
+        }
+    }
+
     /** Records a video message on a screen of its own, then sends it. */
     private fun recordVideo() {
         if (!::node.isInitialized) return
@@ -827,7 +845,7 @@ class ChatActivity : Activity() {
                 }, android.widget.FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END))
                 contentDescription = "Video message" + if (length.isNotEmpty()) ", $length" else ""
                 // On the still and button too: the bubble's long press makes them take touches.
-                val open = View.OnClickListener { playVideo(location) }
+                val open = View.OnClickListener { view(e) }
                 setOnClickListener(open)
                 still.setOnClickListener(open)
                 play.setOnClickListener(open)
@@ -872,56 +890,6 @@ class ChatActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(dp(44), dp(44)))
             addView(bar, LinearLayout.LayoutParams(dp(160), WRAP_CONTENT))
             addView(time, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        }
-    }
-
-    /** Plays a video message full screen, inside the app. */
-    private fun playVideo(location: String) {
-        clipPlayer?.stop()
-        val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        val video = android.widget.VideoView(this)
-        val box = android.widget.FrameLayout(this).apply {
-            setBackgroundColor(android.graphics.Color.BLACK)
-            addView(video, android.widget.FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
-            setOnClickListener { dialog.dismiss() }
-        }
-        video.setMediaController(android.widget.MediaController(this).apply { setAnchorView(box) })
-        video.setOnPreparedListener { video.start() }
-        video.setOnErrorListener { _, _, _ ->
-            Toast.makeText(this, "Couldn't play this video", Toast.LENGTH_SHORT).show()
-            dialog.dismiss()
-            true
-        }
-        // VideoView plays files: a sealed one from a decrypted copy in the
-        // cache, deleted when the player closes.
-        var plain: java.io.File? = null
-        var closed = false
-        dialog.setContentView(box)
-        dialog.setOnDismissListener {
-            video.stopPlayback()
-            closed = true
-            plain?.let { f -> Threading.background { Media.dropPlain(f) } }
-        }
-        Privacy.secure(dialog)
-        dialog.show()
-        Threading.background {
-            val copy = try {
-                Media.plainCopy(this, location)
-            } catch (_: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "Couldn't play this video", Toast.LENGTH_SHORT).show()
-                    dialog.dismiss()
-                }
-                return@background
-            }
-            runOnUiThread {
-                if (closed) {
-                    copy?.let { f -> Threading.background { Media.dropPlain(f) } }
-                } else {
-                    plain = copy
-                    if (copy != null) video.setVideoPath(copy.path) else video.setVideoURI(Uri.parse(location))
-                }
-            }
         }
     }
 
@@ -2066,26 +2034,37 @@ class ChatActivity : Activity() {
         return grid
     }
 
+    /** Opens a message's photo or video in the viewer, which goes on to the chat's others. */
+    private fun view(e: HistoryEntry) {
+        val shown = ImageActivity.of(e) ?: return
+        clipPlayer?.stop()
+        // For a result: a photo edited there comes back here to send.
+        viewPhotoLauncher.launch(
+            ImageActivity.intent(this, shown)
+                .putExtra(DEVICE, device)
+                .putExtra(GROUP, group)
+                .putExtra(NOTE, note)
+                .putExtra(PERSONA, persona)
+        ) { resultCode, data ->
+            // Something may have been deleted there, or forwarded here.
+            refreshSoon()
+            val path = data?.getStringExtra(AnnotateActivity.RESULT_PATH)
+            // An edited copy of a sensitive photo starts out sensitive
+            // too: of the one shown when it was edited, not opened.
+            if (resultCode == RESULT_OK && path != null) sendEdited(
+                path, data.getStringExtra(ImageActivity.NAME) ?: "photo.jpg",
+                data.getBooleanExtra(ImageActivity.SENSITIVE, e.file?.sensitive == true),
+            )
+        }
+    }
+
     /**
      * One photo. A sensitive one is an opaque cover: it isn't even decoded
      * until opened, so nothing of it shows in the chat.
      */
     private fun photo(f: uniffi.threnody_ffi.FileInfo, e: HistoryEntry, width: Int, limit: Int): View {
         val location = f.location
-        val open = View.OnClickListener {
-            if (location == null) return@OnClickListener
-            // For a result: a photo edited there comes back here to send.
-            viewPhotoLauncher.launch(
-                Intent(this, ImageActivity::class.java)
-                    .putExtra(ImageActivity.LOCATION, location)
-                    .putExtra(ImageActivity.NAME, f.name)
-                    .putExtra(ImageActivity.CAPTION, e.text)
-            ) { resultCode, data ->
-                val path = data?.getStringExtra(AnnotateActivity.RESULT_PATH)
-                // An edited copy of a sensitive photo starts out sensitive too.
-                if (resultCode == RESULT_OK && path != null) sendEdited(path, data.getStringExtra(ImageActivity.NAME) ?: "photo.jpg", f.sensitive)
-            }
-        }
+        val open = View.OnClickListener { view(e) }
         if (f.sensitive || location == null) {
             val cover = label(if (location == null) missingText(f, e) ?: "not available" else "Sensitive photo\nTap to view", 14f, R.color.on_cover).apply {
                 icon(if (location == null) R.drawable.ic_image else R.drawable.ic_lock, 28, top = true)
@@ -2279,7 +2258,7 @@ class ChatActivity : Activity() {
                     // The bubble's long press makes them take touches, so
                     // they have to answer taps themselves.
                     val status = names.getChildAt(1)
-                    val tap = if (uri != null) View.OnClickListener { open(uri) }
+                    val tap = if (uri != null) View.OnClickListener { if (ImageActivity.of(r.entry) != null) view(r.entry) else open(uri) }
                     else if (status != null) View.OnClickListener { status.performClick() }
                     else null
                     if (tap != null) for (v in listOf(this, tile, names.getChildAt(0))) v.setOnClickListener(tap)
@@ -2508,7 +2487,7 @@ class ChatActivity : Activity() {
         fun pick(option: String) {
             if (option == "Edit") return editMessage(e)
             if (option == "Reply") return replyingTo(e)
-            if (option == "Forward") return forward(entries)
+            if (option == "Forward") return actions().forward(entries) { refresh() }
             if (option == "Pin" || option == "Unpin") return pin(e, option == "Pin")
             if (option == "End poll") {
                 val g = group ?: return
@@ -2533,22 +2512,7 @@ class ChatActivity : Activity() {
             if (option.startsWith("Save ") && option.endsWith(" to Downloads")) return saveToDownloads(savableFiles(entries))
             val noTrace = option == "Delete without a trace"
             val everyone = option == "Delete for everyone" || noTrace
-            Threading.background {
-                run("delete") {
-                    when {
-                        note -> entries.forEach { node.deleteNote(it.atMs, it.device) }
-                        g != null -> entries.forEach { node.deleteGroupEntry(g, it.atMs, it.device) }
-                        entries.all { it.id != 0uL } -> node.deleteMessages(device, entries.map { it.id }, everyone, noTrace)
-                        else -> entries.forEach { node.deleteEntry(device, it.atMs, it.device) }
-                    }
-                }
-                entries.forEach { Media.forget(this, it.file?.location) }
-                if (everyone) runOnUiThread {
-                    Toast.makeText(this, if (noTrace) {
-                        "Deleted without a trace where it hadn't been seen yet. Anyone who saw it sees “This message was deleted”."
-                    } else "Deleted. They see “This message was deleted” in its place.", Toast.LENGTH_LONG).show()
-                }
-            }
+            actions().delete(entries, everyone, noTrace) { refresh() }
         }
         // Reactions toggle in place (the panel stays open); actions close it.
         ReactionPanel(
@@ -2594,17 +2558,7 @@ class ChatActivity : Activity() {
                 }
             }
         }
-        val sensitive = entries.any { it.file?.sensitive == true }
-        if (!sensitive && entries.none { it.disappearing }) return save()
-        SecureBuilder(this)
-            .setTitle("Save to Downloads?")
-            .setMessage(
-                (if (sensitive) "This was sent as sensitive. " else "This message disappears. ") +
-                    "The copy in Downloads stays after the message is gone, and any app with access to your files can read it."
-            )
-            .setPositiveButton("Save") { _, _ -> save() }
-            .setNegativeButton("Cancel", null)
-            .show()
+        MessageActions.confirmSave(this, entries.any { it.file?.sensitive == true }, entries.any { it.disappearing }, save)
     }
 
     /**
@@ -2992,6 +2946,9 @@ class ChatActivity : Activity() {
         val g = group
         val choices = buildList<Triple<String, Pair<Int, Int>, () -> Unit>> {
             add(Triple("Photos", R.drawable.ic_image to 0xFF7C4DFF.toInt()) { pick(photos = true) })
+            if (packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) {
+                add(Triple("Camera", R.drawable.ic_camera to 0xFFEC4899.toInt()) { takePhoto() })
+            }
             add(Triple("File", R.drawable.ic_file to 0xFF3D7BF7.toInt()) { pick(photos = false) })
             add(Triple("Video note", R.drawable.ic_videocam to 0xFFE5484D.toInt()) { recordVideo() })
             add(Triple("GIF", R.drawable.ic_gif to 0xFF12A594.toInt()) { gifs() })
@@ -3371,66 +3328,8 @@ class ChatActivity : Activity() {
         }
     }
 
-    /** Forwards messages (a whole album) to a chat the user picks, marked as forwarded. */
-    private fun forward(entries: List<HistoryEntry>) {
-        Threading.background {
-            data class Target(val title: String, val send: (HistoryEntry) -> Unit)
-            val targets = buildList {
-                add(Target("Note to self") { e ->
-                    val f = e.file
-                    if (f == null) node.writeNote(e.text, null, null)
-                    else node.addNoteFile(f.name, f.size, copyOf(f).second,
-                        FileOptions(f.sensitive, e.text, 0uL, f.clip, true))
-                })
-                for (c in Threnody.conversations(node, persona).filter { it.accepted && !it.blocked }) {
-                    add(Target(c.title) { e ->
-                        val f = e.file
-                        if (f == null) node.forwardText(c.device, e.text)
-                        else copyOf(f).let { (data, loc) ->
-                            node.sendFile(c.device, f.name, data, loc, FileOptions(f.sensitive, e.text, 0uL, f.clip, true))
-                        }
-                    })
-                }
-                for (gi in node.groups()) {
-                    add(Target(gi.name) { e ->
-                        val f = e.file
-                        if (f == null) node.forwardGroupText(gi.id, e.text)
-                        else copyOf(f).let { (data, loc) ->
-                            node.sendGroupFile(gi.id, f.name, data, loc, FileOptions(f.sensitive, e.text, 0uL, f.clip, true))
-                        }
-                    })
-                }
-            }
-            runOnUiThread {
-                SecureBuilder(this)
-                    .setTitle("Forward to")
-                    .setItems(targets.map { it.title }.toTypedArray()) { _, i ->
-                        Threading.background {
-                            run("forward") { entries.forEach { targets[i].send(it) } }
-                            runOnUiThread { Toast.makeText(this, "Forwarded to ${targets[i].title}", Toast.LENGTH_SHORT).show() }
-                        }
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
-        }
-    }
-
-    /**
-     * A file's bytes, and where the forwarded copy is kept: a private copy,
-     * so deleting one message never takes another's file.
-     */
-    private fun copyOf(f: uniffi.threnody_ffi.FileInfo): Pair<ByteArray, String?> {
-        if (f.size > node.maxFileSize()) throw IllegalStateException("files this large can't be forwarded yet")
-        val data = readFile(f.location)
-        return data to (Media.savePrivate(this, f.name, data, persona) ?: f.location)
-    }
-
-    /** A received or sent file's bytes, from where it was kept. */
-    private fun readFile(location: String?): ByteArray {
-        val l = location ?: throw IllegalStateException("that file isn't on this device")
-        return Media.read(this, l, Long.MAX_VALUE) ?: throw IllegalStateException("that file is gone")
-    }
+    /** Forwarding and deleting in this chat. */
+    private fun actions() = MessageActions(this, node, persona, device, group, note)
 
     /** Keeps what's in the compose field, encrypted, for next time. */
     private fun saveDraft() {
@@ -4096,6 +3995,10 @@ class ChatActivity : Activity() {
         Calls.permissionResult(code, results)
         if (code == WIFI_DIRECT && results.isNotEmpty() && results.all { it == 0 }) wifiDirect()
         if (code == VIDEO_PERMISSION && results.isNotEmpty() && results.all { it == 0 }) recordVideo()
+        if (code == PHOTO_PERMISSION && results.isNotEmpty()) {
+            if (results.all { it == 0 }) takePhoto()
+            else Toast.makeText(this, "Threnody needs the camera to take a photo", Toast.LENGTH_LONG).show()
+        }
         if (code == LOCATION_PERMISSION) {
             val then = Cards.pendingLocation
             Cards.pendingLocation = null
@@ -4176,6 +4079,7 @@ class ChatActivity : Activity() {
         private const val LOCATION_PERMISSION = 7
         private const val VOICE_PERMISSION = 5
         private const val VIDEO_PERMISSION = 6
+        private const val PHOTO_PERMISSION = 8
         /** We're taken to have stopped typing after this long without a keystroke. */
         private const val TYPING_IDLE_MS = 5_000L
         /** The contact's "…" goes after this long without word (refreshed while it types). */

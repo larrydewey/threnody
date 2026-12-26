@@ -48,13 +48,14 @@ object Clips {
         return "%d:%02d".format(s / 60, s % 60)
     }
 
-    /** A still from a video message for its bubble, decoded in the background. */
+    /** Stills from videos, for their bubbles and the viewer, decoded in the background. */
     private val stills = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
 
     fun still(ctx: Context, location: String, side: Int, done: (Bitmap?) -> Unit) {
-        stills.get(location)?.let { return done(it) }
+        val key = "$side $location"
+        stills.get(key)?.let { return done(it) }
         val app = ctx.applicationContext
         Threading.io {
             val b = try {
@@ -66,7 +67,7 @@ object Clips {
             } catch (_: Exception) {
                 null
             }
-            if (b != null) stills.put(location, b)
+            if (b != null) stills.put(key, b)
             done(b)
         }
     }

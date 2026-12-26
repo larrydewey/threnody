@@ -76,7 +76,7 @@
     <!-- Sensitive photo cover -->
     <color name="cover">#FF1D1D25</color>
     <color name="cover_edge">#FF3D3D4A</color>
-    <color name="on_cover">@color/md_sys_color_on_surface</color>
+    <color name="on_cover">#FFE6E1E9</color>
 
     <!-- Legacy compat -->
     <color name="primary">@color/md_sys_color_primary</color>
