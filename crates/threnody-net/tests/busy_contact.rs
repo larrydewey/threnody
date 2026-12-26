@@ -39,6 +39,16 @@ fn text(id: u64, body: String) -> AppMessage {
     }
 }
 
+/// Waits until the node behind `rx` has a session of its own: the other
+/// side's `connect` can return a moment before it does.
+async fn connected(rx: &mut UnboundedReceiver<Event>) {
+    timeout(Duration::from_secs(30), async {
+        while !matches!(rx.recv().await.expect("closed"), Event::Connected { .. }) {}
+    })
+    .await
+    .expect("no session");
+}
+
 /// The worst latency of alice's messages while `busy` reacts to its own
 /// long message.
 fn reactions() -> Duration {
@@ -59,11 +69,11 @@ fn reactions() -> Duration {
         .enable_all()
         .build()
         .unwrap();
-    let (busy, _crx) = {
+    let (busy, mut crx) = {
         let _g = drv.enter();
         mknode(&dirp, "busy")
     };
-    let (alice, _arx) = {
+    let (alice, mut arx) = {
         let _g = drv.enter();
         mknode(&dirp, "alice")
     };
@@ -78,6 +88,8 @@ fn reactions() -> Duration {
     let stop = Arc::new(AtomicBool::new(false));
     let _g = drv.enter();
     drv.block_on(async {
+        connected(&mut arx).await;
+        connected(&mut crx).await;
         busy.send(&bob_id, text(1, "A".repeat(8 * 1024 * 1024)))
             .unwrap();
         loop {
