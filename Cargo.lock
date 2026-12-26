@@ -5918,7 +5918,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-cli"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5937,7 +5937,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-core"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-desktop"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "async-channel",
  "gstreamer",
@@ -5984,7 +5984,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-ffi"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "qrcode",
  "rqrr",
@@ -6002,7 +6002,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-groups"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "const-cbor",
  "openmls",
@@ -6017,7 +6017,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-media"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "futures-lite",
@@ -6033,7 +6033,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-net"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "blake2 0.10.6",
@@ -6062,7 +6062,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-radio"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6076,7 +6076,7 @@ dependencies = [
 
 [[package]]
 name = "threnody-tun"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "libc",
  "tokio",
