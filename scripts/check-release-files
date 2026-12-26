@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Fails unless a release's directory holds exactly the files a release has.
+# Usage: scripts/check-release-files <directory> <version>
+# Keep the list in step with the targets in .github/workflows/release.yml.
+set -euo pipefail
+dir=$1 v=$2
+expected=(
+  "threnody-$v-x86_64-unknown-linux-gnu.tar.gz"
+  "threnody-$v-aarch64-unknown-linux-gnu.tar.gz"
+  "threnody-$v-aarch64-apple-darwin.tar.gz"
+  "threnody-$v-x86_64-apple-darwin.tar.gz"
+  "threnody-$v-x86_64-pc-windows-msvc.zip"
+  "threnody-ffi-$v-x86_64-unknown-linux-gnu.tar.gz"
+  "threnody-ffi-$v-aarch64-apple-darwin.tar.gz"
+  "threnody-ffi-$v-android.zip"
+)
+# Without the signing secrets the APK is published unsigned.
+apk="threnody-$v-android.apk"
+[[ -e "$dir/threnody-$v-android-unsigned.apk" ]] && apk="threnody-$v-android-unsigned.apk"
+expected+=("$apk")
+
+bad=0
+for f in "${expected[@]}"; do
+  [[ -s "$dir/$f" ]] || { echo "::error::missing from the release: $f"; bad=1; }
+done
+for path in "$dir"/*; do
+  f=${path##*/}
+  [[ " ${expected[*]} " == *" $f "* ]] || { echo "::error::not expected in the release: $f"; bad=1; }
+done
+if (( bad )); then
+  echo "Re-run every job, not only the failed ones: built files are kept for a day."
+  exit 1
+fi
+echo "All ${#expected[@]} files are here."
