@@ -1,0 +1,5 @@
+- Swipe through all of a chat's photos and videos. Pinch or double-tap to zoom, drag down to close.
+- Take a photo from the attach button, with zoom, tap-to-focus and flash. It never goes to your gallery.
+- Videos play inside the app, without writing an unencrypted copy.
+- Forward or delete a photo or video while viewing it.
+- "Sensitive photo" covers are readable in the light theme.
