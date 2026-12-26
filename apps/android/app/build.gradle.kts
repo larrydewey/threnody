@@ -88,7 +88,7 @@ dependencies {
     implementation("com.google.android.material:material:1.14.0")
     // AndroidX Core for AppCompatDelegate
     implementation("androidx.appcompat:appcompat:1.8.0")
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     // Swiping between a chat's photos; Material brings it in already.
     implementation("androidx.viewpager2:viewpager2:1.0.0")
     // UnifiedPush wake-ups (Appendix R), off unless the user turns them on.
