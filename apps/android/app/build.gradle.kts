@@ -31,6 +31,11 @@ android {
         // `giphyApiKey` Gradle property. Without one, the app asks for it.
         val giphy = System.getenv("GIPHY_API_KEY") ?: (project.findProperty("giphyApiKey") as String?) ?: ""
         buildConfigField("String", "GIPHY_API_KEY", "\"${giphy.replace("\"", "")}\"")
+        // Push by default once a household mailbox is chosen: for household
+        // builds (Nyrralis, `-Pthrenody.householdPush=true`) only. Upstream
+        // keeps the always-on connection as its default (Appendix R).
+        val householdPush = (findProperty("threnody.householdPush") as String?)?.toBooleanStrict() ?: false
+        buildConfigField("boolean", "HOUSEHOLD_PUSH", householdPush.toString())
         // Only the ABIs build.sh built libthrenody_ffi.so for; JNA alone ships
         // others, and an APK listing them would install on phones it can't run on.
         jniAbis().takeIf { it.isNotEmpty() }?.let { ndk { abiFilters += it } }

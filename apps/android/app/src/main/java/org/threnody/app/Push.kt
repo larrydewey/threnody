@@ -16,7 +16,13 @@ import uniffi.threnody_ffi.ThrenodyNode
  * Waking with UnifiedPush instead of a permanent connection (Appendix R).
  * Off unless the user turns it on: the push server then sees when this
  * phone is woken and the IP addresses of the contacts that wake it, and
- * the phone no longer sends cover traffic while it sleeps.
+ * the phone gives up the constant cover traffic that hides when its owner
+ * is messaging ([COVER_TRADE] says so where it is turned on).
+ *
+ * The endpoint goes to every mutually approved contact, or only to the
+ * mailboxes the user chose ([mailboxes]): a household's mailbox at home,
+ * whose operator allows the household's push server although it isn't on
+ * a public host (docs/relay-node.md, *A household mailbox*).
  *
  * When on and a distributor gave an endpoint, the app keeps no foreground
  * service in the background: a minute after it leaves the screen it shuts
@@ -30,6 +36,13 @@ object Push {
     private const val KEY = "p256dh"
     private const val AUTH = "auth"
     private const val SINCE = "registered_at"
+    private const val MAILBOXES = "mailboxes"
+    /**
+     * The node refused the endpoint, and why: a private one while it would
+     * go to every contact, or one without Web Push keys for chosen mailboxes.
+     */
+    private const val REFUSED = "refused"
+    private const val REFUSED_WHY = "refused_why"
     /** Our one registration with the distributor. */
     const val INSTANCE = "default"
     /** A fresh endpoint this often, so an old one stops identifying us. */
@@ -41,6 +54,14 @@ object Push {
     /** Longest a wake-up sync runs. */
     const val WAKE_MS = 60_000u
 
+    /**
+     * What push mode gives up, said plainly wherever it is turned on or
+     * described: the constant cover traffic.
+     */
+    const val COVER_TRADE = "Push mode gives up the constant cover traffic that hides when you are " +
+        "messaging. While Threnody sleeps, someone watching your network, or the push server, can tell " +
+        "when messages reach you."
+
     /** A wake-up sync is running: don't sleep under it. */
     @Volatile var waking = false
 
@@ -49,8 +70,50 @@ object Push {
     /** The user turned it on. */
     fun enabled(ctx: Context) = prefs(ctx).getBoolean(ENABLED, false)
 
-    /** On, with an endpoint: the app may sleep in the background. */
-    fun active(ctx: Context) = enabled(ctx) && prefs(ctx).getString(URL, null) != null
+    /**
+     * On, with an endpoint the node took: the app may sleep in the
+     * background. One the node refused (a private push server, while it
+     * would go to every contact) wakes nobody, so the app stays connected.
+     */
+    fun active(ctx: Context) =
+        enabled(ctx) && prefs(ctx).getString(URL, null) != null && !prefs(ctx).getBoolean(REFUSED, false)
+
+    /** The node refused the endpoint: say so where push is set up. */
+    fun refused(ctx: Context) = enabled(ctx) && prefs(ctx).getBoolean(REFUSED, false)
+
+    /** Why the node refused it, in its words. */
+    fun refusedWhy(ctx: Context): String? = prefs(ctx).getString(REFUSED_WHY, null).takeIf { refused(ctx) }
+
+    /**
+     * The mailboxes (fingerprints) the endpoint goes to, or null for every
+     * mutually approved contact.
+     */
+    fun mailboxes(ctx: Context): List<String>? =
+        prefs(ctx).getStringSet(MAILBOXES, null)?.sorted()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Gives the endpoint only to [fps] (null or empty: every mutually
+     * approved contact) and hands that to the node. Returns the node's
+     * refusal, if any, with the choice left as it was.
+     */
+    fun setMailboxes(ctx: Context, node: ThrenodyNode, fps: List<String>?): String? {
+        val before = mailboxes(ctx)
+        val after = fps?.takeIf { it.isNotEmpty() }
+        prefs(ctx).edit().apply {
+            if (after == null) remove(MAILBOXES) else putStringSet(MAILBOXES, after.toSet())
+        }.apply()
+        return try {
+            node.setPushMailboxes(after)
+            // An endpoint refused before may be taken now.
+            apply(ctx, node)
+            null
+        } catch (e: Exception) {
+            prefs(ctx).edit().apply {
+                if (before == null) remove(MAILBOXES) else putStringSet(MAILBOXES, before.toSet())
+            }.apply()
+            e.message ?: "refused"
+        }
+    }
 
     /** At least one UnifiedPush distributor is installed. */
     fun available(ctx: Context) = UnifiedPush.getDistributors(ctx).isNotEmpty()
@@ -70,9 +133,15 @@ object Push {
         }
     }
 
-    /** Turns it off: unregisters, withdraws the endpoint, and stays connected again. */
+    /**
+     * Turns it off: unregisters, withdraws the endpoint, and stays connected
+     * again. The choice of mailboxes stays for next time.
+     */
     fun disable(ctx: Context) {
-        prefs(ctx).edit().clear().apply()
+        val keep = prefs(ctx).getStringSet(MAILBOXES, null)
+        prefs(ctx).edit().clear().apply {
+            if (keep != null) putStringSet(MAILBOXES, keep)
+        }.apply()
         try {
             UnifiedPush.unregister(ctx, INSTANCE)
         } catch (e: Exception) {
@@ -112,17 +181,50 @@ object Push {
                 Threnody.say("! push rotate: ${e.message}")
             }
         }
-        val endpoint = if (active(ctx)) {
+        val endpoint = if (enabled(ctx) && p.getString(URL, null) != null) {
             uniffi.threnody_ffi.PushEndpoint(
                 p.getString(URL, null)!!,
                 p.getString(KEY, null)?.let(::b64),
                 p.getString(AUTH, null)?.let(::b64),
             )
         } else null
-        try {
-            node.setPushEndpoint(endpoint)
-        } catch (e: Exception) {
-            Threnody.say("! push endpoint: ${e.message}")
+        // A private endpoint (the household's push server) is taken only
+        // for chosen mailboxes: choose them before handing it over, and
+        // drop it before going back to every contact.
+        val mailboxes = mailboxes(ctx)
+        val setMailboxes = {
+            try {
+                node.setPushMailboxes(mailboxes)
+            } catch (e: Exception) {
+                Threnody.say("! push mailboxes: ${e.message}")
+            }
+        }
+        val setEndpoint = {
+            val wasActive = active(ctx)
+            var why: String? = null
+            val refused = try {
+                node.setPushEndpoint(endpoint)
+                false
+            } catch (e: Exception) {
+                Threnody.say("! push endpoint: ${e.message}; staying connected")
+                why = e.message
+                endpoint != null
+            }
+            p.edit().putBoolean(REFUSED, refused).putString(REFUSED_WHY, why).apply()
+            if (wasActive && !active(ctx)) {
+                try {
+                    ThrenodyService.start(ctx)
+                } catch (e: Exception) {
+                    Threnody.say("! push: can't stay connected (${e.message})")
+                }
+            }
+        }
+        if (endpoint == null || mailboxes == null) {
+            setEndpoint()
+            setMailboxes()
+        } else {
+            setMailboxes()
+            setEndpoint()
         }
     }
 

@@ -1173,9 +1173,11 @@ class MainActivity : Activity() {
                 node?.let { n -> if (it) Tunnels.enable(ctx, n) else Tunnels.disable(ctx, n) }
             }
             toggle("Wake up with UnifiedPush", { Push.enabled(ctx) }, {
-                if (it) "A push distributor wakes Threnody; no permanent notification"
-                else "Threnody keeps a notification to stay running"
+                if (it) "A push distributor wakes Threnody; no permanent notification. No constant cover " +
+                    "traffic while it sleeps, so when you are messaging can show"
+                else "Threnody keeps a notification to stay running, with constant cover traffic"
             }) { togglePush() }
+            link("Who can wake this phone", pushMailboxesSummary()) { pushMailboxes() }
             if (!Push.active(ctx)) {
                 toggle("Stay reachable when closed", { Reachable.unrestricted(ctx) }, {
                     if (it) "Battery optimisation is off for Threnody, so contacts reach you while it's closed"
@@ -1535,6 +1537,7 @@ class MainActivity : Activity() {
         SecureBuilder(this)
             .setTitle("Wake up with UnifiedPush?")
             .setMessage(
+                Push.COVER_TRADE + "\n\n" +
                 "Threnody stops running in the background, so there is no permanent notification and less " +
                     "battery use. Contacts holding a message for you wake this phone through your push server " +
                     "instead.\n\n" +
@@ -1543,7 +1546,9 @@ class MainActivity : Activity() {
                     "no cover traffic, so sessions start when wake-ups come. Random cover wake-ups make real " +
                     "ones less telling. Messages wait while their holder is offline. Anonymous identities are " +
                     "never woken this way; their messages arrive whenever the app wakes. With WireGuard " +
-                    "tunnels on, the app stays connected.",
+                    "tunnels on, the app stays connected.\n\n" +
+                    "A push server your household runs at home works only for its own mailbox: choose that " +
+                    "mailbox under \u201cWho can wake this phone\u201d.",
             )
             .setPositiveButton("Turn on") { _, _ ->
                 Push.enable(this) { ok ->
@@ -1558,6 +1563,108 @@ class MainActivity : Activity() {
                 }
             }
             .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Who gets the endpoint, without touching the node on the UI thread. */
+    private fun pushMailboxesSummary(): String {
+        val who = when (val n = Push.mailboxes(this)?.size) {
+            null -> "With push on, every approved contact holding a message for you"
+            1 -> "Only the mailbox you chose"
+            else -> "Only the $n mailboxes you chose"
+        }
+        val why = Push.refusedWhy(this) ?: return who
+        return when {
+            why.contains("Web Push keys") ->
+                "$who. Your push distributor gave no encryption keys, which a household's push server needs; staying connected"
+            else -> "$who. Your push server isn't public, so choose your household's mailbox; staying connected until then"
+        }
+    }
+
+    /**
+     * Chooses who gets this phone's push endpoint: every mutually approved
+     * contact, or only chosen mailboxes (the household's mailbox at home,
+     * whose operator allows the household's push server). Contacts left out
+     * can't wake the phone; what they hold waits in a mailbox you share, or
+     * until Threnody next connects.
+     */
+    private fun pushMailboxes() {
+        val n = node ?: return
+        Threading.background {
+            val contacts = n.contacts().filter { it.mutuallyApproved && !it.blocked }
+            val chosen = Push.mailboxes(this).orEmpty().toSet()
+            runOnUiThread {
+                val names = contacts.map { it.name ?: Threnody.short(it.fingerprint) }
+                val on = BooleanArray(contacts.size) { contacts[it].fingerprint in chosen }
+                SecureBuilder(this)
+                    .setTitle("Who can wake this phone")
+                    .setMultiChoiceItems(names.toTypedArray(), on) { _, i, c -> on[i] = c }
+                    .setPositiveButton("Only these") { _, _ ->
+                        val pick = contacts.filterIndexed { i, _ -> on[i] }.map { it.fingerprint }
+                        applyPushMailboxes(n, pick.ifEmpty { null })
+                    }
+                    .setNeutralButton("Every contact") { _, _ -> applyPushMailboxes(n, null) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun applyPushMailboxes(n: uniffi.threnody_ffi.ThrenodyNode, pick: List<String>?) {
+        Threading.background {
+            val refused = Push.setMailboxes(this, n, pick)
+            runOnUiThread {
+                // Household builds: with the household's mailbox chosen,
+                // push is the default, offered here with what it gives up.
+                if (refused == null && pick != null && BuildConfig.HOUSEHOLD_PUSH && !Push.enabled(this)) {
+                    householdPush()
+                    return@runOnUiThread
+                }
+                Toast.makeText(
+                    this,
+                    when {
+                        refused != null -> "Not changed: $refused"
+                        pick == null -> "Every approved contact can wake this phone"
+                        else -> "Only the chosen mailboxes can wake this phone; other contacts' messages " +
+                            "wait until it next connects"
+                    },
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * Household builds ([BuildConfig.HOUSEHOLD_PUSH]): once the household's
+     * mailbox is chosen, push is the default. Setup says plainly what it
+     * gives up, and staying connected is one tap away.
+     */
+    private fun householdPush() {
+        if (!Push.available(this)) {
+            Toast.makeText(this, "No push distributor yet: staying connected", Toast.LENGTH_LONG).show()
+            return
+        }
+        SecureBuilder(this)
+            .setTitle("Use push with your household's mailbox?")
+            .setMessage(
+                Push.COVER_TRADE + "\n\n" +
+                    "Threnody then sleeps in the background, and your household's mailbox wakes it through your " +
+                    "push server at home when a message comes. You can turn this off under \u201cWake up with " +
+                    "UnifiedPush\u201d.",
+            )
+            .setPositiveButton("Use push") { _, _ ->
+                Push.enable(this) { ok ->
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            if (ok) "Wake-ups on: Threnody sleeps a minute after you leave it"
+                            else "No push distributor chosen; staying connected",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton("Stay connected", null)
             .show()
     }
 
