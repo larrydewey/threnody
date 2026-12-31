@@ -1006,3 +1006,46 @@ async fn rendezvous_goes_through_a_circuit_when_one_can_be_built() {
             .any(|s| s.peer == alice.0.identity())
     );
 }
+
+/// `port_map: false` (the CLI's `--no-portmap`) leaves the router alone,
+/// while the rest of reachability still starts; by default the node asks.
+#[tokio::test]
+async fn port_mapping_can_be_left_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let asks = |e: &Event| matches!(e, Event::ReachNote { note } if note.contains("forward port"));
+    let cfg = ReachConfig {
+        bootstrap: Some(vec!["127.0.0.1:1".into()]),
+        reflectors: vec![],
+        loopback: true,
+        ..ReachConfig::default()
+    };
+
+    let (quiet, mut qrx) = node(&dir, "quiet");
+    quiet.set_reach(true);
+    quiet.listen_quic("127.0.0.1:0").await.unwrap();
+    quiet
+        .start_reach(ReachConfig {
+            port_map: false,
+            ..cfg.clone()
+        })
+        .unwrap();
+    assert!(quiet.reach_enabled());
+    let asked = timeout(Duration::from_secs(3), async {
+        loop {
+            match qrx.recv().await {
+                Some(e) if asks(&e) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(!asked, "no request to the router with port mapping off");
+
+    let (asking, mut arx) = node(&dir, "asking");
+    asking.set_reach(true);
+    asking.listen_quic("127.0.0.1:0").await.unwrap();
+    asking.start_reach(cfg).unwrap();
+    next(&mut arx, 10, asks).await;
+}

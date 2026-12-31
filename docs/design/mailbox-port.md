@@ -11,7 +11,7 @@ What the port does:
 - **Anyone can start a handshake.** A Threnody responder reveals its identity key to whoever initiates (SIGMA-I, Appendix A, *Identity hiding*); only connections from local addresses must first show they are a mutually approved contact. So a port scan that speaks Threnody learns that the address runs Threnody and the mailbox's identity key.
 - **Only approved contacts get a session.** With `--policy approved`, a handshake from anyone else ends in a refused session. The handshake and frame parsers it exposes are fuzzed and mutation-tested, and the systemd unit in `relay-node.md` confines the process.
 - **Strangers are bounded** before approval matters (Appendix A: 64 stranger sessions, 4 per network, paced reads), and anonymous deposits need a deposit-key tag (Appendix H).
-- **The node may open it by itself.** With internet reachability on (the default), the node asks the router to forward its port (UPnP, PCP, NAT-PMP; Appendix N, section 0). At home that creates a public entrance without anyone deciding to. `--no-rendezvous` turns that off, but also the DHT records that keep an invite link working when the home address changes, so a household that turns it off needs a stable address or a dynamic DNS name in the invite. A narrower switch (port mapping off, DHT on) would be a small addition.
+- **The node may open it by itself.** With internet reachability on (the default), the node asks the router to forward its port (UPnP, PCP, NAT-PMP; Appendix N, section 0). At home that creates a public entrance without anyone deciding to. `--no-portmap` turns off only that, and keeps the DHT records that keep an invite link working when the home address changes. (`--no-rendezvous` turns off both, so a household that uses it needs a stable address or a dynamic DNS name in the invite.)
 
 ## Alternatives that avoid the port
 
@@ -49,5 +49,5 @@ Phones and the mailbox find each other in the DHT and punch through both NATs (A
 
 ## Recommendation
 
-- **Now (household step 1):** keep port 7450 as the documented exception, forwarded by the household itself, with `--policy approved` and the hardened unit, and decide `--no-rendezvous` knowingly.
+- **Now (household step 1):** keep port 7450 as the documented exception, forwarded by the household itself, with `--policy approved`, `--no-portmap` and the hardened unit.
 - **Next:** option 1 for household phones once Ostium carries a session stream, which removes the port for the household case; option 2 for contacts outside the household together with mailbox hints. With both, the port can close.

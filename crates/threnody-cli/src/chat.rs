@@ -42,6 +42,9 @@ pub struct Options {
     pub discover: Option<u16>,
     /// Reach contacts across the internet (DHT rendezvous, hole punching).
     pub rendezvous: bool,
+    /// Ask the router to forward our port (UPnP, PCP, NAT-PMP) while
+    /// reaching contacts across the internet.
+    pub port_map: bool,
     /// Always-on approved contact: keep a session to it so address
     /// updates reach it immediately, in the background too.
     pub anchor: Option<String>,
@@ -318,12 +321,18 @@ pub async fn run(opts: Options) -> Result<()> {
                 });
             match node.start_reach(ReachConfig {
                 anchor,
+                port_map: opts.port_map,
                 ..ReachConfig::default()
             }) {
                 Ok(()) => say!(
                     "QUIC on udp/{}; reaching approved contacts across the internet \
-                     (public DHT rendezvous; --no-rendezvous turns it off)",
-                    q.port()
+                     (public DHT rendezvous; --no-rendezvous turns it off){}",
+                    q.port(),
+                    if opts.port_map {
+                        ""
+                    } else {
+                        "; not asking the router to forward the port (--no-portmap)"
+                    }
                 ),
                 Err(e) => say!("! internet reachability unavailable: {e}"),
             }

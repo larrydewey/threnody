@@ -132,6 +132,12 @@ pub struct ReachConfig {
     /// (direct or through a relay circuit). It carries our address
     /// updates immediately, and its circuit's death means we moved.
     pub anchor: Option<PublicIdentity>,
+    /// Ask the router to forward our port (UPnP, PCP, NAT-PMP). On by
+    /// default. Off, nothing goes to the router and the rest of
+    /// reachability (records in the DHT, hole punching, the anchor) runs
+    /// as before: for a machine whose port forward, if any, its owner
+    /// sets up by hand, such as a household's mailbox at home.
+    pub port_map: bool,
 }
 
 impl Default for ReachConfig {
@@ -147,6 +153,7 @@ impl Default for ReachConfig {
             loopback: false,
             local_candidates: true,
             anchor: None,
+            port_map: true,
         }
     }
 }
@@ -619,7 +626,9 @@ impl Node {
         }
         let cfg = Arc::new(cfg);
         *lock(&self.rdv().cfg) = Some(cfg.clone());
-        if let Some(port) = std::num::NonZeroU16::new(self.quic_addr().map_or(0, |a| a.port())) {
+        if cfg.port_map
+            && let Some(port) = std::num::NonZeroU16::new(self.quic_addr().map_or(0, |a| a.port()))
+        {
             let node = self.clone();
             tokio::spawn(async move { crate::portmap::run(node, port).await });
         }

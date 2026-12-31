@@ -199,6 +199,13 @@ enum Cmd {
         /// over QUIC still work on addresses you dial.
         #[arg(long)]
         no_rendezvous: bool,
+        /// Never ask the router to forward the listening port (UPnP, PCP,
+        /// NAT-PMP), while still reaching contacts across the internet:
+        /// records in the DHT and hole punching stay on. For a machine
+        /// whose port is forwarded by hand or not at all, such as a
+        /// household's mailbox at home (docs/relay-node.md).
+        #[arg(long)]
+        no_portmap: bool,
         /// Always-on approved contact (name or fingerprint) to keep a
         /// session with for instant address updates (Appendix N).
         #[arg(long)]
@@ -1067,6 +1074,7 @@ fn main() -> Result<()> {
             wg_apply,
             no_discover,
             no_rendezvous,
+            no_portmap,
             anchor,
             discover_port,
             ble,
@@ -1150,6 +1158,7 @@ fn main() -> Result<()> {
                 },
                 discover: (!no_discover && !persona).then_some(discover_port),
                 rendezvous: !no_rendezvous && !persona,
+                port_map: !no_portmap,
                 anchor,
                 ble: ble && !persona,
                 wifi_direct: wifi_direct && !persona,
