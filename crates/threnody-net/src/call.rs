@@ -127,6 +127,15 @@ impl Call {
     }
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CallState {
     current: Option<Call>,
@@ -151,6 +160,13 @@ impl Node {
     /// onion attempt first. Whichever path comes up first carries the
     /// call; a relayed one moves to a direct path later if it can (see
     /// `upgrade_path`). It gives up after [`CALL_REACH_TIMEOUT`].
+    ///
+    /// A callee's phone that sleeps in push mode is found by none of
+    /// those, so we also ask for it to be rung (Appendix R, *Rings*): by
+    /// its mailboxes, or by us if we hold its endpoint. Once woken, it
+    /// dials its contacts, us among them. We ask at the start and once
+    /// more [`crate::grant::RING_AGAIN`] later; each answer is an
+    /// [`Event::Ring`].
     pub async fn reach_for_call(&self, peer: &PublicIdentity) -> Result<()> {
         let devices = self.call_devices(peer);
         let connected = || self.sessions().iter().any(|s| devices.contains(&s.peer));
@@ -178,20 +194,44 @@ impl Node {
                 }
             })
         };
+        let rang = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ring = {
+            let (node, devices, rang) = (self.clone(), devices.clone(), rang.clone());
+            tokio::spawn(async move {
+                let first = node.ring_for_call(&devices).await;
+                lock(&rang).extend(first);
+                tokio::time::sleep(crate::grant::RING_AGAIN).await;
+                let again = node.ring_for_call(&devices).await;
+                lock(&rang).extend(again);
+            })
+        };
+        // Given up on (the caller hung up while we looked, say): no more
+        // rings go.
+        let _ring_guard = AbortOnDrop(ring.abort_handle());
         let deadline = tokio::time::Instant::now() + CALL_REACH_TIMEOUT;
         // A session that comes up later would replace the one carrying
         // the call: stop the other attempts once one has won.
         let stop = || {
             dial.abort();
             relay.abort();
+            ring.abort();
         };
         while !connected() {
             if tokio::time::Instant::now() >= deadline {
                 stop();
+                use crate::grant::RingStatus;
+                let rang = lock(&rang);
                 return Err(NetError::NotAllowed(
-                    "couldn't reach them: they may be offline, or no network path \
-                     between you is open"
-                        .into(),
+                    if rang.contains(&RingStatus::Rang) {
+                        "couldn't reach them: their phone was woken but didn't connect in time"
+                    } else if rang.contains(&RingStatus::Budget) {
+                        "couldn't reach them: their phone sleeps, and it was woken too often \
+                         lately to wake it again now"
+                    } else {
+                        "couldn't reach them: they may be offline, or no network path \
+                         between you is open"
+                    }
+                    .into(),
                 ));
             }
             tokio::time::sleep(REACH_CHECK_EVERY).await;

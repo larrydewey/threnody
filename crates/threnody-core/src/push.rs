@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! PushReg = { ? 1: url tstr, ? 2: p256dh bstr(65), ? 3: auth bstr(16),
-//!             ? 4: dummies_per_day uint, ? 5: expires_ms uint }
+//!             ? 4: dummies_per_day uint, ? 5: expires_ms uint, ? 6: ring bool }
 //! ```
 //!
 //! An empty map withdraws the endpoint. The wake-up itself carries nothing:
@@ -50,6 +50,11 @@ pub struct PushTarget {
     pub dummies_per_day: u8,
     /// When the contact forgets it (capped at [`MAX_KEEP_MS`] from receipt).
     pub expires_ms: u64,
+    /// The device lets whoever holds this endpoint wake it at once for a
+    /// call (a *ring*, Appendix R), without the jitter and spacing of other
+    /// wake-ups, inside the same hourly cap. Off unless the device says so;
+    /// older devices never do (key 6 is left out when false).
+    pub ring: bool,
 }
 
 /// A registration, or its withdrawal (`None`).
@@ -351,7 +356,7 @@ impl PushReg {
             });
         };
         cbor::to_vec(t.url.len() + 128, |e| {
-            e.map_len(3 + 2 * usize::from(t.keys.is_some()))?;
+            e.map_len(3 + 2 * usize::from(t.keys.is_some()) + usize::from(t.ring))?;
             e.u8(1)?.str(&t.url)?;
             if let Some(k) = &t.keys {
                 e.u8(2)?.bytes(&k.p256dh)?;
@@ -359,6 +364,9 @@ impl PushReg {
             }
             e.u8(4)?.u8(t.dummies_per_day)?;
             e.u8(5)?.u64(t.expires_ms)?;
+            if t.ring {
+                e.u8(6)?.bool(true)?;
+            }
             Ok(())
         })
     }
@@ -396,6 +404,7 @@ impl PushReg {
     fn decode_unchecked(b: &[u8]) -> Result<Self> {
         let mut dec = Decoder::new(b);
         let (mut url, mut p256dh, mut auth, mut dummies, mut expires) = (None, None, None, 0, 0);
+        let mut ring = false;
         read_map(&mut dec, |k, d| {
             match k {
                 1 => url = Some(d.str()?.to_owned()),
@@ -403,6 +412,7 @@ impl PushReg {
                 3 => auth = Some(fixed_bytes::<16>(d)?),
                 4 => dummies = d.u8()?,
                 5 => expires = d.u64()?,
+                6 => ring = d.bool()?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -424,6 +434,7 @@ impl PushReg {
             keys,
             dummies_per_day: dummies,
             expires_ms: expires,
+            ring,
         })))
     }
 }
@@ -445,6 +456,7 @@ mod tests {
             }),
             dummies_per_day: 4,
             expires_ms: 123,
+            ring: false,
         }
     }
 
@@ -452,9 +464,24 @@ mod tests {
     fn registrations_round_trip() {
         let mut plain = target();
         plain.keys = None;
-        for r in [PushReg(Some(target())), PushReg(Some(plain)), PushReg(None)] {
+        let mut rings = target();
+        rings.ring = true;
+        for r in [
+            PushReg(Some(target())),
+            PushReg(Some(plain)),
+            PushReg(Some(rings.clone())),
+            PushReg(None),
+        ] {
             assert_eq!(PushReg::decode(&r.encode().unwrap()).unwrap(), r);
         }
+        // Without rings, key 6 is left out, so older contacts see the same
+        // registration as before.
+        let enc = PushReg(Some(target())).encode().unwrap();
+        assert_eq!(
+            enc.len() + 2,
+            PushReg(Some(rings)).encode().unwrap().len(),
+            "ring adds only its key"
+        );
     }
 
     #[test]

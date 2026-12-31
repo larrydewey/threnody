@@ -3,10 +3,14 @@
 //!
 //! ```text
 //! MailboxMsg = { 0: op, ? 1: to (32), ? 2: sealed, ? 3: status, ? 4: ref }
-//! op: 1 deposit, 2 deliver, 3 receipt (status 0 declined, 1 held, 2 delivered now)
+//! op: 1 deposit, 2 deliver, 3 receipt (status 0 declined, 1 held, 2 delivered now),
+//!     4 deposit key (2: key), 5 grant (asked: 3: flags, 1 to replace the
+//!     key; answered: ? 2: MailboxHint), 6 ring (1: to, 4: ref), 7 ring answer
+//!     (1: to, 3: status, 4: ref), 8 mailbox hint (? 2: MailboxHint; none withdraws)
 //! ```
 //!
-//! A deposit may carry a `ref`, which its receipt repeats.
+//! A deposit may carry a `ref`, which its receipt repeats. Ops 5 to 8 are
+//! in `grant` (Appendix H, *Mailbox hints*; Appendix R, *Rings*).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -25,6 +29,11 @@ use crate::node::{Event, FallbackPath, Node, Shared, lock};
 pub const MAX_HELD_MESSAGES: usize = 100;
 pub const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HOLD_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+/// Of a recipient's places, those that deposits under its grant key
+/// (Appendix H, *Mailbox hints*) may take at most: a leaked key fills
+/// these, never the places kept for our own contacts' deposits.
+pub const MAX_GRANTED_MESSAGES: usize = MAX_HELD_MESSAGES / 2;
+pub const MAX_GRANTED_BYTES: usize = MAX_HELD_BYTES / 2;
 /// How long a direct deposit waits for its receipt before the sender
 /// counts it declined.
 pub const RECEIPT_WAIT: Duration = Duration::from_secs(120);
@@ -56,7 +65,7 @@ impl DepositStatus {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum MailboxMsg {
+pub(crate) enum MailboxMsg {
     Deposit {
         to: [u8; 32],
         sealed: Vec<u8>,
@@ -75,6 +84,31 @@ enum MailboxMsg {
     Key {
         key: [u8; 32],
     },
+    /// A contact asks us, as its mailbox, for a grant key (a new one with
+    /// `rotate`, which ends every hint it handed out).
+    GrantAsk {
+        rotate: bool,
+    },
+    /// Our grant for the asking contact, as the hint it passes on; `None`
+    /// while we have no meeting point to offer.
+    Grant {
+        hint: Option<Vec<u8>>,
+    },
+    /// Wake `to` at once for a call.
+    Ring {
+        to: [u8; 32],
+        reference: u64,
+    },
+    /// What we did with a ring.
+    Rang {
+        to: [u8; 32],
+        status: crate::grant::RingStatus,
+        reference: u64,
+    },
+    /// Where to leave messages for the sender (`None`: forget it).
+    Hint {
+        hint: Option<Vec<u8>>,
+    },
 }
 
 /// Where a mailbox keeps its deposit key. Every mutually approved contact
@@ -87,10 +121,15 @@ enum MailboxMsg {
 pub(crate) const DEPOSIT_KEY_STATE: &str = "deposit-key";
 
 impl MailboxMsg {
-    fn encode(&self) -> threnody_core::Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> threnody_core::Result<Vec<u8>> {
         let size = match self {
             Self::Deposit { sealed, .. } | Self::Deliver { sealed } => sealed.len(),
-            Self::Receipt { .. } | Self::Key { .. } => 0,
+            Self::Grant { hint } | Self::Hint { hint } => hint.as_ref().map_or(0, Vec::len),
+            Self::Receipt { .. }
+            | Self::Key { .. }
+            | Self::GrantAsk { .. }
+            | Self::Ring { .. }
+            | Self::Rang { .. } => 0,
         } + 64;
         cbor::to_vec(size, |e| {
             match self {
@@ -115,6 +154,36 @@ impl MailboxMsg {
                 Self::Key { key } => {
                     e.map_len(2)?.u8(0)?.u8(4)?;
                     e.u8(2)?.bytes(key)?;
+                }
+                Self::GrantAsk { rotate } => {
+                    e.map_len(2)?.u8(0)?.u8(5)?;
+                    e.u8(3)?.u8(u8::from(*rotate))?;
+                }
+                Self::Grant { hint } | Self::Hint { hint } => {
+                    let op = if matches!(self, Self::Grant { .. }) {
+                        5
+                    } else {
+                        8
+                    };
+                    e.map_len(1 + usize::from(hint.is_some()))?.u8(0)?.u8(op)?;
+                    if let Some(h) = hint {
+                        e.u8(2)?.bytes(h)?;
+                    }
+                }
+                Self::Ring { to, reference } => {
+                    e.map_len(3)?.u8(0)?.u8(6)?;
+                    e.u8(1)?.bytes(to)?;
+                    e.u8(4)?.u64(*reference)?;
+                }
+                Self::Rang {
+                    to,
+                    status,
+                    reference,
+                } => {
+                    e.map_len(4)?.u8(0)?.u8(7)?;
+                    e.u8(1)?.bytes(to)?;
+                    e.u8(3)?.u8(*status as u8)?;
+                    e.u8(4)?.u64(*reference)?;
                 }
                 Self::Receipt {
                     to,
@@ -165,6 +234,26 @@ impl MailboxMsg {
                     .try_into()
                     .map_err(|_| threnody_core::Error::Malformed("deposit key"))?,
             },
+            // Asked for, it carries flags (key 3) and nothing else;
+            // answered, the hint, or nothing while there is none.
+            5 => match status {
+                Some(f) if f > 1 || sealed.is_some() => {
+                    return Err(threnody_core::Error::Malformed("grant flags"));
+                }
+                Some(f) => Self::GrantAsk { rotate: f == 1 },
+                None => Self::Grant { hint: sealed },
+            },
+            6 => Self::Ring {
+                to: required(to, "recipient")?,
+                reference: required(reference, "ring ref")?,
+            },
+            7 => Self::Rang {
+                to: required(to, "recipient")?,
+                status: crate::grant::RingStatus::from_wire(required(status, "ring status")?)
+                    .ok_or(threnody_core::Error::Malformed("ring status"))?,
+                reference: required(reference, "ring ref")?,
+            },
+            8 => Self::Hint { hint: sealed },
             3 => Self::Receipt {
                 to: required(to, "recipient")?,
                 status: match required(status, "deposit status")? {
@@ -192,6 +281,9 @@ struct Held {
     /// Out to the recipient in this run, waiting for its acknowledgement
     /// (not saved: after a restart it goes again).
     sent: bool,
+    /// Left under the recipient's grant key: counts against
+    /// [`MAX_GRANTED_MESSAGES`] and [`MAX_GRANTED_BYTES`].
+    granted: bool,
 }
 
 /// Whether a delivery of `sealed` is too large for the acknowledgement
@@ -203,20 +295,44 @@ fn kept_until_acked(sealed: &[u8]) -> bool {
 }
 
 impl MailboxStore {
+    #[cfg(test)]
     fn hold(&mut self, to: [u8; 32], sealed: Vec<u8>, now: u64, sent: bool) -> bool {
+        self.hold_as(to, sealed, now, sent, false)
+    }
+
+    /// [`MailboxStore::hold`], for a deposit under `to`'s grant key when
+    /// `granted`: those have only part of `to`'s places.
+    fn hold_as(
+        &mut self,
+        to: [u8; 32],
+        sealed: Vec<u8>,
+        now: u64,
+        sent: bool,
+        granted: bool,
+    ) -> bool {
         let q = self.held.entry(to).or_default();
         q.retain(|h| now.saturating_sub(h.at) < MAX_HOLD_MS);
         let bytes: usize = q.iter().map(|h| h.sealed.len()).sum();
+        let (g_count, g_bytes) = q
+            .iter()
+            .filter(|h| h.granted)
+            .fold((0, 0), |(n, b), h| (n + 1, b + h.sealed.len()));
         if q.len() >= MAX_HELD_MESSAGES
             || bytes + sealed.len() > MAX_HELD_BYTES
+            || (granted
+                && (g_count >= MAX_GRANTED_MESSAGES || g_bytes + sealed.len() > MAX_GRANTED_BYTES))
             || q.iter().any(|h| h.sealed == sealed)
         {
+            if q.is_empty() {
+                self.held.remove(&to);
+            }
             return false;
         }
         q.push(Held {
             at: now,
             sealed,
             sent,
+            granted,
         });
         true
     }
@@ -282,6 +398,14 @@ impl MailboxStore {
         self.held.remove(to.as_bytes()).is_some()
     }
 
+    /// Tests only: how many held for `to` came under its grant key.
+    #[cfg(test)]
+    pub(crate) fn granted_for(&self, to: &[u8; 32]) -> usize {
+        self.held
+            .get(to)
+            .map_or(0, |q| q.iter().filter(|h| h.granted).count())
+    }
+
     pub(crate) fn held_for(&self) -> usize {
         self.held.values().map(Vec::len).sum()
     }
@@ -294,13 +418,29 @@ impl MailboxStore {
             .map(|h| h.sealed.len() + 48)
             .sum::<usize>()
             + 64;
-        cbor::to_vec(size, |e| {
-            e.map_len(2)?;
+        // Which entries (by position in key 1) came under a grant: apart,
+        // so a version without grants still reads the rest.
+        let granted: Vec<u64> = self
+            .held
+            .values()
+            .flatten()
+            .enumerate()
+            .filter(|(_, h)| h.granted)
+            .map(|(i, _)| i as u64)
+            .collect();
+        cbor::to_vec(size + granted.len() * 9, |e| {
+            e.map_len(2 + usize::from(!granted.is_empty()))?;
             e.u8(0)?.u64(STATE_VERSION)?;
             e.u8(1)?.array_len(self.held_for())?;
             for (to, q) in &self.held {
                 for h in q {
                     e.array_len(3)?.bytes(to)?.u64(h.at)?.bytes(&h.sealed)?;
+                }
+            }
+            if !granted.is_empty() {
+                e.u8(2)?.array_len(granted.len())?;
+                for i in &granted {
+                    e.u64(*i)?;
                 }
             }
             Ok(())
@@ -311,6 +451,9 @@ impl MailboxStore {
         let mut dec = Decoder::new(b);
         let mut me = Self::default();
         let mut ver = None;
+        // Each entry's place: its recipient and position there.
+        let mut order: Vec<([u8; 32], usize)> = Vec::new();
+        let mut granted = Vec::new();
         read_map(&mut dec, |k, d| {
             match k {
                 0 => ver = Some(d.u64()?),
@@ -321,11 +464,19 @@ impl MailboxStore {
                         }
                         let to = fixed_bytes::<32>(d)?;
                         let t = d.u64()?;
-                        me.held.entry(to).or_default().push(Held {
+                        let q = me.held.entry(to).or_default();
+                        order.push((to, q.len()));
+                        q.push(Held {
                             at: t,
                             sealed: d.bytes()?.to_vec(),
                             sent: false,
+                            granted: false,
                         });
+                    }
+                }
+                2 => {
+                    for _ in 0..d.array_len()? {
+                        granted.push(d.u64()?);
                     }
                 }
                 _ => return Ok(false),
@@ -333,6 +484,15 @@ impl MailboxStore {
             Ok(true)
         })?;
         finish(&dec)?;
+        for i in granted {
+            let held = usize::try_from(i)
+                .ok()
+                .and_then(|i| order.get(i))
+                .and_then(|(to, at)| me.held.get_mut(to)?.get_mut(*at));
+            if let Some(h) = held {
+                h.granted = true;
+            }
+        }
         if ver != Some(STATE_VERSION) {
             return Err(threnody_core::Error::Malformed("mailbox version"));
         }
@@ -530,7 +690,7 @@ fn deposit_ref(m: &AppMessage, to: &[u8; 32]) -> Option<u64> {
 }
 
 impl Node {
-    fn mailbox_send(&self, to: &PublicIdentity, m: &MailboxMsg) -> bool {
+    pub(crate) fn mailbox_send(&self, to: &PublicIdentity, m: &MailboxMsg) -> bool {
         m.encode()
             .ok()
             .is_some_and(|b| self.send(to, AppMessage::Mailbox(b)).is_ok())
@@ -664,7 +824,8 @@ impl Node {
     }
 
     /// Seals `msg` for `dest` and leaves it with the live mailboxes (only
-    /// with `only`, if given).
+    /// with `only`, if given), and at the mailbox `dest`'s hint names
+    /// (Appendix H, *Mailbox hints*) when that isn't one of them.
     fn deposit(
         &self,
         dest: &PublicIdentity,
@@ -686,12 +847,26 @@ impl Node {
             mailboxes.retain(|m| m == only);
             hidden.retain(|m| m == only);
         }
+        // Always through a circuit to its meeting point, tagged with the
+        // grant key `dest` handed us.
+        let hint = only
+            .is_none()
+            .then(|| self.hint_for(dest))
+            .flatten()
+            .filter(|h| {
+                tokio::runtime::Handle::try_current().is_ok()
+                    && !mailboxes.iter().any(|m| *m.as_bytes() == h.mailbox)
+            });
         let hidden_only = hidden_only && self.prefer_onion();
         if hidden_only && hidden.is_empty() {
-            return Err(NetError::NoRoute(format!(
-                "{} (no onion circuit to a mailbox)",
-                dest.fingerprint()
-            )));
+            if hint.is_none() {
+                return Err(NetError::NoRoute(format!(
+                    "{} (no onion circuit to a mailbox)",
+                    dest.fingerprint()
+                )));
+            }
+            // Only the hint's mailbox, never a direct deposit.
+            mailboxes.clear();
         }
         let sealed = {
             let mut book = lock(&self.shared.bundles);
@@ -700,11 +875,12 @@ impl Node {
             sealed
         };
         let handle = tokio::runtime::Handle::try_current().ok();
+        let hinted = usize::from(hint.is_some());
         let asked = if hidden.is_empty() {
             mailboxes.len()
         } else {
             hidden.len()
-        };
+        } + hinted;
         let placement = match keep {
             Some(tag) if asked > 0 => {
                 let r = lock(&self.shared.placements).open(*dest, msg.clone(), tag, asked);
@@ -714,6 +890,26 @@ impl Node {
             _ => None,
         };
         let sealed = std::sync::Arc::new(sealed);
+        if let (Some(handle), Some(h)) = (&handle, hint) {
+            let (node, dest, sealed) = (self.clone(), *dest, sealed.clone());
+            handle.spawn(async move {
+                let status = node
+                    .hint_deposit(&h, &dest, &sealed)
+                    .await
+                    .unwrap_or(DepositStatus::Declined);
+                if let Ok(m) = PublicIdentity::from_bytes(&h.mailbox) {
+                    node.emit(Event::DepositReceipt {
+                        mailbox: m,
+                        to: dest,
+                        status,
+                        anonymous: true,
+                    });
+                }
+                if let Some(r) = placement {
+                    node.placement_answer(r, status);
+                }
+            });
+        }
         if let (Some(handle), false) = (handle, hidden.is_empty()) {
             for m in &hidden {
                 let (node, m, dest, sealed) = (self.clone(), *m, *dest, sealed.clone());
@@ -747,7 +943,7 @@ impl Node {
                     }
                 });
             }
-            return Ok(hidden.len());
+            return Ok(hidden.len() + hinted);
         }
         // No circuit reaches any mailbox (with onion routing on, the app
         // hears so: each mailbox learns who writes to `dest`).
@@ -762,13 +958,13 @@ impl Node {
                 self.save_placements();
             }
         }
-        if n == 0 {
+        if n == 0 && hinted == 0 {
             return Err(NetError::NoRoute(format!(
                 "{} (no mailbox neighbour online)",
                 dest.fingerprint()
             )));
         }
-        Ok(n)
+        Ok(n + hinted)
     }
 
     /// Deposits `sealed` for `dest` with `mailbox` directly. With a
@@ -1085,6 +1281,15 @@ impl Node {
                     lock(&self.shared.deposit_keys).insert(from, key);
                 }
             }
+            MailboxMsg::GrantAsk { rotate } => self.on_grant_ask(from, rotate),
+            MailboxMsg::Grant { hint } => self.on_grant(from, hint.as_deref()),
+            MailboxMsg::Ring { to, reference } => self.on_ring(from, to, reference),
+            MailboxMsg::Rang {
+                to,
+                status,
+                reference,
+            } => self.on_rang(from, to, status, reference),
+            MailboxMsg::Hint { hint } => self.on_hint(from, hint.as_deref()),
             MailboxMsg::Receipt {
                 to,
                 status,
@@ -1124,6 +1329,17 @@ impl Node {
     /// The depositor is either a mutual neighbour or anonymous, arriving
     /// over an onion circuit a mutual neighbour carried to us.
     pub(crate) fn store_deposit(&self, to: [u8; 32], sealed: Vec<u8>) -> DepositStatus {
+        self.store_deposit_as(to, sealed, false)
+    }
+
+    /// [`Node::store_deposit`]; with `granted`, it came under `to`'s grant
+    /// key (Appendix H, *Mailbox hints*) and has only part of its places.
+    pub(crate) fn store_deposit_as(
+        &self,
+        to: [u8; 32],
+        sealed: Vec<u8>,
+        granted: bool,
+    ) -> DepositStatus {
         let Ok(dest) = PublicIdentity::from_bytes(&to) else {
             return DepositStatus::Declined;
         };
@@ -1135,7 +1351,7 @@ impl Node {
             // we restart before then.
             let kept = kept_until_acked(&sealed) && {
                 let mut mb = lock(&self.shared.mailbox);
-                let kept = mb.hold(to, sealed.clone(), now_ms(), true);
+                let kept = mb.hold_as(to, sealed.clone(), now_ms(), true, granted);
                 if kept {
                     self.shared.persist_mailbox(&mb);
                 }
@@ -1155,7 +1371,7 @@ impl Node {
         }
         let held = {
             let mut mb = lock(&self.shared.mailbox);
-            let held = mb.hold(to, sealed, now_ms(), false);
+            let held = mb.hold_as(to, sealed, now_ms(), false, granted);
             if held {
                 self.shared.persist_mailbox(&mb);
             }
@@ -1414,6 +1630,25 @@ mod tests {
                 to: [2; 32],
                 status: DepositStatus::Declined,
                 reference: Some(u64::MAX),
+            },
+            MailboxMsg::GrantAsk { rotate: false },
+            MailboxMsg::GrantAsk { rotate: true },
+            MailboxMsg::Grant { hint: None },
+            MailboxMsg::Grant {
+                hint: Some(vec![5, 6]),
+            },
+            MailboxMsg::Ring {
+                to: [3; 32],
+                reference: 9,
+            },
+            MailboxMsg::Rang {
+                to: [3; 32],
+                status: crate::grant::RingStatus::Budget,
+                reference: 9,
+            },
+            MailboxMsg::Hint { hint: None },
+            MailboxMsg::Hint {
+                hint: Some(vec![7]),
             },
         ] {
             assert_eq!(MailboxMsg::decode(&m.encode().unwrap()).unwrap(), m);
@@ -1710,5 +1945,42 @@ mod tests {
         assert_eq!(again.take(&id, 1).0, vec![big.clone()]);
         assert!(again.delivered(&id, &big) && !again.delivered(&id, &big));
         assert_eq!(again.held_for(), 0);
+    }
+
+    #[test]
+    fn granted_deposits_take_only_part_of_the_places() {
+        let id = threnody_core::Identity::from_seed(&[2; 32]).public();
+        let to = *id.as_bytes();
+        let mut mb = MailboxStore::default();
+        for i in 0..MAX_GRANTED_MESSAGES {
+            assert!(mb.hold_as(to, vec![1, i as u8], 0, false, true));
+        }
+        assert!(
+            !mb.hold_as(to, vec![2, 0], 0, false, true),
+            "a grant's places are full"
+        );
+        // Our own contacts' deposits still have the rest.
+        for i in MAX_GRANTED_MESSAGES..MAX_HELD_MESSAGES {
+            assert!(mb.hold(to, vec![3, i as u8], 0, false));
+        }
+        assert!(!mb.hold(to, vec![4], 0, false));
+        // Which came under the grant survives a restart.
+        let mut again = MailboxStore::decode(&mb.encode().unwrap()).unwrap();
+        let (out, _) = again.take(&id, 1);
+        assert_eq!(out.len(), MAX_HELD_MESSAGES);
+        let mut again = MailboxStore::decode(&mb.encode().unwrap()).unwrap();
+        assert!(!again.hold_as(to, vec![5], 0, false, true));
+        // Bytes count too.
+        let other = threnody_core::Identity::from_seed(&[3; 32]).public();
+        let mut mb = MailboxStore::default();
+        assert!(mb.hold_as(
+            *other.as_bytes(),
+            vec![0; MAX_GRANTED_BYTES],
+            0,
+            false,
+            true
+        ));
+        assert!(!mb.hold_as(*other.as_bytes(), vec![1], 0, false, true));
+        assert!(mb.hold(*other.as_bytes(), vec![1], 0, false));
     }
 }

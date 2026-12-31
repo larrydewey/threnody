@@ -175,7 +175,7 @@ pub const MAX_MEETINGS: usize = 2;
 /// Most candidates beside meeting points, so a record still fits.
 pub const MAX_CANDIDATES_WITH_MEETINGS: usize = 8;
 
-fn encode_meetings(
+pub(crate) fn encode_meetings(
     e: &mut const_cbor::Encoder<'_>,
     list: &[MeetingPoint],
 ) -> core::result::Result<(), const_cbor::Error> {
@@ -192,7 +192,7 @@ fn encode_meetings(
     Ok(())
 }
 
-fn decode_meetings(d: &mut Decoder<'_>) -> Result<Vec<MeetingPoint>> {
+pub(crate) fn decode_meetings(d: &mut Decoder<'_>) -> Result<Vec<MeetingPoint>> {
     let n = d.array_len()?;
     if n > MAX_MEETINGS {
         return Err(Error::Malformed("too many meeting points"));

@@ -344,6 +344,8 @@ struct PendingDeposit {
     to: [u8; 32],
     total: usize,
     sealed: Vec<u8>,
+    /// Tagged with `to`'s grant key rather than our deposit key.
+    granted: bool,
 }
 
 #[derive(Default)]
@@ -821,6 +823,7 @@ impl Node {
             Cmd::Extend => self.onion_extend(up, &p.data),
             Cmd::Begin => self.onion_endpoint(up),
             Cmd::Deposit => self.onion_deposit_start(up, &p.data),
+            Cmd::Ring => self.onion_ring_asked(up, &p.data),
             Cmd::Data => {
                 let mut st = lock(&self.shared.onion);
                 let Some(hop) = st.hops.get_mut(&up) else {
@@ -852,7 +855,7 @@ impl Node {
                 }
             }
             Cmd::End => self.onion_destroy(up, true),
-            Cmd::Extended | Cmd::ExtendFailed | Cmd::Deposited => {}
+            Cmd::Extended | Cmd::ExtendFailed | Cmd::Deposited | Cmd::Rang => {}
         }
     }
 
@@ -985,21 +988,22 @@ impl Node {
             (total <= crate::mailbox::MAX_HELD_BYTES).then_some((to, total))
         });
         // Unless a contact carried it, only a contact's circuit (it holds
-        // our deposit key) gets an answer that depends on who it is for.
-        // The check comes first, so a stranger learns nothing from the
-        // answer.
+        // our deposit key), or one built by someone the recipient handed
+        // its grant key (Appendix H, *Mailbox hints*), gets an answer that
+        // depends on who it is for. The check comes first, so a stranger
+        // learns nothing from the answer.
+        let mut granted = false;
         let head = head.filter(|(to, _)| {
             !tagged || {
-                let key = *lock(&self.shared.deposit_key);
-                let want = lock(&self.shared.onion)
-                    .hops
-                    .get(&up)
-                    .map(|h| h.keys.deposit_tag(&key, to));
-                want.is_some_and(|w| {
-                    threnody_core::crypto::ct_eq(&w, &data[DEPOSIT_HEAD..head_len])
-                })
+                let got = &data[DEPOSIT_HEAD..head_len];
+                let (contact, grant) = self.tag_matches(&up, to, got, false);
+                granted = grant && !contact;
+                contact || grant
             }
         });
+        // A grant's deposits have a daily budget for their recipient, so a
+        // leaked key can't keep its places full.
+        let head = head.filter(|(to, _)| !granted || self.granted_deposit_allowed(to));
         // Only for our own mutually approved contacts: anything else would
         // be declined once complete, so it is declined before it is kept.
         let head = head
@@ -1022,6 +1026,7 @@ impl Node {
                             to,
                             total,
                             sealed: data[head_len..].to_vec(),
+                            granted,
                         });
                     }
                     // Deposits that finished, or whose hop went, drop out.
@@ -1058,7 +1063,7 @@ impl Node {
         let status = if d.sealed.len() == d.total {
             // The depositor could be anyone: "delivered now" would tell
             // them the recipient is online. Held says all they need.
-            match self.store_deposit(d.to, d.sealed) {
+            match self.store_deposit_as(d.to, d.sealed, d.granted) {
                 DepositStatus::Delivered => DepositStatus::Held,
                 s => s,
             }
@@ -1070,6 +1075,77 @@ impl Node {
 
     fn onion_deposited(&self, up: Link, status: DepositStatus) {
         self.onion_reply(up, &Payload::new(Cmd::Deposited, vec![status as u8]));
+        self.onion_destroy(up, true);
+    }
+
+    /// Whether `got`, the tag of a deposit (or with `ring`, a ring) for
+    /// `to` on hop `up`, was made with our deposit key (a contact built the
+    /// circuit) and whether with `to`'s grant key (someone `to` chose).
+    /// Both are always worked out, so the time taken doesn't say whether
+    /// `to` has a grant.
+    pub(crate) fn tag_matches(
+        &self,
+        up: &Link,
+        to: &[u8; 32],
+        got: &[u8],
+        ring: bool,
+    ) -> (bool, bool) {
+        let dk = *lock(&self.shared.deposit_key);
+        let gk = self.grant_key(to);
+        let st = lock(&self.shared.onion);
+        let Some(h) = st.hops.get(up) else {
+            return (false, false);
+        };
+        let tag = |k: &[u8; 32]| {
+            if ring {
+                h.keys.ring_tag(k, to)
+            } else {
+                h.keys.deposit_tag(k, to)
+            }
+        };
+        let contact = threnody_core::crypto::ct_eq(&tag(&dk), got);
+        // Without a grant, the deposit key stands in, and the answer is no.
+        let grant = threnody_core::crypto::ct_eq(&tag(gk.as_ref().unwrap_or(&dk)), got);
+        (contact, grant && gk.is_some())
+    }
+
+    /// We are the circuit's last hop and a mailbox: someone, hidden from
+    /// us, asks us to ring one of our contacts for a call (Appendix R,
+    /// *Rings*). `to (32) || tag (16)`; the tag is always needed, made with
+    /// our deposit key or `to`'s grant key. The answer never says that
+    /// `to` is connected now (that is reported as rung), as a deposit's
+    /// never says "delivered now".
+    fn onion_ring_asked(&self, up: Link, data: &[u8]) {
+        use crate::grant::RingStatus;
+        let status = (|| {
+            let to: [u8; 32] = data.get(..32)?.try_into().ok()?;
+            let got = data.get(32..32 + DEPOSIT_TAG)?;
+            let free = lock(&self.shared.onion)
+                .hops
+                .get(&up)
+                .is_some_and(|h| h.next.is_none() && h.endpoint.is_none() && h.deposit.is_none());
+            if !free {
+                return None;
+            }
+            let (contact, grant) = self.tag_matches(&up, &to, got, true);
+            if !(contact || grant) {
+                return None;
+            }
+            let dest = PublicIdentity::from_bytes(&to).ok()?;
+            // Anonymous callers share one budget per kind: a contact of
+            // ours, or someone `to` handed its grant key.
+            let caller = if contact {
+                crate::grant::ANON_CONTACT_CALLER
+            } else {
+                crate::grant::GRANTED_CALLER
+            };
+            Some(match self.ring_now(&dest, caller) {
+                RingStatus::Connected => RingStatus::Rang,
+                s => s,
+            })
+        })()
+        .unwrap_or(RingStatus::Declined);
+        self.onion_reply(up, &Payload::new(Cmd::Rang, vec![status as u8]));
         self.onion_destroy(up, true);
     }
 
@@ -1402,30 +1478,38 @@ impl Node {
         }
     }
 
+    /// The mailbox's deposit key, for a route that reaches it by its
+    /// address (through a volunteer, over an anonymous link): it takes a
+    /// deposit or ring there only with its tag. `None` for a route through
+    /// its contacts, which needs none.
+    fn route_key(&self, route: &OnionRoute) -> Result<Option<[u8; 32]>> {
+        let tagged = route
+            .hops
+            .last()
+            .is_some_and(|h| h.addr.is_some() || h.meet.is_some());
+        if !tagged {
+            return Ok(None);
+        }
+        let mailbox = route.hops.last().map(|h| h.fp);
+        lock(&self.shared.deposit_keys)
+            .iter()
+            .find(|(p, _)| Some(p.fingerprint()) == mailbox)
+            .map(|(_, k)| Some(*k))
+            .ok_or_else(|| NetError::NoRoute("no deposit key for this mailbox yet".into()))
+    }
+
     /// Leaves `sealed` for `to` in the mailbox at the end of `path`, which
-    /// sees the circuit's last relay rather than us.
-    async fn try_onion_deposit(
+    /// sees the circuit's last relay rather than us. `key` tags it: the
+    /// mailbox's deposit key, or `to`'s grant key (`None` for a route
+    /// through the mailbox's contacts).
+    pub(crate) async fn try_onion_deposit(
         &self,
         route: &OnionRoute,
         to: &PublicIdentity,
         sealed: &[u8],
+        key: Option<[u8; 32]>,
     ) -> Result<DepositStatus> {
         let first = route.first;
-        // A mailbox reached by its address (through a volunteer, over an
-        // anonymous link) takes the deposit only with its tag.
-        let tagged = route.hops.last().is_some_and(|h| h.addr.is_some());
-        let key = if tagged {
-            let mailbox = route.hops.last().map(|h| h.fp);
-            let key = lock(&self.shared.deposit_keys)
-                .iter()
-                .find(|(p, _)| Some(p.fingerprint()) == mailbox)
-                .map(|(_, k)| *k);
-            Some(
-                key.ok_or_else(|| NetError::NoRoute("no deposit key for this mailbox yet".into()))?,
-            )
-        } else {
-            None
-        };
         let (circ, mut onion, mut rx) = self.build_circuit(route).await?;
         let result = async {
             let last = onion.len() - 1;
@@ -1504,7 +1588,92 @@ impl Node {
             routes.extend(self.volunteer_routes(mailbox.fingerprint(), &addr, &[to.fingerprint()]));
         }
         for route in routes {
-            if let Ok(status) = self.try_onion_deposit(&route, to, sealed).await {
+            let Ok(key) = self.route_key(&route) else {
+                continue;
+            };
+            if let Ok(status) = self.try_onion_deposit(&route, to, sealed, key).await {
+                return Ok(status);
+            }
+        }
+        Err(NetError::NoRoute(format!(
+            "{} (no onion path to this mailbox)",
+            mailbox.fingerprint()
+        )))
+    }
+
+    /// Asks the mailbox at the end of `route` to ring `to` for a call
+    /// (Appendix R, *Rings*), tagged with `key`: the mailbox's deposit
+    /// key, or `to`'s grant key. The mailbox sees the circuit's last relay
+    /// rather than us.
+    pub(crate) async fn try_onion_ring(
+        &self,
+        route: &OnionRoute,
+        to: &PublicIdentity,
+        key: &[u8; 32],
+    ) -> Result<crate::grant::RingStatus> {
+        let first = route.first;
+        let (circ, mut onion, mut rx) = self.build_circuit(route).await?;
+        let result = async {
+            let last = onion.len() - 1;
+            let mut head = to.as_bytes().to_vec();
+            head.extend_from_slice(
+                &onion
+                    .ring_tag(last, key, to.as_bytes())
+                    .ok_or(NetError::Closed)?,
+            );
+            let cell = onion.wrap(last, &Payload::new(Cmd::Ring, head))?;
+            if !self.onion_send(
+                &first,
+                &OnionMsg::Cell {
+                    circ,
+                    cell: cell.to_vec(),
+                },
+            ) {
+                return Err(NetError::Closed);
+            }
+            tokio::time::timeout(DEPOSIT_TIMEOUT, async {
+                while let Some(back) = rx.recv().await {
+                    if let Ok((h, p)) = onion.unwrap(back)
+                        && h == last
+                        && p.cmd == Cmd::Rang
+                        && let Some(status) = p
+                            .data
+                            .first()
+                            .and_then(|b| crate::grant::RingStatus::from_wire(*b))
+                    {
+                        return Ok(status);
+                    }
+                }
+                Err(NetError::Closed)
+            })
+            .await
+            .map_err(|_| NetError::Timeout)?
+        }
+        .await;
+        self.onion_send(&first, &OnionMsg::Destroy { circ });
+        self.onion_destroy((first, circ), false);
+        result
+    }
+
+    /// Asks mailbox `mailbox`, a mutually approved contact, to ring `to`
+    /// over an onion circuit, so it learns that one of its contacts is
+    /// calling `to`, not which. Needs its deposit key (every ring over a
+    /// circuit is tagged).
+    pub(crate) async fn onion_ring(
+        &self,
+        mailbox: &PublicIdentity,
+        to: &PublicIdentity,
+    ) -> Result<crate::grant::RingStatus> {
+        let key = lock(&self.shared.deposit_keys)
+            .get(mailbox)
+            .copied()
+            .ok_or_else(|| NetError::NoRoute("no deposit key for this mailbox yet".into()))?;
+        let routes = self
+            .onion_paths(mailbox.fingerprint(), &[to.fingerprint()], 2)
+            .into_iter()
+            .map(|(first, path)| OnionRoute::contacts(first, &path));
+        for route in routes {
+            if let Ok(status) = self.try_onion_ring(&route, to, &key).await {
                 return Ok(status);
             }
         }
@@ -2106,6 +2275,80 @@ mod tests {
         node.onion_deposit_start(up, &deposit(up, &contact, max));
         data(up, max - 200);
         assert_eq!(pending(&node), nets + 1);
+    }
+
+    #[tokio::test]
+    async fn a_grant_key_deposits_only_for_its_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _mrx, maddr) = listening(&dir, "m").await;
+        let mutual = |p: &PublicIdentity| {
+            m.set_approval(p, true).unwrap();
+            lock(&m.shared.contacts).get_mut(p).unwrap().remote_approved = true;
+        };
+        let (l, x) = (
+            threnody_core::Identity::generate().public(),
+            threnody_core::Identity::generate().public(),
+        );
+        mutual(&l);
+        mutual(&x);
+        // L asks M for a grant key; X never does.
+        m.on_grant_ask(l, false);
+        let gk = m.grant_key(l.as_bytes()).expect("a grant for L");
+        assert!(m.grant_key(x.as_bytes()).is_none());
+        assert_eq!(m.grants_given(), 1);
+        // Someone L handed it to, over an anonymous-looking session.
+        let (a, _arx, _) = listening(&dir, "a").await;
+        a.connect(&maddr, None).await.unwrap();
+        let aid = a.identity();
+        eventually("M has the session", || m.session_addr(&aid).is_some()).await;
+        let hop = |circ| {
+            let (_, e_pub) = CreateState::new(m.identity().fingerprint());
+            m.on_onion_from(aid, &create(circ, e_pub), false);
+            (aid, circ)
+        };
+        let deposit = |up: Link, to: &PublicIdentity, key: &[u8; 32], body: u8| {
+            let tag = lock(&m.shared.onion).hops[&up]
+                .keys
+                .deposit_tag(key, to.as_bytes());
+            let mut d = to.as_bytes().to_vec();
+            d.extend_from_slice(&8u32.to_be_bytes());
+            d.extend_from_slice(&tag);
+            d.extend_from_slice(&[body; 8]);
+            m.onion_deposit_start(up, &d);
+        };
+        // For L, it is taken, into L's granted places.
+        deposit(hop(1), &l, &gk, 1);
+        assert_eq!(m.held_messages(), 1);
+        assert_eq!(lock(&m.shared.mailbox).granted_for(l.as_bytes()), 1);
+        // For anyone else, it is declined like an untagged one: a leaked
+        // key fills only L's places, and says nothing about M's contacts.
+        let up = hop(2);
+        deposit(up, &x, &gk, 2);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&up), "declined");
+        assert_eq!(m.held_messages(), 1);
+        // L has the key replaced: every hint it handed out ends at once.
+        m.on_grant_ask(l, true);
+        let new = m.grant_key(l.as_bytes()).unwrap();
+        assert_ne!(new, gk);
+        let up = hop(3);
+        deposit(up, &l, &gk, 3);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&up), "the old key");
+        deposit(hop(4), &l, &new, 4);
+        assert_eq!(m.held_messages(), 2);
+        // A day's budget per recipient.
+        for _ in 2..crate::grant::GRANTED_PER_DAY {
+            assert!(m.granted_deposit_allowed(l.as_bytes()));
+        }
+        assert!(!m.granted_deposit_allowed(l.as_bytes()));
+        let up = hop(5);
+        deposit(up, &l, &new, 5);
+        assert!(
+            !lock(&m.shared.onion).hops.contains_key(&up),
+            "budget spent"
+        );
+        // L stops being a mutual contact: its grant goes.
+        m.set_approval(&l, false).unwrap();
+        assert!(m.grant_key(l.as_bytes()).is_none());
     }
 
     #[tokio::test]

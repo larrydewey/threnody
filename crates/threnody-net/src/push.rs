@@ -55,6 +55,12 @@ const RECORD_SIZE: u32 = 4096;
 const HOUR_MS: u64 = 60 * 60_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const UPKEEP: Duration = Duration::from_secs(15);
+/// Rings (prompt wake-ups for calls) from one caller to one device: at
+/// least this long apart, and at most [`RINGS_PER_CALLER`] in
+/// [`RING_WINDOW_MS`]. All rings also count in [`MAX_PER_HOUR`].
+pub const RING_GAP_MS: u64 = 20_000;
+pub const RINGS_PER_CALLER: usize = 6;
+pub const RING_WINDOW_MS: u64 = 10 * 60_000;
 const STATE: &str = "push";
 const STATE_VERSION: u64 = 1;
 
@@ -100,6 +106,32 @@ impl Pace {
     fn back_off(&mut self, now: u64) {
         self.backoff_until = now + BACKOFF_MS;
     }
+
+    /// Whether a ring may go at `now`: at once, without jitter or the gap
+    /// after the last wake-up, but counted in the hourly cap like any
+    /// wake-up, so rings can't wake a device more often than messages can.
+    pub(crate) fn ring(&mut self, now: u64) -> bool {
+        if now < self.backoff_until {
+            return false;
+        }
+        if now.saturating_sub(self.window_start) >= HOUR_MS {
+            self.window_start = now;
+            self.in_window = 0;
+        }
+        if self.in_window >= MAX_PER_HOUR {
+            return false;
+        }
+        self.in_window += 1;
+        true
+    }
+
+    /// A ring went (or failed) at `now`. A wake-up planned meanwhile still
+    /// goes, after the usual gap.
+    pub(crate) fn rang(&mut self, now: u64, sent: bool) {
+        if sent {
+            self.last_ms = Some(now);
+        }
+    }
 }
 
 /// A contact's endpoint, as we keep it.
@@ -131,6 +163,12 @@ pub(crate) struct PushState {
     /// Ours goes only to these mailboxes (sorted), not to every mutually
     /// approved contact ([`Node::set_push_recipients`]).
     only: Option<Vec<[u8; 32]>>,
+    /// Whoever holds our endpoint may ring us for calls
+    /// ([`Node::set_push_ring`]). Off by default.
+    ring: bool,
+    /// Rings sent lately, per device and caller (see [`RING_GAP_MS`]).
+    /// In memory only.
+    rings: HashMap<([u8; 32], [u8; 32]), Vec<u64>>,
 }
 
 /// Whether `peer` gets our endpoint under `only`.
@@ -158,7 +196,11 @@ impl PushState {
             + self.only.as_ref().map_or(0, |o| o.len() * 34)
             + 64;
         cbor::to_vec(size, |e| {
-            e.map_len(4 + usize::from(!allow.is_empty()) + usize::from(self.only.is_some()))?;
+            e.map_len(
+                4 + usize::from(!allow.is_empty())
+                    + usize::from(self.only.is_some())
+                    + usize::from(self.ring),
+            )?;
             e.u8(0)?.u64(STATE_VERSION)?;
             e.u8(1)?.bytes(&own)?;
             e.u8(2)?.bool(self.withdrawn)?;
@@ -177,6 +219,9 @@ impl PushState {
                 for k in only {
                     e.bytes(k)?;
                 }
+            }
+            if self.ring {
+                e.u8(6)?.bool(true)?;
             }
             Ok(())
         })
@@ -220,6 +265,7 @@ impl PushState {
                     only.dedup();
                     me.only = Some(only);
                 }
+                6 => me.ring = d.bool()?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -675,6 +721,118 @@ impl Node {
         self.push().loopback = on;
     }
 
+    /// Lets whoever holds our endpoint (every mutually approved contact, or
+    /// the mailboxes [`Node::set_push_recipients`] chose) wake us at once
+    /// for a call: a *ring*, with no jitter and no gap after the last
+    /// wake-up, inside the same cap of [`MAX_PER_HOUR`] (Appendix R,
+    /// *Rings*). A caller asks one of those mailboxes to ring us, or rings
+    /// us itself if it holds the endpoint; we wake, dial our contacts as on
+    /// any wake-up, and the call rings once the caller's session is up.
+    ///
+    /// What it reveals: a ring is a wake-up whose time is not blurred, so
+    /// the push server can tell, over many of them, wake-ups for calls from
+    /// those for messages by their timing and by the call that follows; a
+    /// mailbox that rings us learns that someone is calling us, and when
+    /// (who, if the caller asked over its own session). Off by default.
+    /// Those holding the endpoint and connected now hear at once.
+    pub fn set_push_ring(&self, on: bool) {
+        let only = {
+            let mut s = self.push();
+            if s.ring == on {
+                return;
+            }
+            s.ring = on;
+            self.persist_push(&s);
+            if s.own.is_none() {
+                return;
+            }
+            s.only.clone()
+        };
+        for sess in self.sessions() {
+            if !gets(only.as_ref(), &sess.peer)
+                || !self.shared.mutual(&sess.peer)
+                || !self.supports(&sess.peer, FEATURE_PUSH)
+            {
+                continue;
+            }
+            if let Some(m) = self.push_message_for(&sess.peer) {
+                let _ = self.send(&sess.peer, m);
+            }
+        }
+    }
+
+    /// Whether those holding our endpoint may ring us ([`Node::set_push_ring`]).
+    pub fn push_ring(&self) -> bool {
+        self.push().ring
+    }
+
+    /// Whether we hold an endpoint for `dest` that lets us ring it.
+    pub(crate) fn can_ring(&self, dest: &PublicIdentity) -> bool {
+        let now = now_ms();
+        self.push()
+            .held
+            .get(dest.as_bytes())
+            .is_some_and(|h| h.until_ms > now && h.target.ring)
+    }
+
+    /// Wakes `dest` at once for a call that `caller` (a contact's key, or
+    /// a stand-in for anonymous callers) is making, if it gave us a
+    /// ring-enabled endpoint and the budgets allow: at most one ring a
+    /// caller every [`RING_GAP_MS`], [`RINGS_PER_CALLER`] a caller in
+    /// [`RING_WINDOW_MS`], and every ring counts in the device's hourly cap
+    /// of wake-ups. A device connected now is not woken.
+    pub(crate) fn ring_now(
+        &self,
+        dest: &PublicIdentity,
+        caller: [u8; 32],
+    ) -> crate::grant::RingStatus {
+        use crate::grant::RingStatus;
+        if self.is_persona() || !self.shared.mutual(dest) {
+            return RingStatus::Declined;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return RingStatus::Declined;
+        };
+        let now = now_ms();
+        let connected = self.sessions().iter().any(|x| x.peer == *dest);
+        {
+            let mut s = self.push();
+            match s.held.get(dest.as_bytes()) {
+                Some(h) if h.until_ms > now && h.target.ring => {}
+                Some(h) if h.until_ms > now => return RingStatus::Declined,
+                _ => return RingStatus::NoEndpoint,
+            }
+            if connected {
+                return RingStatus::Connected;
+            }
+            let key = (*dest.as_bytes(), caller);
+            let recent = s.rings.entry(key).or_default();
+            recent.retain(|&t| now.saturating_sub(t) < RING_WINDOW_MS);
+            if recent.len() >= RINGS_PER_CALLER
+                || recent
+                    .last()
+                    .is_some_and(|&t| now.saturating_sub(t) < RING_GAP_MS)
+            {
+                return RingStatus::Budget;
+            }
+            if !s.pace.entry(*dest.as_bytes()).or_default().ring(now) {
+                return RingStatus::Budget;
+            }
+            s.rings.entry(key).or_default().push(now);
+            // Forget callers whose rings are all old.
+            s.rings.retain(|_, v| {
+                v.last()
+                    .is_some_and(|&t| now.saturating_sub(t) < RING_WINDOW_MS)
+            });
+        }
+        let (node, dest) = (self.clone(), *dest);
+        handle.spawn(async move {
+            let outcome = node.send_wake(&dest, "ringing").await;
+            node.wake_done(&dest, outcome, true);
+        });
+        RingStatus::Rang
+    }
+
     /// Our endpoint, if contacts may wake us.
     pub fn push_target(&self) -> Option<PushTarget> {
         self.push().own.clone()
@@ -693,6 +851,7 @@ impl Node {
             Some(t) if gets(s.only.as_ref(), peer) => {
                 let mut t = t.clone();
                 t.expires_ms = now_ms() + MAX_KEEP_MS;
+                t.ring = s.ring;
                 PushReg(Some(t))
             }
             _ if s.withdrawn => PushReg(None),
@@ -818,6 +977,12 @@ impl Node {
     }
 
     async fn fire_wake(&self, dest: &PublicIdentity) {
+        let outcome = self.send_wake(dest, "waking").await;
+        self.wake_done(dest, outcome, false);
+    }
+
+    /// Posts one wake-up to `dest`'s endpoint, unless it is pointless now.
+    async fn send_wake(&self, dest: &PublicIdentity, what: &str) -> Option<Outcome> {
         let (target, allow) = {
             let s = self.push();
             let target = s
@@ -844,7 +1009,7 @@ impl Node {
         if let Some(o) = &outcome {
             self.emit(Event::ReachNote {
                 note: format!(
-                    "waking {}: {}",
+                    "{what} {}: {}",
                     dest.fingerprint(),
                     match o {
                         Outcome::Sent => "sent",
@@ -854,10 +1019,20 @@ impl Node {
                 ),
             });
         }
+        outcome
+    }
+
+    /// Bookkeeping after a wake-up (`ring`: a ring, which leaves a planned
+    /// wake-up planned).
+    fn wake_done(&self, dest: &PublicIdentity, outcome: Option<Outcome>, ring: bool) {
         let now = now_ms();
         let mut s = self.push();
         let pace = s.pace.entry(*dest.as_bytes()).or_default();
-        pace.fired(now, outcome == Some(Outcome::Sent));
+        if ring {
+            pace.rang(now, outcome == Some(Outcome::Sent));
+        } else {
+            pace.fired(now, outcome == Some(Outcome::Sent));
+        }
         match outcome {
             Some(Outcome::Later) => pace.back_off(now),
             Some(Outcome::Gone) => {
@@ -1002,6 +1177,42 @@ mod tests {
     }
 
     #[test]
+    fn rings_skip_jitter_and_gap_but_count_in_the_cap() {
+        let mut p = Pace::default();
+        // A message's wake-up is planned, jittered: a ring still goes now.
+        assert!(p.plan(0, 5_000).is_some());
+        assert!(p.ring(100));
+        p.rang(100, true);
+        // The planned one still goes, after the gap from the ring.
+        p.fired(5_000, true);
+        assert_eq!(p.plan(6_000, 0), Some(65_000));
+        p.fired(65_000, true);
+        // Rings share the hourly cap with every other wake-up.
+        let mut p = Pace::default();
+        for i in 0..MAX_PER_HOUR {
+            assert!(p.ring(u64::from(i)), "ring {i}");
+        }
+        assert!(!p.ring(100));
+        assert!(p.plan(200, 0).is_none(), "messages too");
+        assert!(p.ring(HOUR_MS + 1), "a new hour");
+        // Nor while the push server asked us to back off.
+        let mut p = Pace::default();
+        p.back_off(0);
+        assert!(!p.ring(1));
+    }
+
+    #[test]
+    fn the_ring_setting_is_kept() {
+        let s = PushState {
+            ring: true,
+            ..PushState::default()
+        };
+        assert!(PushState::decode(&s.encode().unwrap(), 0).unwrap().ring);
+        let off = PushState::default();
+        assert!(!PushState::decode(&off.encode().unwrap(), 0).unwrap().ring);
+    }
+
+    #[test]
     fn cover_wakeups_average_their_rate() {
         assert_eq!(next_dummy(5, 0), 0);
         let n = 4000;
@@ -1073,6 +1284,7 @@ mod tests {
             keys: Some(keys),
             dummies_per_day: 0,
             expires_ms: 0,
+            ring: false,
         };
         let (a, enc) = wake_request(&t).unwrap();
         let (b, _) = wake_request(&t).unwrap();
@@ -1093,6 +1305,7 @@ mod tests {
             keys: None,
             dummies_per_day: 2,
             expires_ms: 0,
+            ring: false,
         };
         let mut s = PushState {
             own: Some(t("https://a.example/x")),
@@ -1129,6 +1342,7 @@ mod tests {
             keys: None,
             dummies_per_day: 0,
             expires_ms: 0,
+            ring: false,
         };
         let home = "http://127.0.0.1:2586/up/";
         let mut s = PushState {

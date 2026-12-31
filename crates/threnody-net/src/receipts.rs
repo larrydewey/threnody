@@ -640,7 +640,9 @@ impl Node {
                 continue;
             }
             let (mailboxes, hidden) = self.deposit_targets(&d);
-            if mailboxes.is_empty() || (self.prefer_onion() && hidden.is_empty()) {
+            if (mailboxes.is_empty() || (self.prefer_onion() && hidden.is_empty()))
+                && self.hint_for(&d).is_none()
+            {
                 continue;
             }
             let Some(mut p) = self.shared.receipts(|o| o.take(&d)) else {

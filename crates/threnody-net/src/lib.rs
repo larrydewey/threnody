@@ -18,6 +18,7 @@ mod filesync;
 pub mod folders;
 pub mod frame;
 mod gate;
+pub mod grant;
 pub mod groupcall;
 mod handle;
 pub mod handshake;

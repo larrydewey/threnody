@@ -18,6 +18,7 @@ pub mod directory;
 pub mod discovery;
 pub mod error;
 pub mod folders;
+pub mod grant;
 pub mod handle;
 pub mod handshake;
 pub mod history;

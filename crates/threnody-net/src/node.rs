@@ -418,6 +418,15 @@ pub enum Event {
         group: Option<[u8; 16]>,
         relay_for: Option<PublicIdentity>,
     },
+    /// What was done with our ring for `to`, a device of someone we are
+    /// calling (Appendix R, *Rings*): by mailbox `via`, or by us, holding
+    /// its endpoint (`None`). [`crate::grant::RingStatus::Rang`] means its
+    /// phone is being woken.
+    Ring {
+        to: PublicIdentity,
+        via: Option<PublicIdentity>,
+        status: crate::grant::RingStatus,
+    },
     /// A mailbox reported what it did with our deposit for `to`.
     DepositReceipt {
         mailbox: PublicIdentity,
@@ -646,6 +655,9 @@ pub(crate) struct Shared {
     pub(crate) deposit_keys: Mutex<HashMap<PublicIdentity, [u8; 32]>>,
     /// Meeting points: ours, and those we listen for as a relay.
     pub(crate) meeting: crate::meeting::MeetingState,
+    /// Grant keys we gave as a mailbox, the hints we send and hold, and
+    /// rings waiting for answers (see `grant`).
+    pub(crate) grants: Mutex<crate::grant::GrantState>,
     pub(crate) ble: Mutex<crate::discovery::BleState>,
     shutdown: tokio::sync::watch::Sender<bool>,
     next_id: AtomicU64,
@@ -1153,6 +1165,7 @@ impl Node {
             calls: Mutex::default(),
             group_calls: Mutex::default(),
             push: Mutex::default(),
+            grants: Mutex::default(),
             untrusted_held: AtomicUsize::new(0),
         };
         let node = Self {
@@ -1175,6 +1188,7 @@ impl Node {
         node.load_credentials();
         node.start_directory_upkeep();
         node.load_push();
+        node.load_grants();
         node.resume_placements();
         node.shared.restore_tunnels();
         Ok((node, rx))
@@ -2008,6 +2022,7 @@ impl Node {
         self.shared.drop_bundle(peer);
         lock(&self.shared.peer_features).remove(peer);
         self.forget_push(peer);
+        self.forget_grants(peer);
         self.forget_held(peer);
     }
 
@@ -2144,6 +2159,7 @@ impl Node {
             // No longer mutual: its wake-up endpoint goes (Appendix R),
             // and so does its prekey bundle.
             self.forget_push(peer);
+            self.forget_grants(peer);
             self.shared.drop_bundle(peer);
         }
         let _ = self.send(peer, AppMessage::Approval { approved });
@@ -2168,6 +2184,7 @@ impl Node {
         // No longer mutual: its wake-up endpoint goes (Appendix R), and so
         // does its prekey bundle.
         self.forget_push(peer);
+        self.forget_grants(peer);
         self.shared.drop_bundle(peer);
         let _ = self.send(peer, AppMessage::Approval { approved: false });
     }
@@ -2645,6 +2662,7 @@ where
     // When a circuit session hands over its prekeys (see below).
     let mut prekeys_at: Option<tokio::time::Instant> = None;
     let mut push_sent = false;
+    let mut hints_sent = false;
     // Our account chain (and, for own devices, our contacts), then anything
     // mailboxes held for this peer.
     pending.extend(node.account_hello(&peer));
@@ -2795,7 +2813,9 @@ where
                     prekeys_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait));
                 }
             }
-            // Where to wake us, once per session (Appendix R).
+            // Where to wake us, once per session (Appendix R); and our
+            // grant ask to our hint mailbox, or our hint to a contact
+            // (Appendix H, *Mailbox hints*).
             if !push_sent
                 && peer_acks.is_some()
                 && shared.mutual(&peer)
@@ -2803,6 +2823,10 @@ where
             {
                 pending.extend(node.push_message_for(&peer));
                 push_sent = true;
+            }
+            if !hints_sent && peer_acks.is_some() && shared.mutual(&peer) {
+                pending.extend(node.mailbox_extras_for(&peer));
+                hints_sent = true;
             }
             // Offer a tunnel once per session, as soon as approval is mutual.
             // Tunnels need a direct UDP path, so never over relayed sessions.
@@ -3123,7 +3147,9 @@ where
                                     prekeys_sent = false;
                                     prekeys_at = None;
                                     push_sent = false;
+                                    hints_sent = false;
                                     node.forget_push(&peer);
+                                    node.forget_grants(&peer);
                                     let mut contacts = lock(&shared.contacts);
                                     if let Some(c) = contacts.get_mut(&peer) {
                                         c.clear_discovery_keys();

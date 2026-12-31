@@ -126,6 +126,7 @@ fn target(url: &str) -> PushTarget {
         keys: None,
         dummies_per_day: 0,
         expires_ms: 0,
+        ring: false,
     }
 }
 

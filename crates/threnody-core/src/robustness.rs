@@ -551,6 +551,7 @@ fn push_registrations_survive_mutated_input() {
             }),
             dummies_per_day: 4,
             expires_ms: 123,
+            ring: true,
         }))
         .encode()
         .unwrap()
@@ -568,6 +569,36 @@ fn push_registrations_survive_mutated_input() {
                     t.url
                 );
             }
+        }
+    }
+}
+
+/// Mailbox hints come from contacts: whatever decodes names at least one
+/// meeting point, and no more than a record may carry.
+#[test]
+fn mailbox_hints_survive_mutated_input() {
+    use crate::grant::MailboxHint;
+    use crate::rendezvous::{MAX_MEETINGS, MeetingPoint};
+
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([17; 32]);
+    let point = |n: u8, addr: &str| MeetingPoint {
+        relay: crate::identity::Fingerprint([n; 20]),
+        addr: addr.parse().unwrap(),
+        cookie: [n; 16],
+    };
+    let hint = MailboxHint {
+        mailbox: [3; 32],
+        meetings: vec![point(1, "192.0.2.7:7450"), point(2, "[2001:db8::7]:7450")],
+        key: [4; 32],
+        epoch: 9,
+        expires_ms: 1_234_567,
+    }
+    .encode()
+    .unwrap();
+    for _ in 0..ITERATIONS {
+        let bad = mutate(&mut rng, &hint);
+        if let Ok(h) = MailboxHint::decode(&bad) {
+            assert!(!h.meetings.is_empty() && h.meetings.len() <= MAX_MEETINGS);
         }
     }
 }

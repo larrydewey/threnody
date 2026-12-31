@@ -135,6 +135,15 @@ pub const FEATURE_THEMES: u64 = 2_097_152;
 /// The peer sends an admission frame before its handshake on radio links,
 /// and its radio listener answers only admitted contacts (Appendix K).
 pub const FEATURE_ADMIT: u64 = 4_194_304;
+/// The peer, as a mailbox, takes ring requests (`mailbox` ops 6 and 7):
+/// it wakes a contact that gave it a ring-enabled push endpoint at once
+/// for a call (Appendix R, *Rings*).
+pub const FEATURE_RING: u64 = 8_388_608;
+/// The peer understands deposit grants and mailbox hints (`mailbox` ops 5
+/// and 8): as a mailbox it hands a contact a grant key for deposits
+/// addressed to that contact alone, and as a contact it keeps the hints
+/// others send it (Appendix H, *Mailbox hints*).
+pub const FEATURE_HINTS: u64 = 16_777_216;
 
 /// What a deletion leaves where the messages were (`Delete`'s flags).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,7 +201,9 @@ pub const FEATURES: u64 = FEATURE_CARDS
     | FEATURE_TIMED_PROBES
     | FEATURE_TIMER_OFF
     | FEATURE_RECEIPTS
-    | FEATURE_DEVICE_SYNC;
+    | FEATURE_DEVICE_SYNC
+    | FEATURE_RING
+    | FEATURE_HINTS;
 /// Longest quote snippet, in characters.
 pub const MAX_QUOTE_CHARS: usize = 200;
 
@@ -1214,6 +1225,8 @@ mod tests {
             FEATURE_CARDS,
             FEATURE_THEMES,
             FEATURE_ADMIT,
+            FEATURE_RING,
+            FEATURE_HINTS,
         ];
         let mut all = 0;
         for b in bits {

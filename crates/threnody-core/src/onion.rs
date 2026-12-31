@@ -36,6 +36,12 @@ pub enum Cmd {
     Deposit = 7,
     /// Last hop to origin: `status (1)`, as in a mailbox receipt.
     Deposited = 8,
+    /// Origin to last hop: ask the mailbox to wake one of its contacts at
+    /// once for a call (a *ring*). `to (32) || tag (16)`, the tag from
+    /// [`HopKeys::ring_tag`].
+    Ring = 9,
+    /// Last hop to origin: `status (1)`, as in a ring answer.
+    Rang = 10,
 }
 
 impl Cmd {
@@ -49,6 +55,8 @@ impl Cmd {
             6 => Self::End,
             7 => Self::Deposit,
             8 => Self::Deposited,
+            9 => Self::Ring,
+            10 => Self::Rang,
             _ => return None,
         })
     }
@@ -103,6 +111,13 @@ impl HopKeys {
     /// so it can't be replayed on another circuit, and to the recipient.
     pub fn deposit_tag(&self, deposit_key: &[u8; 32], to: &[u8]) -> [u8; 16] {
         kdf::derive(label::ONION_DEPOSIT_TAG, &[deposit_key, &*self.df, to])
+    }
+
+    /// As [`HopKeys::deposit_tag`], for a ring: proves the key (a deposit
+    /// key, or a grant key for `to` alone) to the mailbox at this hop,
+    /// bound to this hop's keys and to `to`.
+    pub fn ring_tag(&self, key: &[u8; 32], to: &[u8]) -> [u8; 16] {
+        kdf::derive(label::ONION_RING_TAG, &[key, &*self.df, to])
     }
 
     // ---- relay side ----
@@ -217,6 +232,11 @@ impl OnionPath {
         self.hops
             .get(target)
             .map(|h| h.deposit_tag(deposit_key, to))
+    }
+
+    /// [`HopKeys::ring_tag`] for hop `target`.
+    pub fn ring_tag(&self, target: usize, key: &[u8; 32], to: &[u8]) -> Option<[u8; 16]> {
+        self.hops.get(target).map(|h| h.ring_tag(key, to))
     }
 
     /// Builds a forward cell addressed to hop `target` (0 = nearest).

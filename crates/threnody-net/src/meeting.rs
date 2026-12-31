@@ -375,6 +375,8 @@ impl Node {
     /// Our meeting point changed: records go out again with it.
     fn meeting_changed(&self) {
         self.republish_all();
+        // Contacts holding a grant of ours pass on our new meeting point.
+        self.grants_meeting_changed();
     }
 
     // ----- Finder side -----
@@ -391,6 +393,34 @@ impl Node {
         if dest == self.identity().fingerprint() {
             return Err(NetError::NoRoute("ourselves".into()));
         }
+        let routes = self.meeting_routes(dest, m).await;
+        let mut last = NetError::NoRoute(format!("{dest} (meeting point)"));
+        for route in routes {
+            match tokio::time::timeout(MEET_FOR, self.meet_route(&route)).await {
+                Ok(Ok(p)) if p.fingerprint() == dest => {
+                    self.emit(Event::ReachNote {
+                        note: format!("met {dest} at {}", m.relay),
+                    });
+                    return Ok(p);
+                }
+                Ok(Ok(_)) => last = NetError::NoRoute("the meeting point led elsewhere".into()),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = NetError::Timeout,
+            }
+        }
+        Err(last)
+    }
+
+    /// Circuits to `dest` at its meeting point `m`, best first: through a
+    /// volunteer relay we pay first when we can (so the meeting relay
+    /// doesn't see our address), else straight from us to the meeting
+    /// relay. For a session ([`Node::connect_meeting`]), or a deposit or
+    /// ring at a mailbox a hint named (Appendix H, *Mailbox hints*).
+    pub(crate) async fn meeting_routes(
+        &self,
+        dest: Fingerprint,
+        m: &MeetingPoint,
+    ) -> Vec<OnionRoute> {
         let relays = self.volunteer_relays();
         let meeting_relay = relays.iter().find(|r| r.identity.fingerprint() == m.relay);
         let pay_meeting = meeting_relay
@@ -476,21 +506,7 @@ impl Node {
                 ],
             });
         }
-        let mut last = NetError::NoRoute(format!("{dest} (meeting point)"));
-        for route in routes {
-            match tokio::time::timeout(MEET_FOR, self.meet_route(&route)).await {
-                Ok(Ok(p)) if p.fingerprint() == dest => {
-                    self.emit(Event::ReachNote {
-                        note: format!("met {dest} at {}", m.relay),
-                    });
-                    return Ok(p);
-                }
-                Ok(Ok(_)) => last = NetError::NoRoute("the meeting point led elsewhere".into()),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = NetError::Timeout,
-            }
-        }
-        Err(last)
+        routes
     }
 }
 
