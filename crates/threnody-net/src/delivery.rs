@@ -297,6 +297,20 @@ impl Delivery {
         })
     }
 
+    /// The texts still unacknowledged, with their recipient and the local
+    /// id their tag names: what waits for a session ([`crate::Node`]'s
+    /// `deposit_waiting`).
+    pub fn waiting_texts(&self) -> Vec<(PublicIdentity, u64, AppMessage)> {
+        self.unacked
+            .iter()
+            .flat_map(|(p, q)| {
+                q.iter()
+                    .filter(|(_, m, _, t)| matches!(m, AppMessage::Text { .. }) && t.local_id != 0)
+                    .map(|(_, m, _, t)| (*p, t.local_id, m.clone()))
+            })
+            .collect()
+    }
+
     /// Drops what `peer` acknowledged; returns the tags that name entries,
     /// and the mailbox messages among it (a mailbox's copy can go now).
     pub fn acked(&mut self, peer: &PublicIdentity, ids: &[u64]) -> (Vec<Tag>, Vec<Vec<u8>>) {

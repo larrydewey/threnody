@@ -492,3 +492,59 @@ async fn a_push_server_on_the_list_by_name_is_reached_at_its_private_address() {
     let _ = &mut b.rx;
 }
 
+/// A phone that writes before its session with the household mailbox is
+/// up (just woken, say) keeps the text; once that session comes up, the
+/// text goes to the mailbox too, which wakes the recipient. The plain copy
+/// still waits for the recipient, which shows the text once.
+#[tokio::test]
+async fn a_text_written_before_the_mailbox_connects_still_reaches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b, mut m) = (
+        spawn(&dir, "a").await,
+        spawn(&dir, "b").await,
+        spawn(&dir, "m").await,
+    );
+    link(&mut a, &mut b).await;
+    link(&mut a, &mut m).await;
+    link(&mut b, &mut m).await;
+    let (aid, bid) = (a.node.identity(), b.node.identity());
+    wait_for(10, || a.node.can_send_offline(&bid)).await;
+    let (url, got) = push_server("201 Created").await;
+    b.node
+        .set_push_recipients(Some(vec![m.node.identity()]))
+        .unwrap();
+    b.node.set_push_target(Some(keyed(&url))).unwrap();
+    wait_for(10, || m.node.push_targets() == 1).await;
+
+    // B sleeps, and A has no session with M yet.
+    sleep_device(&b, &[&a, &m]).await;
+    a.node.disconnect(&m.node.identity());
+    wait_for(10, || a.node.sessions().is_empty()).await;
+    let r = a.node.send_text(&bid, "home by six").unwrap();
+    assert_eq!((r.queued, r.sealed), (1, 0));
+
+    // A's session with M comes up: M gets the text, and wakes B.
+    a.node.connect(&m.addr, None).await.unwrap();
+    wait_for(10, || m.node.held_messages() == 1).await;
+    timeout(Duration::from_secs(40), got)
+        .await
+        .expect("no wake-up")
+        .unwrap();
+    b.node.connect(&m.addr, None).await.unwrap();
+    next(&mut b.rx, |e| {
+        matches!(e, Event::OfflineMessage { from, msg: AppMessage::Text { body, .. }, .. }
+            if *from == aid && body == "home by six")
+    })
+    .await;
+
+    // When B and A meet, the plain copy arrives too, and isn't shown again.
+    b.node.connect(&a.addr, None).await.unwrap();
+    wait_for(10, || a.node.unacked(&bid) == 0).await;
+    while let Ok(e) = b.rx.try_recv() {
+        assert!(
+            !matches!(&e, Event::Message { msg: AppMessage::Text { body, .. }, .. } if body == "home by six"),
+            "shown twice"
+        );
+    }
+    let _ = &mut m.rx;
+}

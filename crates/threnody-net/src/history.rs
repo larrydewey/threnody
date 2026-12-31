@@ -1548,6 +1548,8 @@ impl Node {
                 r.sealed += 1;
             } else {
                 self.hold(d, msg.clone(), tag);
+                // No mailbox was asked: the next one to come up gets a copy.
+                self.want_mailbox(d, local_id);
                 r.queued += 1;
             }
         }

@@ -29,6 +29,8 @@ pub const MAX_HOLD_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// counts it declined.
 pub const RECEIPT_WAIT: Duration = Duration::from_secs(120);
 const STATE_VERSION: u64 = 1;
+/// Texts waiting for a mailbox remembered at most ([`Node::deposit_waiting`]).
+const MAX_WANT_MAILBOX: usize = 4096;
 /// Message requests from mailboxes waiting to be tried again (they came
 /// while requests arrived too fast), and how long each waits.
 pub const MAX_DEFERRED_REQUESTS: usize = 64;
@@ -556,11 +558,58 @@ impl Node {
             .collect()
     }
 
+    /// A text for `dest` (local id `local_id`) waits here with no mailbox
+    /// asked: none was live when it was written. The next mailbox whose
+    /// session comes up gets a sealed copy ([`Node::deposit_waiting`]).
+    pub(crate) fn want_mailbox(&self, dest: &PublicIdentity, local_id: u64) {
+        if local_id == 0 {
+            return;
+        }
+        let mut want = lock(&self.shared.want_mailbox);
+        // Bounded: past this many, the oldest wishes are simply forgotten
+        // and those texts wait for their recipient, as before.
+        if want.len() >= MAX_WANT_MAILBOX {
+            want.clear();
+        }
+        want.insert((*dest, local_id));
+    }
+
+    /// A direct session with `mailbox`, a mutually approved neighbour, came
+    /// up: each text still waiting here for a contact we have no session
+    /// with, for which no mailbox was asked (none was live when it was
+    /// written), is sealed and left with it too, once. The plain copy still
+    /// waits for a session with its recipient, which keeps whichever copy
+    /// comes first (by sender device and id), so it shows once. A text that
+    /// mailboxes declined, or whose deposit timed out, is not offered again
+    /// (Appendix H). Without this, a phone that wrote while its household
+    /// mailbox was still connecting kept the text until it and the
+    /// recipient's sleeping phone happened to be awake at once.
+    pub(crate) fn deposit_waiting(&self, mailbox: PublicIdentity) {
+        if !self.shared.mutual(&mailbox) || self.is_closed() {
+            return;
+        }
+        if lock(&self.shared.want_mailbox).is_empty() {
+            return;
+        }
+        let waiting = self.shared.delivery(|d| d.waiting_texts());
+        let live: std::collections::HashSet<PublicIdentity> =
+            self.sessions().into_iter().map(|s| s.peer).collect();
+        for (dest, local_id, msg) in waiting {
+            if dest == mailbox || live.contains(&dest) || !self.can_send_offline(&dest) {
+                continue;
+            }
+            if !lock(&self.shared.want_mailbox).remove(&(dest, local_id)) {
+                continue;
+            }
+            let _ = self.deposit(&dest, &msg, None, false, Some(&mailbox));
+        }
+    }
+
     /// Seals `msg` for `dest` and offers it to every live, mutually
     /// approved neighbour. Returns how many were asked; each answers with
     /// [`Event::DepositReceipt`].
     pub fn send_offline(&self, dest: &PublicIdentity, msg: &AppMessage) -> Result<usize> {
-        self.deposit(dest, msg, None, false)
+        self.deposit(dest, msg, None, false, None)
     }
 
     /// [`Node::send_offline`] for a message that must not be lost: if
@@ -574,7 +623,7 @@ impl Node {
         msg: &AppMessage,
         tag: Tag,
     ) -> Result<usize> {
-        self.deposit(dest, msg, Some(tag), false)
+        self.deposit(dest, msg, Some(tag), false, None)
     }
 
     /// [`Node::send_offline_or_hold`] for something we send unasked (a
@@ -588,7 +637,7 @@ impl Node {
         msg: &AppMessage,
         tag: Tag,
     ) -> Result<usize> {
-        self.deposit(dest, msg, Some(tag), true)
+        self.deposit(dest, msg, Some(tag), true, None)
     }
 
     /// The mailboxes a deposit for `dest` would go to now, and which of
@@ -614,12 +663,15 @@ impl Node {
         (mailboxes, hidden)
     }
 
+    /// Seals `msg` for `dest` and leaves it with the live mailboxes (only
+    /// with `only`, if given).
     fn deposit(
         &self,
         dest: &PublicIdentity,
         msg: &AppMessage,
         keep: Option<Tag>,
         hidden_only: bool,
+        only: Option<&PublicIdentity>,
     ) -> Result<usize> {
         if self.is_revoked(dest) {
             return Err(NetError::NotAllowed(
@@ -629,7 +681,11 @@ impl Node {
         // Hide who deposits: through an onion circuit, wherever one reaches
         // the mailbox. Only with no circuit anywhere do we deposit directly
         // (never with `hidden_only` while onion routing is on).
-        let (mailboxes, hidden) = self.deposit_targets(dest);
+        let (mut mailboxes, mut hidden) = self.deposit_targets(dest);
+        if let Some(only) = only {
+            mailboxes.retain(|m| m == only);
+            hidden.retain(|m| m == only);
+        }
         let hidden_only = hidden_only && self.prefer_onion();
         if hidden_only && hidden.is_empty() {
             return Err(NetError::NoRoute(format!(

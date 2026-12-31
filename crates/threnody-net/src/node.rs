@@ -724,6 +724,10 @@ pub(crate) struct Shared {
     /// `retry_held`), and the first wait between tries.
     retrying: Mutex<HashSet<PublicIdentity>>,
     retry_after: Mutex<Duration>,
+    /// Texts held for a recipient when no mailbox was asked for them, by
+    /// recipient and local id: the next mailbox to come up gets a sealed
+    /// copy (`deposit_waiting`). Only for this run.
+    pub(crate) want_mailbox: Mutex<HashSet<(PublicIdentity, u64)>>,
     /// Directories, volunteering and relay tokens (see `volunteer`).
     pub(crate) volunteer: crate::volunteer::VolunteerState,
     /// Credentials held and exchanges in progress (see `cred`).
@@ -1142,6 +1146,7 @@ impl Node {
             linkers: crate::gate::Gate::new(MAX_LINKING, MAX_LINKING_PER_SOURCE),
             link_grace: Mutex::new(LINK_GRACE),
             retrying: Mutex::default(),
+            want_mailbox: Mutex::default(),
             retry_after: Mutex::new(RETRY_AFTER),
             volunteer: crate::volunteer::VolunteerState::new(),
             creds: Mutex::default(),
@@ -2674,6 +2679,13 @@ where
                 if via.is_none() {
                     let slot = *chan.export(threnody_core::rendezvous::RECOVERY_CONTEXT);
                     node.session_up(peer, slot, observed);
+                    // A mailbox is live: texts waiting for contacts we
+                    // can't reach go to it too, after the session's setup.
+                    let (n, p) = (node.clone(), peer);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        n.deposit_waiting(p);
+                    });
                 }
                 discovery_keyed = true;
             }
