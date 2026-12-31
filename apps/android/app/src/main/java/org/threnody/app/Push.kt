@@ -141,7 +141,7 @@ object Push {
         }
     }
 
-    /** Calls may wake this phone at once (a ring). Off by default. */
+    /** Calls may wake this phone at once (a ring): the person chooses during setup ([WakeSetup]). */
     fun ring(ctx: Context) = prefs(ctx).getBoolean(RING, false)
 
     /** Lets calls wake this phone at once, or stops that, and tells the node. */

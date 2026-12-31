@@ -189,7 +189,11 @@ class MainActivity : Activity() {
                 refresh()
                 // App lock comes on by itself where the phone has a screen lock.
                 // Then, on a later start, staying reachable while closed.
-                runOnUiThread { if (!AppLockUi.firstRun(this)) Reachable.ask(this) }
+                // Calls that wake this phone are the person's choice, asked
+                // once during setup (no silent default).
+                runOnUiThread {
+                    if (!AppLockUi.firstRun(this) && !WakeSetupUi.onboarding(this, node)) Reachable.ask(this)
+                }
             } catch (e: Exception) {
                 runOnUiThread { failed("Couldn't start: ${e.message}") }
             }
@@ -1178,10 +1182,10 @@ class MainActivity : Activity() {
                 else "Threnody keeps a notification to stay running, with constant cover traffic"
             }) { togglePush() }
             link("Who can wake this phone", pushMailboxesSummary()) { pushMailboxes() }
-            if (Push.enabled(ctx) && uniffi.threnody_ffi.callsBuiltIn()) {
+            if (uniffi.threnody_ffi.callsBuiltIn()) {
                 toggle("Let calls wake this phone", { Push.ring(ctx) }, {
-                    if (it) "A call wakes this phone at once. The push server can tell those wake-ups apart over " +
-                        "time, and the mailbox that wakes it learns that someone is calling"
+                    if (it) "While Threnody sleeps (with push on), a call wakes this phone at once. The push server " +
+                        "can tell those wake-ups apart over time, and the mailbox that wakes it learns that someone is calling"
                     else "A call to this phone while it sleeps fails"
                 }) { on -> if (on) askRing() else Push.setRing(ctx, node, false) }
             }
@@ -1578,7 +1582,7 @@ class MainActivity : Activity() {
     private fun askRing() {
         SecureBuilder(this)
             .setTitle("Let calls wake this phone?")
-            .setMessage(Push.RING_TRADE)
+            .setMessage(WakeSetup.ringText(household = Push.mailboxes(this) != null))
             .setPositiveButton("Turn on") { _, _ ->
                 Push.setRing(this, node, true)
                 Toast.makeText(this, "Calls can wake this phone", Toast.LENGTH_LONG).show()
@@ -1723,10 +1727,14 @@ class MainActivity : Activity() {
             runOnUiThread {
                 // Household builds: with the household's mailbox chosen,
                 // push is the default, offered here with what it gives up.
+                // The household-mailbox setup: then rings and hints are asked,
+                // each with what it reveals.
+                val wakeSetup = { pick?.singleOrNull()?.let { m -> WakeSetupUi.household(this, n, m) } }
                 if (refused == null && pick != null && BuildConfig.HOUSEHOLD_PUSH && !Push.enabled(this)) {
-                    householdPush()
+                    householdPush { wakeSetup() }
                     return@runOnUiThread
                 }
+                if (refused == null) wakeSetup()
                 Toast.makeText(
                     this,
                     when {
@@ -1746,10 +1754,10 @@ class MainActivity : Activity() {
      * mailbox is chosen, push is the default. Setup says plainly what it
      * gives up, and staying connected is one tap away.
      */
-    private fun householdPush() {
+    private fun householdPush(after: () -> Unit) {
         if (!Push.available(this)) {
             Toast.makeText(this, "No push distributor yet: staying connected", Toast.LENGTH_LONG).show()
-            return
+            return after()
         }
         SecureBuilder(this)
             .setTitle("Use push with your household's mailbox?")
@@ -1768,10 +1776,12 @@ class MainActivity : Activity() {
                             else "No push distributor chosen; staying connected",
                             Toast.LENGTH_LONG,
                         ).show()
+                        after()
                     }
                 }
             }
-            .setNegativeButton("Stay connected", null)
+            .setNegativeButton("Stay connected") { _, _ -> after() }
+            .setCancelable(false)
             .show()
     }
 
