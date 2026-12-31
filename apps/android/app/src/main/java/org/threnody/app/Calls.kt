@@ -41,7 +41,10 @@ object Calls {
         val peer: String,
         val title: String,
         val outgoing: Boolean,
-        /** "reaching", "calling", "ringing", "incoming", "connecting", "connected", "interrupted". */
+        /**
+         * "reaching", "waking" (reaching, and their sleeping phone is being woken for the call),
+         * "calling", "ringing", "incoming", "connecting", "connected", "interrupted".
+         */
         val state: String,
         /** When audio connected ([SystemClock.elapsedRealtime]), 0 before. */
         val since: Long = 0,
@@ -537,6 +540,11 @@ object Calls {
                 if (c.state == "incoming") missed(ctx, c)
             }
             is NodeEvent.CallRinging -> update(e.call) { it.copy(state = "ringing") }
+            // Their phone sleeps, and a mailbox (or we) asked it to wake
+            // for the call: the screen says so while we wait for it.
+            is NodeEvent.CallWaking -> if (e.status == "rang") {
+                update(REACHING) { if (it.state == "reaching") it.copy(state = "waking") else it }
+            } else return
             is NodeEvent.CallStarted -> update(e.call) {
                 Telecom.answered()
                 it.copy(state = "connecting", peerVideo = e.peerVideo)

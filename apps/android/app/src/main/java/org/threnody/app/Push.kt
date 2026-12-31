@@ -37,6 +37,11 @@ object Push {
     private const val AUTH = "auth"
     private const val SINCE = "registered_at"
     private const val MAILBOXES = "mailboxes"
+    private const val RING = "ring"
+    private const val HINT_MAILBOX = "hint_mailbox"
+    /** Who gets mailbox hints: "nobody", "chosen" or "everyone". */
+    private const val HINT_AUDIENCE = "hint_audience"
+    private const val HINT_CHOSEN = "hint_chosen"
     /**
      * The node refused the endpoint, and why: a private one while it would
      * go to every contact, or one without Web Push keys for chosen mailboxes.
@@ -61,6 +66,27 @@ object Push {
     const val COVER_TRADE = "Push mode gives up the constant cover traffic that hides when you are " +
         "messaging. While Threnody sleeps, someone watching your network, or the push server, can tell " +
         "when messages reach you."
+
+    /**
+     * What letting calls wake the phone reveals, said where it is turned on.
+     */
+    const val RING_TRADE = "A call then wakes this phone at once, without the random delay other wake-ups " +
+        "have. Over time the push server can tell which wake-ups are for calls, because they aren't " +
+        "blurred and a call follows. The mailbox that wakes the phone learns that someone is calling you, " +
+        "and when; a household member who calls through their own connection to it also shows it who is " +
+        "calling. Calls can still wake this phone at most 20 times an hour, together with every other " +
+        "wake-up. Without this, a call to this phone while it sleeps fails."
+
+    /**
+     * What mailbox hints reveal, said where they are turned on.
+     */
+    const val HINT_TRADE = "The contacts you choose are told to leave messages for you at the mailbox, when " +
+        "they can't reach you and share no mailbox with you. They learn the mailbox's identity key and the " +
+        "volunteer relay where it can be met, never its address. The mailbox learns no more than from any " +
+        "message left without a sender: that someone you chose left something for you, when, and roughly " +
+        "how large. The key they get works only for messages to you, and only for a limited share of what " +
+        "the mailbox holds for you. Taking someone off the list ends every hint you handed out, and the " +
+        "contacts still chosen get a new one."
 
     /** A wake-up sync is running: don't sleep under it. */
     @Volatile var waking = false
@@ -115,6 +141,48 @@ object Push {
         }
     }
 
+    /** Calls may wake this phone at once (a ring). Off by default. */
+    fun ring(ctx: Context) = prefs(ctx).getBoolean(RING, false)
+
+    /** Lets calls wake this phone at once, or stops that, and tells the node. */
+    fun setRing(ctx: Context, node: ThrenodyNode?, on: Boolean) {
+        prefs(ctx).edit().putBoolean(RING, on).apply()
+        node?.let { n -> Threading.background { n.setPushRing(on) } }
+    }
+
+    /** The mailbox contacts are told to leave messages at, if any. */
+    fun hintMailbox(ctx: Context): String? = prefs(ctx).getString(HINT_MAILBOX, null)
+
+    /** Who is told: "nobody", "chosen" or "everyone". */
+    fun hintAudience(ctx: Context): String = prefs(ctx).getString(HINT_AUDIENCE, null) ?: "nobody"
+
+    /** The contacts chosen to be told (fingerprints). */
+    fun hintChosen(ctx: Context): List<String> = prefs(ctx).getStringSet(HINT_CHOSEN, null)?.sorted().orEmpty()
+
+    /**
+     * Sets where contacts are told to leave messages, and who is told, and
+     * hands that to the node. Returns the node's refusal, if any, with the
+     * settings left as they were.
+     */
+    fun setHints(ctx: Context, node: ThrenodyNode, mailbox: String?, audience: String, chosen: List<String>): String? {
+        val who = when {
+            mailbox == null || audience == "nobody" -> uniffi.threnody_ffi.MailboxHintAudience.Nobody
+            audience == "everyone" -> uniffi.threnody_ffi.MailboxHintAudience.Everyone
+            else -> uniffi.threnody_ffi.MailboxHintAudience.Chosen(chosen)
+        }
+        return try {
+            node.setMailboxHints(mailbox, who)
+            prefs(ctx).edit()
+                .putString(HINT_MAILBOX, mailbox)
+                .putString(HINT_AUDIENCE, if (mailbox == null) "nobody" else audience)
+                .putStringSet(HINT_CHOSEN, chosen.toSet())
+                .apply()
+            null
+        } catch (e: Exception) {
+            e.message ?: "refused"
+        }
+    }
+
     /** At least one UnifiedPush distributor is installed. */
     fun available(ctx: Context) = UnifiedPush.getDistributors(ctx).isNotEmpty()
 
@@ -139,8 +207,14 @@ object Push {
      */
     fun disable(ctx: Context) {
         val keep = prefs(ctx).getStringSet(MAILBOXES, null)
+        val ring = ring(ctx)
+        val hints = Triple(hintMailbox(ctx), hintAudience(ctx), prefs(ctx).getStringSet(HINT_CHOSEN, null))
         prefs(ctx).edit().clear().apply {
             if (keep != null) putStringSet(MAILBOXES, keep)
+            putBoolean(RING, ring)
+            putString(HINT_MAILBOX, hints.first)
+            putString(HINT_AUDIENCE, hints.second)
+            if (hints.third != null) putStringSet(HINT_CHOSEN, hints.third)
         }.apply()
         try {
             UnifiedPush.unregister(ctx, INSTANCE)
@@ -226,6 +300,8 @@ object Push {
             setMailboxes()
             setEndpoint()
         }
+        // The node keeps it too; this keeps the two in step.
+        node.setPushRing(ring(ctx))
     }
 
     private fun b64(s: String): ByteArray = Base64.decode(s, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)

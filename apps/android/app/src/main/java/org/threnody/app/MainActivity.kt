@@ -1178,6 +1178,14 @@ class MainActivity : Activity() {
                 else "Threnody keeps a notification to stay running, with constant cover traffic"
             }) { togglePush() }
             link("Who can wake this phone", pushMailboxesSummary()) { pushMailboxes() }
+            if (Push.enabled(ctx) && uniffi.threnody_ffi.callsBuiltIn()) {
+                toggle("Let calls wake this phone", { Push.ring(ctx) }, {
+                    if (it) "A call wakes this phone at once. The push server can tell those wake-ups apart over " +
+                        "time, and the mailbox that wakes it learns that someone is calling"
+                    else "A call to this phone while it sleeps fails"
+                }) { on -> if (on) askRing() else Push.setRing(ctx, node, false) }
+            }
+            link("Where contacts leave messages", hintsSummary()) { mailboxHints() }
             if (!Push.active(ctx)) {
                 toggle("Stay reachable when closed", { Reachable.unrestricted(ctx) }, {
                     if (it) "Battery optimisation is off for Threnody, so contacts reach you while it's closed"
@@ -1564,6 +1572,105 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** Calls waking this phone: says first what that reveals. */
+    private fun askRing() {
+        SecureBuilder(this)
+            .setTitle("Let calls wake this phone?")
+            .setMessage(Push.RING_TRADE)
+            .setPositiveButton("Turn on") { _, _ ->
+                Push.setRing(this, node, true)
+                Toast.makeText(this, "Calls can wake this phone", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Mailbox hints, from the app's own record of them (no node call on the UI thread). */
+    private fun hintsSummary(): String {
+        val mailbox = Push.hintMailbox(this) ?: return "Off: contacts who can't reach you wait until you connect"
+        val name = node?.let { n -> Threnody.nameOf(n, mailbox) } ?: Threnody.short(mailbox)
+        return when (Push.hintAudience(this)) {
+            "everyone" -> "Every approved contact is told to use $name"
+            "chosen" -> when (val k = Push.hintChosen(this).size) {
+                1 -> "One contact is told to use $name"
+                else -> "$k contacts are told to use $name"
+            }
+            else -> "Off"
+        }
+    }
+
+    /**
+     * Tells chosen contacts where to leave messages for you when they can't
+     * reach you: at a mailbox (your household's, at home) that never shows
+     * them its address and learns no more than from any message left
+     * without a sender. First the mailbox, then who is told.
+     */
+    private fun mailboxHints() {
+        val n = node ?: return
+        Threading.background {
+            val contacts = n.contacts().filter { it.mutuallyApproved && !it.blocked }
+            runOnUiThread {
+                if (contacts.isEmpty()) {
+                    Toast.makeText(this, "No approved contacts yet", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val names = contacts.map { it.name ?: Threnody.short(it.fingerprint) }
+                val current = contacts.indexOfFirst { it.fingerprint == Push.hintMailbox(this) }
+                var pick = current
+                SecureBuilder(this)
+                    .setTitle("Where contacts leave messages")
+                    .setMessage(Push.HINT_TRADE + "\n\nChoose the mailbox (your household's mailbox at home):")
+                    .setSingleChoiceItems(names.toTypedArray(), current) { _, i -> pick = i }
+                    .setPositiveButton("Next") { _, _ ->
+                        contacts.getOrNull(pick)?.let { m -> hintAudience(n, m.fingerprint, contacts) }
+                    }
+                    .setNeutralButton("Turn off") { _, _ -> applyHints(n, null, "nobody", emptyList()) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun hintAudience(
+        n: uniffi.threnody_ffi.ThrenodyNode,
+        mailbox: String,
+        contacts: List<uniffi.threnody_ffi.ContactInfo>,
+    ) {
+        val others = contacts.filter { it.fingerprint != mailbox }
+        val chosen = Push.hintChosen(this).toSet()
+        val names = others.map { it.name ?: Threnody.short(it.fingerprint) }
+        val on = BooleanArray(others.size) { others[it].fingerprint in chosen }
+        SecureBuilder(this)
+            .setTitle("Who is told")
+            .setMultiChoiceItems(names.toTypedArray(), on) { _, i, c -> on[i] = c }
+            .setPositiveButton("Only these") { _, _ ->
+                val pick = others.filterIndexed { i, _ -> on[i] }.map { it.fingerprint }
+                applyHints(n, mailbox, if (pick.isEmpty()) "nobody" else "chosen", pick)
+            }
+            .setNeutralButton("Every contact") { _, _ -> applyHints(n, mailbox, "everyone", emptyList()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun applyHints(n: uniffi.threnody_ffi.ThrenodyNode, mailbox: String?, audience: String, chosen: List<String>) {
+        Threading.background {
+            val refused = Push.setHints(this, n, mailbox, audience, chosen)
+            val ready = refused == null && mailbox != null && n.mailboxHints().ready
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    when {
+                        refused != null -> "Not changed: $refused"
+                        mailbox == null || audience == "nobody" -> "No one is told where to leave messages"
+                        ready -> "Contacts you chose are told where to leave messages"
+                        else -> "Saved. Hints go out once the mailbox offers a meeting point (it needs volunteer relays)"
+                    },
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     /** Who gets the endpoint, without touching the node on the UI thread. */

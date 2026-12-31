@@ -467,6 +467,7 @@ class CallActivity : Activity() {
         val group = c.group != null
         status.text = when (c.state) {
             "reaching" -> if (hide) "Reaching…" else "Reaching ${c.title}…"
+            "waking" -> "Waking their phone…"
             "calling" -> if (group) "Waiting for others to join…" else if (c.video) "Video calling…" else "Calling…"
             "ringing" -> "Ringing…"
             "incoming" -> if (group && hide) {
