@@ -8,6 +8,7 @@ use threnody_core::history::{ConversationId, FileNote, Query};
 use threnody_core::message::Clip;
 use threnody_core::store::Home;
 use threnody_core::{AppMessage, Fingerprint, Identity, PublicIdentity, safety_number};
+use threnody_net::grant::{HintAudience, RingStatus};
 use threnody_net::history::OutgoingFile;
 use threnody_net::mailbox::DepositStatus;
 use threnody_net::reach::ReachConfig;
@@ -63,6 +64,9 @@ pub struct Options {
     /// aren't public (`--push-allow`, Appendix R): replaces the node's
     /// list, so leaving the flag out clears it.
     pub push_allow: Vec<threnody_core::push::AllowedPush>,
+    /// Keep a meeting point whatever the NAT looks like (a mailbox that
+    /// gives mailbox hints needs one).
+    pub meeting_point: bool,
     /// Run without a terminal, as a service: commands come over this
     /// control socket ([`control_path`]), not stdin.
     pub control: Option<PathBuf>,
@@ -119,6 +123,10 @@ Type a line to send it to the current peer. Commands:
   /clear [peer]                         delete the messages, keep the contact (all your devices)
   /forget <peer>                        delete a contact and the conversation, on all your devices
   /policy anyone|contacts|approved      who may connect to us
+  /ring [on|off]                        let calls wake this device at once through
+                                        whoever holds its push endpoint (Appendix R)
+  /hints [off | <mailbox> all|<peer>...| revoke]   tell contacts to leave messages
+                                        for you at <mailbox> (Appendix H)
   /status                               transports and protection level
   /keepalive <secs>                     gap between keepalives on contacts' standby paths
   /devices   /device add [host:port]   /device rename <name> <new>   /device remove <name>
@@ -235,6 +243,9 @@ pub async fn run(opts: Options) -> Result<()> {
     }
     node.set_push_allowlist(opts.push_allow.clone());
     node.set_use_volunteers(opts.use_volunteers);
+    if opts.meeting_point {
+        node.set_meeting_point(true);
+    }
     node.set_directory_threshold(opts.directory_threshold);
     if let Some((addr, review)) = &opts.serve_directory {
         let link = node.serve_directory(addr, *review)?;
@@ -1587,6 +1598,19 @@ impl Ui {
             Event::Fallback { peer, path } => {
                 say!("* {}: {}", self.name(&peer), path.notice());
             }
+            Event::Ring { to, via, status } => {
+                let who = via.map_or_else(|| "us".to_owned(), |m| self.name(&m));
+                let t = self.name(&to);
+                match status {
+                    RingStatus::Rang => say!("* waking {t}'s phone for the call (via {who})"),
+                    RingStatus::Budget => {
+                        say!("! {t}'s phone was woken too often lately to wake it now ({who})")
+                    }
+                    RingStatus::Connected | RingStatus::NoEndpoint | RingStatus::Declined => {
+                        say!("  {who} didn't wake {t}: {}", status.as_str())
+                    }
+                }
+            }
             Event::ApprovalChanged {
                 peer,
                 remote_approved,
@@ -2154,6 +2178,71 @@ impl Ui {
             "drop" => {
                 let p = self.resolve_peer(arg)?;
                 self.node.disconnect(&p);
+            }
+            "ring" => {
+                match arg {
+                    Some("on") => self.node.set_push_ring(true),
+                    Some("off") => self.node.set_push_ring(false),
+                    None => {}
+                    _ => bail!("usage: /ring [on|off]"),
+                }
+                say!(
+                    "* calls {} wake this device at once (a ring: the push server and the \
+                     mailbox that rings can tell a call is starting)",
+                    if self.node.push_ring() {
+                        "may"
+                    } else {
+                        "don't"
+                    }
+                );
+            }
+            "hints" => {
+                let words: Vec<&str> = arg
+                    .map(|a| a.split_whitespace().collect())
+                    .unwrap_or_default();
+                match words.as_slice() {
+                    [] => {}
+                    ["off"] => self.node.set_mailbox_hints(None, HintAudience::Nobody)?,
+                    ["revoke"] => self.node.revoke_mailbox_hints(),
+                    [mailbox, rest @ ..] if !rest.is_empty() => {
+                        let m = self.resolve_peer(Some(mailbox))?;
+                        let audience = if rest == ["all"] {
+                            HintAudience::Everyone
+                        } else {
+                            HintAudience::Chosen(
+                                rest.iter()
+                                    .map(|p| self.resolve_peer(Some(p)))
+                                    .collect::<Result<Vec<_>>>()?,
+                            )
+                        };
+                        self.node.set_mailbox_hints(Some(m), audience)?;
+                    }
+                    _ => bail!("usage: /hints [off | <mailbox> all|<peer>... | revoke]"),
+                }
+                let h = self.node.mailbox_hints();
+                match (&h.mailbox, &h.audience) {
+                    (Some(m), a) if *a != HintAudience::Nobody => say!(
+                        "* contacts {} are told to leave messages for you at {}{} (it learns \
+                         no more than from any anonymous deposit; they learn its meeting \
+                         point, not its address)",
+                        match a {
+                            HintAudience::Everyone => "you approved".to_owned(),
+                            HintAudience::Chosen(c) => c
+                                .iter()
+                                .map(|p| self.name(p))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            HintAudience::Nobody => String::new(),
+                        },
+                        self.name(m),
+                        if h.ready {
+                            ""
+                        } else {
+                            " (waiting for it to offer a meeting point)"
+                        }
+                    ),
+                    _ => say!("* no mailbox hints"),
+                }
             }
             "policy" => {
                 let p = match arg {

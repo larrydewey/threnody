@@ -263,6 +263,13 @@ enum Cmd {
         /// else on this machine or network are still refused (Appendix R).
         #[arg(long = "push-allow", value_name = "URL")]
         push_allow: Vec<String>,
+        /// Keep a meeting point at a volunteer relay whatever the NAT
+        /// looks like (needs a subscribed directory). A household mailbox
+        /// needs one to give its contacts mailbox hints, which name the
+        /// meeting point, never this machine's address (Appendix H,
+        /// *Mailbox hints*).
+        #[arg(long)]
+        meeting_point: bool,
         /// Run as a service (systemd, a VPS relay): don't read commands
         /// from stdin, and take them over a control socket instead
         /// (`threnody ctl`): `control.sock` in the data directory, or
@@ -1086,6 +1093,7 @@ fn main() -> Result<()> {
             no_volunteers,
             directory_threshold,
             push_allow,
+            meeting_point,
             daemon,
         } => {
             // Two nodes with one identity would overwrite each other's
@@ -1172,6 +1180,7 @@ fn main() -> Result<()> {
                 use_volunteers: !no_volunteers,
                 directory_threshold,
                 push_allow,
+                meeting_point,
                 control,
                 expires_ms: persona_info.as_ref().and_then(|p| p.expires_ms),
                 burn_personas,

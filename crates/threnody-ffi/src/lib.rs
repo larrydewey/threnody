@@ -826,6 +826,15 @@ pub enum NodeEvent {
         call: u64,
         video: bool,
     },
+    /// While we reach `peer` for a call, its phone, asleep, was asked to
+    /// wake: `status` is `rang` (it is being woken: say "Waking their
+    /// phone…"), `budget` (it was woken too often lately), `no_endpoint`,
+    /// `declined` (it doesn't let calls wake it, or the mailbox isn't its)
+    /// or `connected` (the mailbox has it connected now).
+    CallWaking {
+        peer: String,
+        status: String,
+    },
     /// Our call to `peer` is ringing there.
     CallRinging {
         peer: String,
@@ -1754,6 +1763,10 @@ fn convert(e: Event) -> NodeEvent {
             call,
             reason: calls::reason(reason),
             by_us,
+        },
+        Event::Ring { to, status, .. } => NodeEvent::CallWaking {
+            peer: fp(&to),
+            status: status.as_str().into(),
         },
         Event::Fallback { peer, path } => NodeEvent::Fallback {
             peer: fp(&peer),
@@ -3630,6 +3643,41 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
             MAX_FORKS_WARNED
+        );
+    }
+
+    /// Rings and mailbox hints are off until set, and kept; hints need a
+    /// mutually approved mailbox, and anonymous identities send none.
+    #[test]
+    fn ring_and_hint_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("me").display().to_string();
+        let node = ThrenodyNode::open(path.clone(), None, None).unwrap();
+        assert!(!node.push_ring());
+        node.set_push_ring(true);
+        assert!(node.push_ring());
+        let h = node.mailbox_hints();
+        assert_eq!(h.audience, crate::push::MailboxHintAudience::Nobody);
+        assert!(h.mailbox.is_none() && !h.ready);
+        // Nobody here is a mutually approved contact.
+        let stranger = fp(&threnody_core::Identity::generate().public());
+        assert!(
+            node.set_mailbox_hints(Some(stranger), crate::push::MailboxHintAudience::Everyone)
+                .is_err()
+        );
+        node.set_mailbox_hints(None, crate::push::MailboxHintAudience::Everyone)
+            .unwrap();
+        assert_eq!(
+            node.mailbox_hints().audience,
+            crate::push::MailboxHintAudience::Everyone
+        );
+        node.shutdown();
+        drop(node);
+        let node = ThrenodyNode::open(path, None, None).unwrap();
+        assert!(node.push_ring(), "kept");
+        assert_eq!(
+            node.mailbox_hints().audience,
+            crate::push::MailboxHintAudience::Everyone
         );
     }
 

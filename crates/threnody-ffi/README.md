@@ -24,7 +24,7 @@ The API is **blocking**. Each node owns a Tokio runtime, so call it from a backg
 | `reconnect()` | Dials mutually approved contacts that aren't connected. Call it on start and when the network returns. |
 | `create_group`, `groups()`, `invite_to_group`, `remove_from_group`, `send_group_text`, `group_history` | MLS groups (Appendix F). Invitations from mutually approved contacts are accepted automatically. Others arrive as `GroupInvited` and wait for `accept_group_invite` or `decline_group_invite`. `cancel_group_invite` withdraws one we sent; invitations also lapse after 7 days. |
 | `start_call`, `answer_call`, `hangup_call`, `start_group_call`, `join_group_call` | Calls and group calls (Appendix Q). Signalling always works; audio and video need the `calls` feature (`calls_built_in()`). |
-| `set_push_endpoint`, `wake_sync` | UnifiedPush wake-ups (Appendix R). |
+| `set_push_endpoint`, `wake_sync` | UnifiedPush wake-ups (Appendix R). `set_push_mailboxes` gives the endpoint only to chosen mailboxes, `set_push_ring` lets calls wake the device at once (a `CallWaking` event tells the caller), and `set_mailbox_hints` tells chosen contacts where to leave messages. |
 | `export_backup`, `inspect_backup`, `stage_restore`, `apply_staged_restore` | Encrypted backups, and restoring one before the next `open`. |
 | `qr_matrix(text)` | A QR code for an invite or link code, for the app to draw. |
 | `classify_link(text)` | Whether text is exactly one invite, device link code or directory link, and which; for routing clicked, scanned and copied links. |
