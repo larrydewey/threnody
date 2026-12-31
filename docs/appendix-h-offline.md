@@ -61,7 +61,9 @@ Mailbox traffic is carried as `AppMessage::Mailbox` (kind 9):
 
 ```
 Mailbox = { 0: op, ? 1: to (32), ? 2: sealed, ? 3: status, ? 4: ref (uint) }
-op: 1 deposit, 2 deliver, 3 receipt (status 0 declined, 1 held, 2 delivered now)
+op: 1 deposit, 2 deliver, 3 receipt (status 0 declined, 1 held, 2 delivered now),
+    4 deposit key (2: key, below), 5 grant (asked: 3: flags; answered: ? 2: MailboxHint),
+    6 ring and 7 ring answer (Appendix R, *Rings*), 8 mailbox hint (? 2: MailboxHint)
 ```
 
 A direct deposit carries a `ref`, a random 64-bit number, and the receipt for it repeats it, so no receipt is taken for another deposit's. Being random, refs say nothing about how many other messages the sender placed in between. Mailboxes that predate `ref` ignore it and answer without one; their receipts are matched to that sender's deposits with them, for the same recipient, in order. A receipt that names a `ref` the sender no longer waits for is ignored.
@@ -91,6 +93,43 @@ M only sees R2, so it learns that someone sent something to B, but not who.
 
 Anonymous deposits are on by default. With onion routing turned off (`--no-onion` or the app's toggle), deposits are direct. If every circuit to a mailbox fails, A deposits with that mailbox directly rather than lose the message. With only one mailbox and no other contacts there is no path, so the deposit is direct. Either way, with onion routing on, the app is told (`Event::Fallback`, Appendix I *Fallback*) and shows a quiet notice in the chat.
 
+### Mailbox hints
+
+A contact who isn't mutually approved with any of B's mailboxes can't leave anything for B: a sender only asks its own live, mutually approved neighbours, and a mailbox takes a deposit only for its own mutually approved contacts, from them or over a circuit tagged with its deposit key, which only they hold. In a household whose phones sleep and give their push endpoint only to the household's mailbox M (Appendix R, *A household's own push server*), a contact C outside the household could then only wait until B next connected. A *mailbox hint* lets B tell C "leave messages for me at M", with these properties:
+
+1. **M learns nothing new.** Not who C is, not C's address, not that C writes to B: what an anonymous deposit already tells it (someone left something for B, when, roughly how large).
+2. **M isn't opened to spam.** A stranger can't use M at all; a holder of B's hint can only leave messages for B, into part of B's places, within a daily budget, and B can end every hint at once.
+3. **C learns as little as possible about the household.** M's identity key and its meeting point at a volunteer relay, never M's address or its other contacts.
+4. **Nothing changes for anyone who doesn't use it.** Hints are off by default; the rule that a direct deposit needs both people's approval stays as it is.
+
+**Grant keys.** A mutually approved contact B asks M for a grant key (`mailbox` op 5, `{ 0: 5, 3: flags }`, flag 1 asking for a new one). M keeps, for each contact that asks, a random 32-byte key for that contact alone, and answers `{ 0: 5, 2: MailboxHint }`, the hint ready to pass on, or `{ 0: 5 }` while it has no meeting point to offer (a mailbox keeps one only when it can use volunteer relays: `run --meeting-point` with a subscribed directory). A grant key goes when B stops being mutually approved; if B comes back, it gets a new one.
+
+```
+MailboxHint = { 0: mailbox identity key (32), 1: [ MeetingPoint ], 2: grant key (32), 3: epoch (uint), 4: expires_ms (uint) }
+MeetingPoint = [ relay fingerprint (20), address (4 or 16), port (uint), cookie (16) ]   ; as in Appendix N records
+```
+
+At least one meeting point and at most two; the epoch counts M's replacements of B's key; a hint lasts at most 14 days, the longest a mailbox holds anything.
+
+**Handing them out.** B chooses who gets hints: nobody (the default), chosen contacts, or every mutually approved contact; anonymous identities never send one. B sends its hint (`mailbox` op 8, `{ 0: 8, 2: MailboxHint }`) inside the ratchet at the start of each session with each chosen contact whose `Hello` has bit 16777216, and to those connected whenever it changes. A contact keeps the newest hint per contact, only from a mutually approved one, only naming a mailbox other than itself and the sender, and forgets it at its expiry, when the sender stops being mutually approved, or on `{ 0: 8 }`, which B sends at the start of each session to contacts it no longer chose.
+
+**Depositing with a hint.** When C has no session with B, C asks its mailboxes as before, and also the mailbox B's hint names if that isn't one of them: it builds an onion circuit to one of M's meeting points (Appendix N, *Meeting points*: through a volunteer relay it pays first when it can, else straight to the meeting relay), and sends `DEPOSIT` as for any anonymous deposit, with the deposit tag made from the grant key instead of M's deposit key. With onion routing on, a receipt (*Receipts* below) may go this way too; it never goes directly.
+
+**At the mailbox.** M checks every tagged deposit against both its deposit key and, for the recipient named, that recipient's grant key, always working out both so the time taken doesn't say whether the recipient has a grant. A deposit tagged with the grant key is taken only for that recipient (for anyone else it is declined, as an untagged one is), at most 50 a day per recipient, and only into half of the recipient's places (50 messages and 8 MiB of the 100 and 16 MiB), so a leaked key can never fill the places M's own contacts' deposits use. M wakes the recipient as for any deposit. Which deposits came under a grant is kept with what M holds.
+
+**Revoking.** B can have M replace its grant key at any time (flag 1), which ends every hint B handed out at once; M then answers with the new hint, which B sends to the contacts still chosen. B does this whenever someone who may have a hint no longer gets one (the audience shrinks, the mailbox changes, or hints are turned off): one key per recipient means M can't tell its holders apart, so revocation is all or nothing. If M isn't connected, B asks at their next session.
+
+**What a hint reveals.**
+
+| Who | Learns |
+|---|---|
+| The mailbox M | From a deposit under a grant: that someone B chose left something for B, when, and roughly how large, as from any anonymous deposit; the circuit's last relay (the meeting relay), not C. Grant tags are bound to the circuit, so two deposits can't be linked by their tags. That B asked for a grant (B is its contact anyway). |
+| The contact C | M's identity key and its meeting point (a volunteer relay's address and a cookie), never M's address or who else uses M. |
+| The meeting relay | M's address (it already has it, as M's meeting point), that a circuit reached M; not who built it (its first hop is a volunteer when C has one) nor for whom. |
+| Anyone without the hint | Nothing: a deposit without a valid tag is declined whoever it names. |
+
+A misbehaving C can wake B no more often than any deposit can (Appendix R: 20 an hour, together with everything else), and B sees who sent each message it opens (the sealed sender is inside), so B knows whom to drop and then revokes.
+
 Mailboxes see that B received something, when, and roughly how large. A mailbox taking a direct deposit also sees that A sent it. They never see the contents or the sender's signature. A malicious mailbox can drop or delay messages, but cannot alter or forge them.
 
 ### Receipts
@@ -111,3 +150,5 @@ From a sealed receipt itself a mailbox learns no more than from a sealed message
 ## Not yet done
 
 - Prekey bundles fetched through relays from contacts that have not handed one out yet.
+- Hints for one contact at a time (a grant key per contact, revocable alone) or unlinkable single-use tokens, blind-signed by the mailbox as relay tokens are (Appendix P): see [`design/mailbox-introductions.md`](design/mailbox-introductions.md).
+- A mailbox hint naming a mailbox reached through the household's gateway rather than a meeting point ([`design/mailbox-port.md`](design/mailbox-port.md)).

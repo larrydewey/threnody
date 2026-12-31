@@ -28,7 +28,7 @@ Put the mailbox behind an Ostium sidecar, like every other home service, listeni
 
 ### 2. A meeting point at a volunteer relay
 
-The mailbox keeps a meeting point at a volunteer relay (Appendix N, section 6), making only outbound connections. Phones, and contacts given a mailbox hint, reach it through a circuit that ends at the relay.
+The mailbox keeps a meeting point at a volunteer relay (Appendix N, section 6), making only outbound connections. Phones, and contacts given a mailbox hint, reach it through a circuit that ends at the relay. (Built for hints: `run --meeting-point`, Appendix H, *Mailbox hints*.)
 
 - **Removes the port** for everyone, outsiders included, and never shows anyone the home address.
 - **Depends on volunteer relays** (a subscribed directory), adds a relay hop of latency, and the relay sees the mailbox's address (not who talks to it).

@@ -53,6 +53,8 @@ digest    = BLAKE3-keyed(d, le64(n) || plaintext with digest zeroed)[0..4]
 | 6 | END | — |
 | 7 | DEPOSIT | `to` (32) ‖ `total_len` (u32 BE) ‖ deposit tag (16, only when the circuit reaches the mailbox over an anonymous link) ‖ sealed bytes; the rest follows in DATA (Appendix H, *Deposit keys*) |
 | 8 | DEPOSITED | `status` (1): 0 declined, 1 held, 2 delivered now (older nodes; now reported as held, see Appendix H) |
+| 9 | RING | `to` (32) ‖ ring tag (16, always): wake `to` at once for a call (Appendix R, *Rings*) |
+| 10 | RANG | `status` (1): 0 rang, 1 connected already (never sent: reported as rang), 2 budget spent, 3 no endpoint, 4 declined |
 
 The end-to-end Threnody handshake and session (Appendices A and B) run over the byte stream carried in DATA cells, so the destination authenticates A in the usual way.
 
@@ -70,7 +72,7 @@ op: 1 create, 2 created, 3 cell, 4 destroy, 5 listen, 6 listening
 
 ## Relay rules
 
-- **Who may create.** A node answers `CREATE` from any neighbour, with at most 64 circuits per neighbour, and only with a circuit id not already in use on that link (by a hop of the neighbour's or a circuit of our own: both sides pick ids from one space). Circuits over anonymous links are limited further (Appendix P). Anything refused is answered with `DESTROY`, and nothing of it is kept. Only a hop created by a mutually approved neighbour, or paid with a relay token (Appendix P), may `EXTEND`; any other hop may only end there (`BEGIN` or `DEPOSIT`), or go on to a meeting point (Appendix N).
+- **Who may create.** A node answers `CREATE` from any neighbour, with at most 64 circuits per neighbour, and only with a circuit id not already in use on that link (by a hop of the neighbour's or a circuit of our own: both sides pick ids from one space). Circuits over anonymous links are limited further (Appendix P). Anything refused is answered with `DESTROY`, and nothing of it is kept. Only a hop created by a mutually approved neighbour, or paid with a relay token (Appendix P), may `EXTEND`; any other hop may only end there (`BEGIN`, `DEPOSIT` or `RING`), or go on to a meeting point (Appendix N).
 - **Who to extend to.** On `EXTEND` on a hop a mutually approved neighbour created, a node checks for a live direct session with a mutually approved contact whose fingerprint is `to`. If there is one, it sends that contact `CREATE` on a new link circuit and returns its `CREATED` fields as `EXTENDED`. A volunteer relay may instead dial the address the `EXTEND` carries (a public address only, Appendix P), or pass the `CREATE` down the link that registered the `EXTEND`'s meeting cookie; a hop paid with a token goes on only those ways, never to the relay's contacts. Otherwise it returns `EXTEND_FAILED`.
 - **Passing cells on.** Cells that aren't recognized are forwarded on the paired link circuit. Cells from the next hop get this hop's backward layer and are forwarded upstream.
 - **Teardown.** `DESTROY`, or losing either link, tears the circuit down in both directions, including a next hop still being made: one whose `CREATED` arrives after the circuit is gone gets `DESTROY`. A hop takes one `EXTEND` at a time. A hop that has neither extended nor begun a stream 120 s after its `CREATE` is torn down too (a deposit still arriving then is declined).

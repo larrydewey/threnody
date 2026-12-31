@@ -1,6 +1,6 @@
 # Appendix R: Waking a Sleeping Device with UnifiedPush (v1)
 
-Status: specified here. The protocol (`AppMessage::Push`, feature bit 16384), the endpoint store, the paced wake-ups and the wake-up sync are implemented in `threnody-core::push` and `threnody-net::push`, with FFI calls in `threnody-ffi`. The Android app has it as an opt-in setting. So do a household's own push server (an operator's allowlist) and endpoints that go only to chosen mailboxes (*A household's own push server* below). Not yet tested between two phones.
+Status: specified here. The protocol (`AppMessage::Push`, feature bit 16384), the endpoint store, the paced wake-ups and the wake-up sync are implemented in `threnody-core::push` and `threnody-net::push`, with FFI calls in `threnody-ffi`. The Android app has it as an opt-in setting. So do a household's own push server (an operator's allowlist) and endpoints that go only to chosen mailboxes (*A household's own push server* below), and rings, the prompt wake-ups for calls (*Rings* below). Not yet tested between two phones.
 
 ## The problem
 
@@ -37,7 +37,8 @@ PushReg = { ? 1 => tstr,                             ; endpoint URL (≤ 1024 by
             ? 2 => bstr .size 65,                    ; p256dh: the device's P-256 key, uncompressed (RFC 8291)
             ? 3 => bstr .size 16,                    ; auth secret (RFC 8291)
             ? 4 => uint,                             ; cover wake-ups per day the device asks for (0..24)
-            ? 5 => uint }                            ; expires_ms: when the contact should forget it
+            ? 5 => uint,                             ; expires_ms: when the contact should forget it
+            ? 6 => bool }                            ; ring: the holder may ring the device for calls (*Rings*)
 ```
 
 An empty map withdraws the endpoint. Keys 2 and 3 come together or not at all, and only with key 1.
@@ -99,6 +100,41 @@ What changes, compared with endpoints for every contact:
 | The mailbox (the household's own) | As before: who in the household writes to whom when a deposit is direct, when, and roughly how large. |
 | Contacts outside the household | Nothing about the push server: they never get the endpoint. They can't wake the phone, so their messages wait, as above. |
 | A network observer near the phone | As before: wake-ups and the sessions after them, instead of constant cover traffic. |
+
+## Rings
+
+A call needs a live session with the callee (Appendix Q). A phone that sleeps in push mode has none, and nothing woke it for a call: a call offer is never sealed or held, and the pacing below delays every wake-up by 2 to 20 seconds and keeps them 60 seconds apart, too slow for a call that rings for 60 seconds. A *ring* is the one wake-up without jitter or spacing, asked for by a caller.
+
+**The device allows it.** Rings are off unless the device turns them on (`Node::set_push_ring`, *Let calls wake this phone* in the Android app). Then its registration carries key 6, `ring: true`, so every holder of its endpoint (every contact, or the chosen mailboxes) may ring it. An older holder ignores the key, and never rings.
+
+**The caller asks.** A caller whose `reach_for_call` finds no session with any device of the callee asks, at the start and once more 25 seconds later, while it goes on reaching by every other path:
+
+- **its mailbox neighbours** that take rings (`Hello` bit 8388608): over an onion circuit to each, tagged like an anonymous deposit, where a circuit through its contacts reaches it and it holds that mailbox's deposit key (a `RING` cell, Appendix I: `to (32) ‖ tag (16)`, the tag `KDF("threnody v1 2026-12-31 onion ring tag", key ‖ df ‖ to)`, always required); otherwise over its own session (`mailbox` op 6, `{ 0: 6, 1: to, 4: ref }`). In a small household there is usually no circuit, so the household's mailbox learns who is calling whom, as it does who writes to whom from a direct deposit;
+- **the mailbox the callee's hint names** (Appendix H, *Mailbox hints*), through a circuit to its meeting point, tagged with the callee's grant key: so a contact outside the household can ring a phone that only the household's mailbox can wake;
+- **itself**, if it holds the callee's endpoint with `ring` (upstream's default, where every contact holds it).
+
+**The mailbox rings.** A mailbox takes a ring over a session only from a mutually approved contact, for another; over a circuit only with a valid tag for the recipient named, as a deposit. It wakes the device at once if the device gave it a ring-enabled endpoint, isn't connected to it now, and the budget allows, and answers with a status (`mailbox` op 7, `{ 0: 7, 1: to, 3: status, 4: ref }`, or a `RANG` cell): 0 rang, 1 connected already, 2 budget spent, 3 no endpoint, 4 declined (rings not allowed, not its contact, or a bad tag). Over a circuit it never answers "connected already" (it says rang), as a deposit's answer never says "delivered now". Its body, size and headers are those of every wake-up.
+
+**The budget**, kept by whoever sends the wake-up, per device:
+
+- at most one ring a caller every 20 seconds, and 6 a caller in 10 minutes (callers over circuits share one budget per kind: the mailbox's contacts, and holders of the device's grant key);
+- every ring counts in the cap of 20 wake-ups an hour, cover included, so what a misbehaving contact can do to the battery stays what it was;
+- a ring for a device connected now is never sent, and none while the push server asked us to back off;
+- a ring doesn't move a wake-up already planned for a message, which still goes, after the usual gap.
+
+**The callee calls back.** Woken, the device runs its usual wake-up sync (*On the device*): it dials every mutually approved contact, the caller among them. The caller is still reaching; the moment their session comes up, `reach_for_call` returns and the call starts, and the device rings. Expected time from the ask: about a second for the push server at home, one to three seconds for the app to start its node, under a second for a direct dial; well inside both the 45-second reach and the 60-second ring. The apps say "Waking their phone…" while it happens, and why a call failed if it did ("woken but didn't connect in time", "woken too often lately").
+
+**What a ring reveals**, stated plainly:
+
+| Who | Learns from a ring |
+|---|---|
+| The mailbox | That someone is calling the device, and when. Over the caller's own session, who: in a household that is the household's own mailbox, which already sees who writes to whom from direct deposits. Over a circuit, only that one of its contacts, or someone the device handed its grant key, is calling. |
+| The push server | A wake-up with no jitter, followed within seconds by the phone coming online. Over many rings it can tell rings from message wake-ups by their timing and by the long session after them. No identity and no content. With the household's own push server, that is the household itself. |
+| A network observer near the phone | A wake-up, then a session carrying a call. A call's media shows that a call is going on anyway (Appendix Q); what the ring adds is that the call started with a prompt wake-up. |
+| The caller | That the phone was asleep and was woken, from the time it took and the status. Without rings, a call to a sleeping phone fails, which tells the caller it was unreachable. |
+| Other contacts | Nothing. |
+
+Cover wake-ups can't hide rings without costing the battery a prompt cover wake-up every so often, so there are none; this is why rings are a separate setting, off by default.
 
 ## The wake-up
 
@@ -172,6 +208,8 @@ The project rule holds: the always-on connection, with cover traffic, stays the 
 ## Android
 
 - The setting *Wake up with UnifiedPush* under Settings → Connections is off by default. Turning it on explains the trade above, starting with the plain statement that push mode gives up the constant cover traffic that hides when the user is messaging, then asks the UnifiedPush connector library (`org.unifiedpush.android:connector`) for the user's default distributor. With none installed, it says so and stays off. While it is on, the setting's description says so too.
+- *Let calls wake this phone*, shown while push is on in builds with calls, turns rings on (*Rings* above), after saying what they reveal; off by default.
+- *Where contacts leave messages* sends mailbox hints (Appendix H, *Mailbox hints*): a mailbox, then who is told (nobody, chosen contacts, or every approved contact), after saying what that reveals; off by default.
 - *Who can wake this phone*, shown while push is on, gives the endpoint to every mutually approved contact (the default) or only to the mailboxes chosen there (*Only to chosen mailboxes* above). A choice the node refuses (going back to every contact with a private endpoint) is left as it was, with a note saying why.
 - With an endpoint, the app stops its foreground service a minute after it goes to the background (not during a call), then shuts its nodes down and ends its process. Nothing runs until the next wake-up or until the user opens the app.
 - On a wake-up, the connector's `PushService` starts the foreground service in wake mode (a brief "Checking for messages" notification). That brings the nodes up, runs `wake_sync`, and sleeps again if the app is still in the background.
@@ -189,4 +227,4 @@ Nothing changes. Desktop and server nodes run all the time and are the contacts 
 - **iOS.** Apple's push service has no open equivalent. An iOS app would need APNs and its own relay.
 - **Field tests** between two phones, and with push servers other than ntfy.
 - **One endpoint per kind of waker.** A household push server with a narrow ingest that internet senders reach through the household's gateway could take wake-ups from contacts outside the household too. A device would then hand its mailbox the loopback endpoint and other contacts a public one for the same registration. Today a device has one endpoint, for every contact or for chosen mailboxes.
-- **Telling contacts outside the household where to leave messages**, without the mailbox learning more or opening it to spam, and **prompt wake-ups for calls** through one's own mailbox: design notes in [`design/mailbox-introductions.md`](design/mailbox-introductions.md) and [`design/call-wakeups.md`](design/call-wakeups.md).
+- **A sealed call notice**, so a woken phone could show who is calling before the session is up: rings carry nothing, so the phone shows the call only once the caller's session is up. See [`design/call-wakeups.md`](design/call-wakeups.md).

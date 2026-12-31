@@ -1,6 +1,17 @@
 # Design note: "leave messages for me at this mailbox"
 
-Status: design note, not implemented. Nothing here changes the wire format or any rule in force today.
+Status: built (2026-12-31), as specified in [Appendix H](../appendix-h-offline.md), *Mailbox hints*. What follows is the design as proposed; *As built* says where the build differs.
+
+## As built
+
+- **Grant keys are random per recipient**, not derived from the mailbox's deposit key. The deposit key is replaced whenever any contact stops being mutually approved, which would have ended every grant of every recipient each time.
+- **The tag is the deposit tag's formula with the grant key in place of the deposit key**, `KDF("threnody v1 2026-11-17 onion deposit tag", gk ‖ df ‖ to)`, so the wire is unchanged: the mailbox checks each tagged deposit against both keys, always computing both. The epoch travels in the hint only, to order hints; the mailbox keeps one key per recipient and accepts only it.
+- **Op 5 asks with flags** (`{ 0: 5, 3: flags }`, 1 = replace the key) and is answered with the hint ready-made (`{ 0: 5, 2: MailboxHint }`), or with nothing while the mailbox has no meeting point. The recipient checks that the hint names that mailbox and passes it on unchanged.
+- **Granted deposits take at most half of the recipient's places** (50 messages, 8 MiB), as well as the budget of 50 a day, so a leaked key never fills the places kept for the mailbox's own contacts.
+- **How to reach the mailbox** is its meeting points only; an invite meeting key isn't offered. A mailbox keeps a meeting point with `run --meeting-point` and a subscribed directory.
+- **Each device is its own recipient**: L's other devices ask for their own grants.
+- **Sealed receipts** may go through a hinted mailbox too (never directly).
+- **Bit 16777216** in `Hello` says a node understands ops 5 and 8; hints go only to contacts that set it.
 
 ## The problem
 

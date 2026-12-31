@@ -1,6 +1,15 @@
 # Design note: waking a sleeping phone for a call
 
-Status: design note, not implemented. Nothing here changes the wire format or any rule in force today.
+Status: built (2026-12-31), as specified in [Appendix R](../appendix-r-push.md), *Rings*. What follows is the design as proposed; *As built* says where the build differs.
+
+## As built
+
+- **The device opts in.** Its push registration carries `ring: true` (key 6), set by *Let calls wake this phone*; off by default. A mailbox declines rings for a device that didn't allow them.
+- **Ops 6 and 7**: the request `{ 0: 6, 1: to, 4: ref }` and the answer `{ 0: 7, 1: to, 3: status, 4: ref }`, statuses 0 rang, 1 connected already, 2 budget spent, 3 no endpoint, 4 declined. `Hello` bit 8388608 says a mailbox takes them.
+- **Over a circuit where one reaches the mailbox.** A caller asks each of its mailbox neighbours over an onion circuit through its contacts when one exists and it holds that mailbox's deposit key (a `RING` cell, Appendix I, always tagged), so the mailbox learns only that one of its contacts is calling; over its own session otherwise, which in a small household is usual. A contact outside the household rings through the mailbox its hint names, tagged with the grant key.
+- **No "connected already" over a circuit**: reported as rang, as a deposit over a circuit never says "delivered now". Callers over circuits share one budget per kind (the mailbox's contacts; holders of the grant key).
+- **The second ask goes 25 s after the first**, not 20 s, so it isn't refused by the 20-second gap per caller.
+- **A ring leaves a planned wake-up planned**: it goes, after the usual 60-second gap from the ring.
 
 ## The problem
 
