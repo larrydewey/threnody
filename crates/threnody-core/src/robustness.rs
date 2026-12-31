@@ -525,6 +525,53 @@ fn call_parsers_survive_mutated_input() {
     }
 }
 
+/// Wake-up registrations (Appendix R): no mutation may panic the parser,
+/// and whatever decodes against an operator's allowlist names either a
+/// public `https://` endpoint or one the list admits, never another
+/// service on the node's own machine or network.
+#[test]
+fn push_registrations_survive_mutated_input() {
+    use crate::push::{AllowedPush, PushReg, PushTarget, WebPushKeys, admitted, valid_url};
+
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([13; 32]);
+    let allow = [AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap()];
+    let regs: Vec<Vec<u8>> = [
+        "http://127.0.0.1:2586/up/device",
+        "https://push.example.org/up/device",
+    ]
+    .iter()
+    .map(|url| {
+        let mut p256dh = [7; 65];
+        p256dh[0] = 4;
+        PushReg(Some(PushTarget {
+            url: (*url).into(),
+            keys: Some(WebPushKeys {
+                p256dh,
+                auth: [9; 16],
+            }),
+            dummies_per_day: 4,
+            expires_ms: 123,
+        }))
+        .encode()
+        .unwrap()
+    })
+    .collect();
+    for _ in 0..ITERATIONS {
+        for reg in &regs {
+            let bad = mutate(&mut rng, reg);
+            let _ = PushReg::decode(&bad);
+            let _ = PushReg::decode_for_chosen(&bad);
+            if let Ok(PushReg(Some(t))) = PushReg::decode_allowing(&bad, false, &allow) {
+                assert!(
+                    valid_url(&t.url).is_ok() || admitted(&t.url, &allow),
+                    "mutated endpoint {:?} accepted",
+                    t.url
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn tap_card_survives_mutated_apdus() {
     use crate::crypto::hybrid::HybridSecret;

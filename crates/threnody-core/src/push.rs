@@ -10,6 +10,11 @@
 //! An empty map withdraws the endpoint. The wake-up itself carries nothing:
 //! a fixed-size random body, encrypted to `p256dh`/`auth` (RFC 8291) when
 //! the device gave them.
+//!
+//! A contact takes only endpoints on public hosts, so that nobody can aim
+//! its wake-ups at its own machine or network. The one exception is a push
+//! server its operator names in an allowlist ([`AllowedPush`]): a household
+//! mailbox that wakes its household's phones through a push server at home.
 
 use const_cbor::Decoder;
 
@@ -61,7 +66,33 @@ impl PushTarget {
     /// [`PushTarget::validate`], also taking loopback endpoints (plain
     /// `http://` too) with `loopback`: for tests on one machine only.
     pub fn validate_with(&self, loopback: bool) -> Result<()> {
-        valid_url_with(&self.url, loopback)?;
+        self.validate_allowing(loopback, &[])
+    }
+
+    /// [`PushTarget::validate_with`], also taking endpoints that one of
+    /// `allow`, the operator's allowlist, admits (see [`AllowedPush`]).
+    pub fn validate_allowing(&self, loopback: bool, allow: &[AllowedPush]) -> Result<()> {
+        valid_url_allowing(&self.url, loopback, allow)?;
+        self.validate_rest()
+    }
+
+    /// A device's check of its own endpoint when it goes only to mailboxes
+    /// it chose: the URL's form ([`valid_url_form`]) but any host, since
+    /// those mailboxes check the host against their own allowlists and no
+    /// one else gets it. Web Push keys are required: a household's push
+    /// server takes only encrypted wake-ups (RFC 8291) and refuses a plain
+    /// body, which the mailbox would read as the endpoint being gone.
+    pub fn validate_for_chosen(&self) -> Result<()> {
+        valid_url_form(&self.url)?;
+        if self.keys.is_none() {
+            return Err(Error::Malformed(
+                "push endpoint for chosen mailboxes needs Web Push keys",
+            ));
+        }
+        self.validate_rest()
+    }
+
+    fn validate_rest(&self) -> Result<()> {
         if self.dummies_per_day > MAX_DUMMIES_PER_DAY {
             return Err(Error::Malformed("push dummies"));
         }
@@ -89,6 +120,13 @@ pub fn valid_url(url: &str) -> Result<()> {
 /// [`valid_url`], also taking loopback hosts, over plain `http://` too,
 /// with `loopback`: for tests on one machine only.
 pub fn valid_url_with(url: &str, loopback: bool) -> Result<()> {
+    valid_url_allowing(url, loopback, &[])
+}
+
+/// The form every endpoint must have, whatever its host: `https://` or
+/// `http://`, a host, no user info, no whitespace or control characters,
+/// at most [`MAX_URL`] bytes. Returns the URL as an HTTP client reads it.
+pub fn valid_url_form(url: &str) -> Result<reqwest::Url> {
     let bad = Error::Malformed("push endpoint");
     if url.len() > MAX_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad);
@@ -102,6 +140,21 @@ pub fn valid_url_with(url: &str, loopback: bool) -> Result<()> {
         return Err(bad);
     }
     let parsed = reqwest::Url::parse(url).map_err(|_| Error::Malformed("push endpoint"))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(bad);
+    }
+    Ok(parsed)
+}
+
+/// [`valid_url_with`], also taking a URL that one of `allow`, the
+/// operator's allowlist, admits, whatever its host (see [`AllowedPush`]).
+/// Everything else is held to the public-host rule of [`valid_url`].
+pub fn valid_url_allowing(url: &str, loopback: bool, allow: &[AllowedPush]) -> Result<()> {
+    let bad = Error::Malformed("push endpoint");
+    let parsed = valid_url_form(url)?;
+    if allow.iter().any(|a| a.admits(&parsed)) {
+        return Ok(());
+    }
     let host = parsed.host_str().unwrap_or("");
     let ip = host
         .strip_prefix('[')
@@ -173,6 +226,122 @@ pub fn public_ip(ip: &std::net::IpAddr) -> bool {
     }
 }
 
+/// A push server that a node's operator allows although its host is not
+/// public: a household mailbox that wakes the household's phones through a
+/// push server at home, reached on loopback or the home network.
+///
+/// The public-host rule ([`valid_url`]) stops a contact from aiming the
+/// node's wake-ups at the node's own machine or network. An entry here
+/// lifts it for one service only, named by its operator, never by a
+/// contact: a URL prefix with a scheme, a host, a port (the scheme's
+/// default if left out) and a path. An endpoint is admitted when its
+/// scheme, host and port are the entry's and its path lies under the
+/// entry's path, segment by segment. Plain `http://` is taken only for a
+/// loopback host (the push server on the same machine), since anything
+/// else would carry wake-ups unencrypted across a network. An entry has no
+/// user info, query or fragment, and no wildcards.
+///
+/// The origin is what matters: a path prefix narrows what a well-behaved
+/// server serves, so an endpoint admitted under one may not contain
+/// encoded slashes, backslashes or dots, which some servers decode into a
+/// path outside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedPush {
+    scheme: String,
+    host: String,
+    port: u16,
+    /// Ends with `/`.
+    path: String,
+}
+
+impl AllowedPush {
+    /// Reads an allowlist entry such as `http://127.0.0.1:2586/up/`.
+    pub fn parse(prefix: &str) -> Result<Self> {
+        let bad = Error::Malformed("push allowlist entry");
+        let url = valid_url_form(prefix).map_err(|_| Error::Malformed("push allowlist entry"))?;
+        if url.query().is_some() || url.fragment().is_some() || prefix.contains('*') {
+            return Err(bad);
+        }
+        let host = url.host_str().unwrap_or("").to_owned();
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host)
+            .parse::<std::net::IpAddr>()
+            .ok();
+        if let Some(ip) = ip
+            && (ip.is_unspecified()
+                || ip.is_multicast()
+                || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast()))
+        {
+            return Err(bad);
+        }
+        let loopback = match ip {
+            Some(ip) => ip.is_loopback(),
+            None => host == "localhost" || host.ends_with(".localhost"),
+        };
+        if url.scheme() == "http" && !loopback {
+            return Err(bad);
+        }
+        let port = url
+            .port_or_known_default()
+            .ok_or(Error::Malformed("push allowlist entry"))?;
+        let mut path = url.path().to_owned();
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        Ok(Self {
+            scheme: url.scheme().to_owned(),
+            host,
+            port,
+            path,
+        })
+    }
+
+    /// Whether this entry admits `url` (as [`valid_url_form`] returns it).
+    pub fn admits(&self, url: &reqwest::Url) -> bool {
+        if url.scheme() != self.scheme
+            || url.host_str() != Some(self.host.as_str())
+            || url.port_or_known_default() != Some(self.port)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return false;
+        }
+        let path = url.path();
+        if self.path == "/" {
+            return true;
+        }
+        let lower = path.to_ascii_lowercase();
+        if path.contains('\\') || ["%2f", "%5c", "%2e"].iter().any(|e| lower.contains(e)) {
+            return false;
+        }
+        path.starts_with(&self.path) || format!("{path}/") == self.path
+    }
+
+    /// The host, as an HTTP client reads it (`[...]` around IPv6).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+impl std::fmt::Display for AllowedPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}://{}:{}{}",
+            self.scheme, self.host, self.port, self.path
+        )
+    }
+}
+
+/// Whether one of `allow` admits `url`, a URL that passed one of the checks
+/// above: the sender then connects to whatever the entry's host resolves
+/// to, not only to public addresses.
+pub fn admitted(url: &str, allow: &[AllowedPush]) -> bool {
+    !allow.is_empty() && reqwest::Url::parse(url).is_ok_and(|u| allow.iter().any(|a| a.admits(&u)))
+}
+
 impl PushReg {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let Some(t) = &self.0 else {
@@ -201,6 +370,30 @@ impl PushReg {
     /// [`PushReg::decode`], also taking loopback endpoints with
     /// `loopback` (see [`PushTarget::validate_with`]).
     pub fn decode_with(b: &[u8], loopback: bool) -> Result<Self> {
+        Self::decode_allowing(b, loopback, &[])
+    }
+
+    /// [`PushReg::decode_with`], also taking endpoints that one of `allow`
+    /// admits (see [`AllowedPush`]).
+    pub fn decode_allowing(b: &[u8], loopback: bool, allow: &[AllowedPush]) -> Result<Self> {
+        let reg = Self::decode_unchecked(b)?;
+        if let Some(t) = &reg.0 {
+            t.validate_allowing(loopback, allow)?;
+        }
+        Ok(reg)
+    }
+
+    /// Our own registration as we stored it, when it goes only to mailboxes
+    /// we chose ([`PushTarget::validate_for_chosen`]).
+    pub fn decode_for_chosen(b: &[u8]) -> Result<Self> {
+        let reg = Self::decode_unchecked(b)?;
+        if let Some(t) = &reg.0 {
+            t.validate_for_chosen()?;
+        }
+        Ok(reg)
+    }
+
+    fn decode_unchecked(b: &[u8]) -> Result<Self> {
         let mut dec = Decoder::new(b);
         let (mut url, mut p256dh, mut auth, mut dummies, mut expires) = (None, None, None, 0, 0);
         read_map(&mut dec, |k, d| {
@@ -226,14 +419,12 @@ impl PushReg {
             }
             return Ok(Self(None));
         };
-        let t = PushTarget {
+        Ok(Self(Some(PushTarget {
             url,
             keys,
             dummies_per_day: dummies,
             expires_ms: expires,
-        };
-        t.validate_with(loopback)?;
-        Ok(Self(Some(t)))
+        })))
     }
 }
 
@@ -328,6 +519,158 @@ mod tests {
         let mut t = target();
         t.dummies_per_day = MAX_DUMMIES_PER_DAY + 1;
         assert!(PushReg::decode(&PushReg(Some(t)).encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn allowlist_entries_are_checked() {
+        for ok in [
+            "http://127.0.0.1:2586/up/",
+            "http://127.0.0.1:2586",
+            "http://[::1]:2586/up",
+            "http://localhost:2586/",
+            "https://192.168.1.10/up/",
+            "https://push.home.arpa/up/",
+            "https://[fd00::5]:8443/",
+        ] {
+            assert!(AllowedPush::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            // Plain HTTP only on this machine.
+            "http://192.168.1.10/up/",
+            "http://push.home.arpa/up/",
+            "ftp://127.0.0.1/x",
+            "https://user@192.168.1.10/",
+            "https://192.168.1.10/up/?topic=x",
+            "https://192.168.1.10/up/#x",
+            "https://*.home.arpa/",
+            "https://0.0.0.0/",
+            "https://[::]/",
+            "https://224.0.0.1/",
+            "https://255.255.255.255/",
+            "https://",
+            "https://192.168.1.10/a b",
+        ] {
+            assert!(AllowedPush::parse(bad).is_err(), "{bad}");
+        }
+        let a = AllowedPush::parse("http://127.0.0.1:2586/up").unwrap();
+        assert_eq!(a.to_string(), "http://127.0.0.1:2586/up/");
+        assert_eq!(
+            AllowedPush::parse("https://Push.Home.Arpa/")
+                .unwrap()
+                .to_string(),
+            "https://push.home.arpa:443/"
+        );
+    }
+
+    /// The household push server's helper ingest: loopback, no path.
+    #[test]
+    fn the_household_ingest_on_loopback_is_admitted() {
+        let allow = [AllowedPush::parse("http://127.0.0.1:8471").unwrap()];
+        assert_eq!(allow[0].to_string(), "http://127.0.0.1:8471/");
+        for ok in [
+            "http://127.0.0.1:8471/wp/abc",
+            "http://127.0.0.1:8471/x?t=1",
+        ] {
+            assert!(valid_url_allowing(ok, false, &allow).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:8472/wp/abc",
+            "https://127.0.0.1:8471/wp/abc",
+        ] {
+            assert!(valid_url_allowing(bad, false, &allow).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_allowlist_admits_its_own_service_and_nothing_else() {
+        let allow = [
+            AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap(),
+            AllowedPush::parse("https://push.home.arpa/").unwrap(),
+        ];
+        for ok in [
+            "http://127.0.0.1:2586/up/device",
+            "http://127.0.0.1:2586/up/a/b?x=1",
+            "http://127.0.0.1:2586/up",
+            "https://push.home.arpa/anything",
+            "https://push.home.arpa:443/x",
+            "https://PUSH.home.arpa/x",
+        ] {
+            assert!(valid_url_allowing(ok, false, &allow).is_ok(), "{ok}");
+            assert!(admitted(ok, &allow), "{ok}");
+        }
+        // Without the operator's list, the public-host rule holds: on an
+        // address at once, and for a name when the sender resolves it
+        // (`admitted` says whether it may connect to a private address).
+        for ok in [
+            "http://127.0.0.1:2586/up/device",
+            "http://127.0.0.1:2586/up",
+        ] {
+            assert!(valid_url(ok).is_err(), "{ok}");
+        }
+        for bad in [
+            // Another port, scheme, host or path on the same machine.
+            "http://127.0.0.1:2375/containers/web/kill",
+            "http://127.0.0.1:2586/admin",
+            "http://127.0.0.1:2586/upload",
+            "https://127.0.0.1:2586/up/device",
+            "http://localhost:2586/up/device",
+            "http://127.0.0.2:2586/up/device",
+            "http://push.home.arpa/x",
+            "https://192.168.1.1/admin",
+            // Encoded ways out of the path prefix.
+            "http://127.0.0.1:2586/up/..%2Fadmin",
+            "http://127.0.0.1:2586/up/%2e%2e/admin",
+            "http://127.0.0.1:2586/up/x%5C..%5Cadmin",
+            "http://127.0.0.1:2586/up/../admin",
+            "http://user@127.0.0.1:2586/up/device",
+        ] {
+            assert!(valid_url_allowing(bad, false, &allow).is_err(), "{bad}");
+            assert!(!admitted(bad, &allow), "{bad}");
+        }
+        // Other names pass the form, as any public name does, but aren't
+        // admitted: the sender connects only to public addresses for them.
+        for other in [
+            "https://push.home.arpa:8443/x",
+            "https://evil.push.home.arpa/x",
+        ] {
+            assert!(!admitted(other, &allow), "{other}");
+        }
+        // Public endpoints still pass alongside the list.
+        assert!(valid_url_allowing("https://ntfy.sh/upX", false, &allow).is_ok());
+        assert!(!admitted("https://ntfy.sh/upX", &allow));
+        assert!(!admitted("http://127.0.0.1:2586/up/device", &[]));
+    }
+
+    #[test]
+    fn registrations_decode_against_the_allowlist() {
+        let allow = [AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap()];
+        let mut t = target();
+        t.url = "http://127.0.0.1:2586/up/device".into();
+        let b = PushReg(Some(t.clone())).encode().unwrap();
+        assert!(PushReg::decode(&b).is_err());
+        assert!(PushReg::decode_with(&b, false).is_err());
+        assert_eq!(
+            PushReg::decode_allowing(&b, false, &allow).unwrap(),
+            PushReg(Some(t.clone()))
+        );
+        // A device's own, for chosen mailboxes: any host, but the form holds.
+        assert!(PushReg::decode_for_chosen(&b).is_ok());
+        assert!(t.validate_for_chosen().is_ok());
+        // Only with Web Push keys: the household's server refuses plain bodies.
+        let plain = PushTarget {
+            keys: None,
+            ..t.clone()
+        };
+        assert!(plain.validate_for_chosen().is_err());
+        for bad in [
+            "ftp://x/y",
+            "http://user@127.0.0.1/x",
+            "http://",
+            "https://h/a b",
+        ] {
+            t.url = bad.into();
+            assert!(t.validate_for_chosen().is_err(), "{bad}");
+        }
     }
 
     #[test]
