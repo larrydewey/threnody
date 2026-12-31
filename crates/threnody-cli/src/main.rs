@@ -248,6 +248,14 @@ enum Cmd {
         /// used (default: 1 with one subscription, else 2).
         #[arg(long, value_name = "K", default_value_t = 0)]
         directory_threshold: usize,
+        /// As a mailbox, take contacts' wake-up endpoints on this push
+        /// server although it isn't on a public host (repeatable): a URL
+        /// prefix such as `http://127.0.0.1:8471/wp/` for the household's
+        /// push server on this machine, or `https://push.home.arpa/` on the
+        /// home network. Plain http only on loopback. Endpoints anywhere
+        /// else on this machine or network are still refused (Appendix R).
+        #[arg(long = "push-allow", value_name = "URL")]
+        push_allow: Vec<String>,
         /// Run as a service (systemd, a VPS relay): don't read commands
         /// from stdin, and take them over a control socket instead
         /// (`threnody ctl`): `control.sock` in the data directory, or
@@ -1069,6 +1077,7 @@ fn main() -> Result<()> {
             review_relays: _,
             no_volunteers,
             directory_threshold,
+            push_allow,
             daemon,
         } => {
             // Two nodes with one identity would overwrite each other's
@@ -1107,6 +1116,18 @@ fn main() -> Result<()> {
             // and tie it to the main identity there (Appendix M). It is
             // reached at its meeting point; only loopback may be asked for.
             let no_listen = no_listen || (persona && listen == "0.0.0.0:7450");
+            let push_allow = push_allow
+                .iter()
+                .map(|u| {
+                    threnody_core::push::AllowedPush::parse(u).map_err(|_| {
+                        anyhow::anyhow!(
+                            "--push-allow {u:?}: expected a URL prefix such as \
+                             http://127.0.0.1:8471/wp/ (https unless on loopback; no user, \
+                             query or wildcard)"
+                        )
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let control = daemon.then(|| chat::control_path(&home));
             let rt = tokio::runtime::Runtime::new()?;
             let r = rt.block_on(chat::run(chat::Options {
@@ -1141,6 +1162,7 @@ fn main() -> Result<()> {
                 serve_directory: directory_opts(serve_directory, no_review_relays),
                 use_volunteers: !no_volunteers,
                 directory_threshold,
+                push_allow,
                 control,
                 expires_ms: persona_info.as_ref().and_then(|p| p.expires_ms),
                 burn_personas,

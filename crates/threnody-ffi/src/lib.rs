@@ -1483,7 +1483,7 @@ pub(crate) fn entry_at(
     }
 }
 
-fn fp(p: &PublicIdentity) -> String {
+pub(crate) fn fp(p: &PublicIdentity) -> String {
     p.fingerprint().to_string()
 }
 

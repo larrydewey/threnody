@@ -5,7 +5,7 @@ use std::time::Duration;
 use threnody_core::push::{PushTarget, WebPushKeys};
 use threnody_net::push::DEFAULT_DUMMIES_PER_DAY;
 
-use crate::{Result, ThrenodyNode, fail};
+use crate::{Result, ThrenodyNode, fail, fp};
 
 /// Where contacts wake this device: a UnifiedPush endpoint, with the Web
 /// Push keys (RFC 8291) the distributor gave, decoded from base64url.
@@ -60,6 +60,35 @@ impl ThrenodyNode {
         };
         let _guard = self.rt.enter();
         self.node.set_push_target(target).map_err(fail)
+    }
+
+    /// Gives the endpoint only to these mailboxes (contact names or
+    /// fingerprints): a household's mailbox at home, say, whose operator
+    /// allows the household's push server although it isn't public.
+    /// `None` gives it to every mutually approved contact again (the
+    /// default), which is refused while the endpoint isn't `https://` to a
+    /// public host. Contacts left out can't wake this device; what they
+    /// hold waits until it next connects. Set this before an endpoint on a
+    /// private push server, which must come with its Web Push keys (a
+    /// household's push server refuses unencrypted wake-ups).
+    pub fn set_push_mailboxes(&self, mailboxes: Option<Vec<String>>) -> Result<()> {
+        let _guard = self.rt.enter();
+        let only = mailboxes
+            .map(|m| {
+                m.iter()
+                    .map(|p| self.resolve(p))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        self.node.set_push_recipients(only).map_err(fail)
+    }
+
+    /// The mailboxes the endpoint goes to (fingerprints), or `None` for
+    /// every mutually approved contact.
+    pub fn push_mailboxes(&self) -> Option<Vec<String>> {
+        self.node
+            .push_recipients()
+            .map(|m| m.iter().map(fp).collect())
     }
 
     /// The endpoint contacts may wake us at, if any.

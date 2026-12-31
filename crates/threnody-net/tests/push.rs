@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use threnody_core::AppMessage;
-use threnody_core::push::PushTarget;
+use threnody_core::push::{AllowedPush, PushTarget, WebPushKeys};
 use threnody_core::store::Home;
 use threnody_net::{AcceptPolicy, Event, Node, NodeConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -271,3 +271,224 @@ async fn a_contact_cannot_point_our_wake_ups_at_our_own_machine() {
     );
     let _ = &mut b.rx;
 }
+
+/// An endpoint with Web Push keys (a fresh P-256 key), as a household's
+/// push server needs: it refuses unencrypted wake-ups.
+fn keyed(url: &str) -> PushTarget {
+    let rng = ring::rand::SystemRandom::new();
+    let key =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+    let p256dh: [u8; 65] = key
+        .compute_public_key()
+        .unwrap()
+        .as_ref()
+        .try_into()
+        .unwrap();
+    PushTarget {
+        keys: Some(WebPushKeys {
+            p256dh,
+            auth: [5; 16],
+        }),
+        ..target(url)
+    }
+}
+
+/// Disconnects `b` from each of `others`, as a phone going to sleep does.
+async fn sleep_device(b: &N, others: &[&N]) {
+    let bid = b.node.identity();
+    for o in others {
+        o.node.disconnect(&bid);
+    }
+    wait_for(10, || {
+        others
+            .iter()
+            .all(|o| o.node.sessions().iter().all(|s| s.peer != bid))
+    })
+    .await;
+}
+
+/// The household case: a mailbox at home that everyone approved wakes a
+/// sleeping phone through the household's push server, which listens on
+/// the mailbox's own machine. Only the mailbox gets the phone's endpoint,
+/// and only its operator's allowlist lets it take one on loopback.
+#[tokio::test]
+async fn a_household_mailbox_wakes_a_phone_through_the_push_server_at_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b, mut m) = (
+        spawn(&dir, "a").await,
+        spawn(&dir, "b").await,
+        spawn(&dir, "m").await,
+    );
+    // Every node runs as a real one would: loopback endpoints refused.
+    for n in [&a, &b, &m] {
+        n.node.allow_loopback_push(false);
+    }
+    // Everyone approves everyone, the mailbox included.
+    link(&mut a, &mut b).await;
+    link(&mut a, &mut m).await;
+    link(&mut b, &mut m).await;
+    let bid = b.node.identity();
+    wait_for(10, || a.node.can_send_offline(&bid)).await;
+
+    let (url, got) = push_server("201 Created").await;
+    let home = url.trim_end_matches("device");
+    m.node
+        .set_push_allowlist(vec![AllowedPush::parse(home).unwrap()]);
+    assert_eq!(m.node.push_allowlist().len(), 1);
+    // A private endpoint can't go to every contact, who would refuse it...
+    assert!(b.node.set_push_target(Some(keyed(&url))).is_err());
+    // ...only to the mailbox chosen for it, and only with Web Push keys:
+    // the household's push server refuses unencrypted wake-ups.
+    b.node
+        .set_push_recipients(Some(vec![m.node.identity()]))
+        .unwrap();
+    assert!(b.node.set_push_target(Some(target(&url))).is_err());
+    b.node.set_push_target(Some(keyed(&url))).unwrap();
+    assert_eq!(b.node.push_recipients(), Some(vec![m.node.identity()]));
+    wait_for(10, || m.node.push_targets() == 1).await;
+    // A was never given it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.node.push_targets(), 0);
+    // Nor can B go back to every contact with it.
+    assert!(b.node.set_push_recipients(None).is_err());
+
+    sleep_device(&b, &[&a, &m]).await;
+    // A writes. Both A and B approved M, so M takes A's deposit (directly:
+    // A has no other contact to build a circuit through).
+    let r = a.node.send_text(&bid, "dinner at seven").unwrap();
+    assert_eq!(r.sealed, 1);
+    wait_for(10, || m.node.held_messages() == 1).await;
+    // M wakes B through the push server at home: an encrypted, empty POST.
+    let (head, body) = timeout(Duration::from_secs(40), got)
+        .await
+        .expect("no wake-up")
+        .unwrap();
+    assert!(head.starts_with("post /up/device "), "{head}");
+    assert!(head.contains("\ncontent-encoding: aes128gcm"), "{head}");
+    assert_eq!(
+        body.len(),
+        16 + 4 + 1 + 65 + threnody_net::push::WAKE_CONTENT + 1 + 16
+    );
+    // Woken, B connects to M and gets what M held.
+    b.node.connect(&m.addr, None).await.unwrap();
+    let Event::OfflineMessage { from, via, msg } =
+        next(&mut b.rx, |e| matches!(e, Event::OfflineMessage { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(from, a.node.identity());
+    assert_eq!(via, m.node.identity());
+    assert!(matches!(msg, AppMessage::Text { body, .. } if body == "dinner at seven"));
+    wait_for(10, || m.node.held_messages() == 0).await;
+}
+
+#[tokio::test]
+async fn the_allowlist_admits_only_the_push_server_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, mut m) = (spawn(&dir, "b").await, spawn(&dir, "m").await);
+    for n in [&b, &m] {
+        n.node.allow_loopback_push(false);
+    }
+    link(&mut b, &mut m).await;
+    m.node.set_push_allowlist(vec![
+        AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap(),
+    ]);
+    b.node
+        .set_push_recipients(Some(vec![m.node.identity()]))
+        .unwrap();
+    // Another service on M's machine, another port of it, or the push
+    // server's other paths: all still refused.
+    for other in [
+        "http://127.0.0.1:2375/containers/web/kill",
+        "http://127.0.0.1:2586/admin",
+        "https://192.168.1.1/admin",
+    ] {
+        b.node.set_push_target(Some(keyed(other))).unwrap();
+        next(&mut m.rx, |e| {
+            matches!(e, Event::ReachNote { note } if note.contains("push endpoint") && note.contains("refused"))
+        })
+        .await;
+        assert_eq!(m.node.push_targets(), 0, "{other}");
+    }
+    b.node
+        .set_push_target(Some(keyed("http://127.0.0.1:2586/up/b")))
+        .unwrap();
+    wait_for(10, || m.node.push_targets() == 1).await;
+    // Taken off the list: the endpoint it admitted goes at once.
+    m.node.set_push_allowlist(Vec::new());
+    assert_eq!(m.node.push_targets(), 0);
+    let _ = &mut b.rx;
+}
+
+#[tokio::test]
+async fn an_endpoint_can_go_only_to_chosen_mailboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b, mut m) = (
+        spawn(&dir, "a").await,
+        spawn(&dir, "b").await,
+        spawn(&dir, "m").await,
+    );
+    link(&mut a, &mut b).await;
+    link(&mut b, &mut m).await;
+    b.node
+        .set_push_target(Some(keyed("https://push.example.org/up/x")))
+        .unwrap();
+    assert_eq!(b.node.push_recipients(), None);
+    wait_for(10, || {
+        a.node.push_targets() == 1 && m.node.push_targets() == 1
+    })
+    .await;
+
+    // Only M now: A, connected, hears at once that the endpoint is gone.
+    b.node
+        .set_push_recipients(Some(vec![m.node.identity()]))
+        .unwrap();
+    wait_for(10, || a.node.push_targets() == 0).await;
+    assert_eq!(m.node.push_targets(), 1);
+    // And again at every session, should it have missed that.
+    sleep_device(&b, &[&a]).await;
+    b.node.connect(&a.addr, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.node.push_targets(), 0);
+
+    // Every contact again.
+    b.node.set_push_recipients(None).unwrap();
+    wait_for(10, || a.node.push_targets() == 1).await;
+    assert_eq!(m.node.push_targets(), 1);
+    let _ = (&mut a.rx, &mut m.rx);
+}
+
+/// A push server named on the list by a name, not an address: the wake-up
+/// connects to the private address the name resolves to (here `localhost`,
+/// which a name off the list may never lead to).
+#[tokio::test]
+async fn a_push_server_on_the_list_by_name_is_reached_at_its_private_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, mut m) = (spawn(&dir, "b").await, spawn(&dir, "m").await);
+    for n in [&b, &m] {
+        n.node.allow_loopback_push(false);
+    }
+    link(&mut b, &mut m).await;
+    let (url, got) = push_server("201 Created").await;
+    let url = url.replace("127.0.0.1", "localhost");
+    m.node.set_push_allowlist(vec![
+        AllowedPush::parse(url.trim_end_matches("device")).unwrap(),
+    ]);
+    b.node
+        .set_push_recipients(Some(vec![m.node.identity()]))
+        .unwrap();
+    b.node.set_push_target(Some(keyed(&url))).unwrap();
+    wait_for(10, || m.node.push_targets() == 1).await;
+    sleep_device(&b, &[&m]).await;
+    // M's own message waits for a session with B, so M wakes B.
+    let r = m.node.send_text(&b.node.identity(), "are you up").unwrap();
+    assert_eq!(r.queued, 1);
+    let (head, _) = timeout(Duration::from_secs(40), got)
+        .await
+        .expect("no wake-up")
+        .unwrap();
+    assert!(head.starts_with("post /up/device "), "{head}");
+    assert!(head.contains("\nhost: localhost:"), "{head}");
+    let _ = &mut b.rx;
+}
+

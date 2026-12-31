@@ -56,6 +56,10 @@ pub struct Options {
     /// Route through volunteer relays from subscribed directories.
     pub use_volunteers: bool,
     pub directory_threshold: usize,
+    /// Push servers contacts' wake-up endpoints may name although they
+    /// aren't public (`--push-allow`, Appendix R): replaces the node's
+    /// list, so leaving the flag out clears it.
+    pub push_allow: Vec<threnody_core::push::AllowedPush>,
     /// Run without a terminal, as a service: commands come over this
     /// control socket ([`control_path`]), not stdin.
     pub control: Option<PathBuf>,
@@ -216,6 +220,17 @@ pub async fn run(opts: Options) -> Result<()> {
     }
     node.set_prefer_onion(opts.onion_first);
     node.set_pace_messages(opts.pace);
+    if !opts.push_allow.is_empty() {
+        say!(
+            "* taking wake-up endpoints on {}",
+            opts.push_allow
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    node.set_push_allowlist(opts.push_allow.clone());
     node.set_use_volunteers(opts.use_volunteers);
     node.set_directory_threshold(opts.directory_threshold);
     if let Some((addr, review)) = &opts.serve_directory {

@@ -2789,7 +2789,7 @@ where
                 && shared.mutual(&peer)
                 && node.supports(&peer, FEATURE_PUSH)
             {
-                pending.extend(node.push_message());
+                pending.extend(node.push_message_for(&peer));
                 push_sent = true;
             }
             // Offer a tunnel once per session, as soon as approval is mutual.

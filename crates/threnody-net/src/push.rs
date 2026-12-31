@@ -11,6 +11,12 @@
 //! Wake-ups are paced per device (jitter, at most one a minute and
 //! [`MAX_PER_HOUR`] an hour, bursts coalesced), and padded with cover
 //! wake-ups at random times, at the rate the device asked for.
+//!
+//! Two settings serve a household that runs its own mailbox and push
+//! server at home. The mailbox's operator can allow that push server
+//! although it isn't on a public host ([`Node::set_push_allowlist`]), and
+//! a phone can give its endpoint only to mailboxes it chooses instead of
+//! to every mutually approved contact ([`Node::set_push_recipients`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -19,7 +25,8 @@ use const_cbor::Decoder;
 use threnody_core::cbor::{self, finish, fixed_bytes, read_map};
 use threnody_core::message::FEATURE_PUSH;
 use threnody_core::push::{
-    MAX_KEEP_MS, PushReg, PushTarget, WebPushKeys, public_ip, valid_url_with,
+    AllowedPush, MAX_KEEP_MS, PushReg, PushTarget, WebPushKeys, admitted, public_ip,
+    valid_url_allowing,
 };
 use threnody_core::{AppMessage, PublicIdentity, now_ms};
 
@@ -117,6 +124,18 @@ pub(crate) struct PushState {
     upkeep: bool,
     /// Endpoints on loopback are taken (tests on one machine only).
     loopback: bool,
+    /// Push servers the operator allows although they aren't public
+    /// ([`Node::set_push_allowlist`]). Kept with the state, so that the
+    /// endpoints it admitted survive a restart.
+    allow: Vec<AllowedPush>,
+    /// Ours goes only to these mailboxes (sorted), not to every mutually
+    /// approved contact ([`Node::set_push_recipients`]).
+    only: Option<Vec<[u8; 32]>>,
+}
+
+/// Whether `peer` gets our endpoint under `only`.
+fn gets(only: Option<&Vec<[u8; 32]>>, peer: &PublicIdentity) -> bool {
+    only.is_none_or(|o| o.binary_search(peer.as_bytes()).is_ok())
 }
 
 impl PushState {
@@ -132,15 +151,32 @@ impl PushState {
                     .map(|b| (k, b, h.until_ms))
             })
             .collect();
-        let size = own.len() + held.iter().map(|(_, b, _)| b.len() + 64).sum::<usize>() + 64;
+        let allow: Vec<String> = self.allow.iter().map(ToString::to_string).collect();
+        let size = own.len()
+            + held.iter().map(|(_, b, _)| b.len() + 64).sum::<usize>()
+            + allow.iter().map(|a| a.len() + 4).sum::<usize>()
+            + self.only.as_ref().map_or(0, |o| o.len() * 34)
+            + 64;
         cbor::to_vec(size, |e| {
-            e.map_len(4)?;
+            e.map_len(4 + usize::from(!allow.is_empty()) + usize::from(self.only.is_some()))?;
             e.u8(0)?.u64(STATE_VERSION)?;
             e.u8(1)?.bytes(&own)?;
             e.u8(2)?.bool(self.withdrawn)?;
             e.u8(3)?.array_len(held.len())?;
             for (k, b, until) in &held {
                 e.array_len(3)?.bytes(*k)?.bytes(b)?.u64(*until)?;
+            }
+            if !allow.is_empty() {
+                e.u8(4)?.array_len(allow.len())?;
+                for a in &allow {
+                    e.str(a)?;
+                }
+            }
+            if let Some(only) = &self.only {
+                e.u8(5)?.array_len(only.len())?;
+                for k in only {
+                    e.bytes(k)?;
+                }
             }
             Ok(())
         })
@@ -150,15 +186,12 @@ impl PushState {
         let mut me = Self::default();
         let mut dec = Decoder::new(b);
         let mut ver = None;
+        let mut own = None;
+        let mut held = Vec::new();
         read_map(&mut dec, |k, d| {
             match k {
                 0 => ver = Some(d.u64()?),
-                // Ours as we set it; contacts check it themselves.
-                1 => {
-                    me.own = PushReg::decode_with(d.bytes()?, true)
-                        .ok()
-                        .and_then(|r| r.0)
-                }
+                1 => own = Some(d.bytes()?.to_vec()),
                 2 => me.withdrawn = d.bool()?,
                 3 => {
                     for _ in 0..d.array_len()? {
@@ -166,24 +199,26 @@ impl PushState {
                             return Err(threnody_core::Error::Malformed("push entry"));
                         }
                         let k = fixed_bytes::<32>(d)?;
-                        // One an older version took that we no longer would
-                        // (on the local network, say) is dropped.
-                        let reg = PushReg::decode(d.bytes()?).ok();
-                        let until_ms = d.u64()?;
-                        if let Some(PushReg(Some(target))) = reg
-                            && until_ms > now
-                        {
-                            let next_dummy_ms = next_dummy(now, target.dummies_per_day);
-                            me.held.insert(
-                                k,
-                                Held {
-                                    target,
-                                    until_ms,
-                                    next_dummy_ms,
-                                },
-                            );
+                        let reg = d.bytes()?.to_vec();
+                        held.push((k, reg, d.u64()?));
+                    }
+                }
+                4 => {
+                    for _ in 0..d.array_len()? {
+                        // One this version can't read is left out.
+                        if let Ok(a) = AllowedPush::parse(d.str()?) {
+                            me.allow.push(a);
                         }
                     }
+                }
+                5 => {
+                    let mut only = Vec::new();
+                    for _ in 0..d.array_len()? {
+                        only.push(fixed_bytes::<32>(d)?);
+                    }
+                    only.sort_unstable();
+                    only.dedup();
+                    me.only = Some(only);
                 }
                 _ => return Ok(false),
             }
@@ -192,6 +227,33 @@ impl PushState {
         finish(&dec)?;
         if ver != Some(STATE_VERSION) {
             return Err(threnody_core::Error::Malformed("push state version"));
+        }
+        // Ours as we set it; contacts check it themselves.
+        me.own = own.and_then(|b| {
+            if me.only.is_some() {
+                PushReg::decode_for_chosen(&b)
+            } else {
+                PushReg::decode_with(&b, true)
+            }
+            .ok()
+            .and_then(|r| r.0)
+        });
+        for (k, reg, until_ms) in held {
+            // One an older version took, or the allowlist admitted, that we
+            // no longer would (on the local network, say) is dropped.
+            if let Ok(PushReg(Some(target))) = PushReg::decode_allowing(&reg, false, &me.allow)
+                && until_ms > now
+            {
+                let next_dummy_ms = next_dummy(now, target.dummies_per_day);
+                me.held.insert(
+                    k,
+                    Held {
+                        target,
+                        until_ms,
+                        next_dummy_ms,
+                    },
+                );
+            }
         }
         Ok(me)
     }
@@ -356,10 +418,48 @@ fn client() -> Option<reqwest::Client> {
         .clone()
 }
 
+/// The client for a wake-up to `t`: the shared one, which connects only to
+/// public addresses, unless the operator's allowlist admits `t`; then one
+/// that also connects to the private addresses of that endpoint's host.
+fn client_for(t: &PushTarget, allow: &[AllowedPush]) -> Option<reqwest::Client> {
+    if !admitted(&t.url, allow) {
+        return client();
+    }
+    let host = reqwest::Url::parse(&t.url).ok()?.host_str()?.to_owned();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(Admitted(host)))
+        .build()
+        .ok()
+}
+
 /// Resolves push server names to public addresses only: a contact's
 /// endpoint must not lead our request into our own machine or network
 /// through a name that resolves there.
 struct PublicOnly;
+
+/// Resolves the one host the operator's allowlist admitted to whatever
+/// addresses it has (a push server at home), and any other name to public
+/// addresses only, as [`PublicOnly`] does.
+struct Admitted(String);
+
+impl reqwest::dns::Resolve for Admitted {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = self.0.clone();
+        Box::pin(async move {
+            let mine = name.as_str().eq_ignore_ascii_case(&host);
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|a| mine || public_ip(&a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{} has no usable address", name.as_str()).into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -409,35 +509,162 @@ impl Node {
     }
 
     /// Sets where contacts wake this device (`None`: they no longer may),
-    /// and tells the mutually approved ones connected now; the rest learn
-    /// it in their next session. Not for anonymous identities: one push
-    /// server seeing both would tie them together.
+    /// and tells the mutually approved ones connected now that get it
+    /// (all of them, or only the mailboxes [`Node::set_push_recipients`]
+    /// chose); the rest learn it in their next session. Not for anonymous
+    /// identities: one push server seeing both would tie them together.
+    ///
+    /// The endpoint must be `https://` to a public host, as contacts check,
+    /// unless it goes only to chosen mailboxes: they check it against their
+    /// operators' allowlists themselves, so any host will do then.
     pub fn set_push_target(&self, target: Option<PushTarget>) -> Result<()> {
         if self.is_persona() && target.is_some() {
             return Err(NetError::NotAllowed(
                 "anonymous identities are never woken by push".into(),
             ));
         }
-        if let Some(t) = &target {
-            t.validate_with(self.push().loopback)?;
-        }
         {
             let mut s = self.push();
+            if let Some(t) = &target {
+                if s.only.is_some() {
+                    t.validate_for_chosen()?;
+                } else {
+                    t.validate_with(s.loopback)?;
+                }
+            }
             if s.own == target {
                 return Ok(());
             }
-            s.withdrawn = target.is_none() && (s.own.is_some() || s.withdrawn);
+            s.withdrawn = match (&target, s.only.is_some()) {
+                (None, _) => s.own.is_some() || s.withdrawn,
+                // Everyone gets the new one, which replaces the old.
+                (Some(_), false) => false,
+                // Those left out never had this one; any that had an older
+                // one still hear that it's gone.
+                (Some(_), true) => s.withdrawn,
+            };
             s.own = target;
             self.persist_push(&s);
         }
-        if let Some(m) = self.push_message() {
-            for s in self.sessions() {
-                if self.shared.mutual(&s.peer) && self.supports(&s.peer, FEATURE_PUSH) {
-                    let _ = self.send(&s.peer, m.clone());
-                }
+        let (withdrawing, only) = {
+            let s = self.push();
+            (s.own.is_none(), s.only.clone())
+        };
+        for sess in self.sessions() {
+            if !(withdrawing || gets(only.as_ref(), &sess.peer))
+                || !self.shared.mutual(&sess.peer)
+                || !self.supports(&sess.peer, FEATURE_PUSH)
+            {
+                continue;
+            }
+            if let Some(m) = self.push_message_for(&sess.peer) {
+                let _ = self.send(&sess.peer, m);
             }
         }
         Ok(())
+    }
+
+    /// Gives our endpoint only to `mailboxes` (a household's mailbox at
+    /// home, say) instead of to every mutually approved contact; `None`
+    /// goes back to every one. Contacts left out can't wake this device:
+    /// what they hold for it waits until it next connects. Those connected
+    /// now hear at once (the newly chosen get the endpoint, the newly left
+    /// out its withdrawal), the rest at their next session.
+    ///
+    /// Going back to every contact is refused while our endpoint isn't
+    /// `https://` to a public host, since contacts would refuse it; and
+    /// choosing mailboxes is refused while it has no Web Push keys
+    /// ([`PushTarget::validate_for_chosen`]).
+    pub fn set_push_recipients(&self, mailboxes: Option<Vec<PublicIdentity>>) -> Result<()> {
+        let only = mailboxes.map(|m| {
+            let mut keys: Vec<[u8; 32]> = m.iter().map(|p| *p.as_bytes()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        });
+        let (old, new, had_own) = {
+            let mut s = self.push();
+            if s.only == only {
+                return Ok(());
+            }
+            if only.is_none()
+                && let Some(t) = &s.own
+                && t.validate_with(s.loopback).is_err()
+            {
+                return Err(NetError::NotAllowed(
+                    "this push endpoint isn't on a public host: it can go only to mailboxes you choose"
+                        .into(),
+                ));
+            }
+            if only.is_some()
+                && let Some(t) = &s.own
+            {
+                t.validate_for_chosen()?;
+            }
+            // Anyone who had it and no longer gets it hears that it's gone.
+            let covered = match (&s.only, &only) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(o), Some(n)) => o.iter().all(|k| n.binary_search(k).is_ok()),
+            };
+            if s.own.is_some() && !covered {
+                s.withdrawn = true;
+            }
+            let old = std::mem::replace(&mut s.only, only.clone());
+            self.persist_push(&s);
+            (old, only, s.own.is_some())
+        };
+        if !had_own {
+            return Ok(());
+        }
+        for sess in self.sessions() {
+            if gets(old.as_ref(), &sess.peer) == gets(new.as_ref(), &sess.peer)
+                || !self.shared.mutual(&sess.peer)
+                || !self.supports(&sess.peer, FEATURE_PUSH)
+            {
+                continue;
+            }
+            if let Some(m) = self.push_message_for(&sess.peer) {
+                let _ = self.send(&sess.peer, m);
+            }
+        }
+        Ok(())
+    }
+
+    /// The mailboxes our endpoint goes to, or `None` for every mutually
+    /// approved contact.
+    pub fn push_recipients(&self) -> Option<Vec<PublicIdentity>> {
+        self.push().only.as_ref().map(|o| {
+            o.iter()
+                .filter_map(|k| PublicIdentity::from_bytes(k).ok())
+                .collect()
+        })
+    }
+
+    /// Push servers that contacts' endpoints may name although they aren't
+    /// on a public host: the household's push server, on this machine
+    /// (`http://127.0.0.1:<port>/…`) or the home network (`https://…`).
+    /// For a node's operator only, never a contact: a contact's endpoint
+    /// anywhere else on our machine or network is still refused, and so is
+    /// a name outside the list that resolves there. Replaces the list, and
+    /// drops endpoints held under the old one that the new one doesn't
+    /// admit. Kept with the push state, so the endpoints it admits survive
+    /// a restart; empty by default.
+    pub fn set_push_allowlist(&self, allow: Vec<AllowedPush>) {
+        let mut s = self.push();
+        if s.allow == allow {
+            return;
+        }
+        s.allow = allow;
+        let (loopback, allow) = (s.loopback, s.allow.clone());
+        s.held
+            .retain(|_, h| h.target.validate_allowing(loopback, &allow).is_ok());
+        self.persist_push(&s);
+    }
+
+    /// The operator's allowlist ([`Node::set_push_allowlist`]).
+    pub fn push_allowlist(&self) -> Vec<AllowedPush> {
+        self.push().allow.clone()
     }
 
     /// Takes push endpoints on loopback (plain `http://` too), ours and
@@ -458,18 +685,18 @@ impl Node {
         self.push().held.len()
     }
 
-    /// Our registration (or its withdrawal), for a session's setup; `None`
-    /// when there is nothing to say.
-    pub(crate) fn push_message(&self) -> Option<AppMessage> {
+    /// Our registration (or its withdrawal) for `peer`, for a session's
+    /// setup; `None` when there is nothing to say.
+    pub(crate) fn push_message_for(&self, peer: &PublicIdentity) -> Option<AppMessage> {
         let s = self.push();
         let reg = match &s.own {
-            Some(t) => {
+            Some(t) if gets(s.only.as_ref(), peer) => {
                 let mut t = t.clone();
                 t.expires_ms = now_ms() + MAX_KEEP_MS;
                 PushReg(Some(t))
             }
-            None if s.withdrawn => PushReg(None),
-            None => return None,
+            _ if s.withdrawn => PushReg(None),
+            _ => return None,
         };
         reg.encode().ok().map(AppMessage::Push)
     }
@@ -481,8 +708,11 @@ impl Node {
         if self.is_persona() || !self.shared.mutual(&from) {
             return;
         }
-        let loopback = self.push().loopback;
-        let reg = match PushReg::decode_with(payload, loopback) {
+        let (loopback, allow) = {
+            let s = self.push();
+            (s.loopback, s.allow.clone())
+        };
+        let reg = match PushReg::decode_allowing(payload, loopback, &allow) {
             Ok(PushReg(reg)) => reg,
             Err(e) => {
                 self.emit(Event::ReachNote {
@@ -588,21 +818,27 @@ impl Node {
     }
 
     async fn fire_wake(&self, dest: &PublicIdentity) {
-        let target = {
+        let (target, allow) = {
             let s = self.push();
-            s.held
+            let target = s
+                .held
                 .get(dest.as_bytes())
                 .filter(|h| {
-                    h.until_ms > now_ms() && valid_url_with(&h.target.url, s.loopback).is_ok()
+                    h.until_ms > now_ms()
+                        && valid_url_allowing(&h.target.url, s.loopback, &s.allow).is_ok()
                 })
-                .map(|h| h.target.clone())
+                .map(|h| h.target.clone());
+            (target, s.allow.clone())
         };
         // Connected again by now, or no longer a contact: nothing to wake.
         let pointless = self.is_closed()
             || !self.shared.mutual(dest)
             || self.sessions().iter().any(|s| s.peer == *dest);
-        let outcome = match (target, pointless, client()) {
-            (Some(t), false, Some(c)) => Some(post(&c, &t).await),
+        let outcome = match (target, pointless) {
+            (Some(t), false) => match client_for(&t, &allow) {
+                Some(c) => Some(post(&c, &t).await),
+                None => None,
+            },
             _ => None,
         };
         if let Some(o) = &outcome {
@@ -883,5 +1119,70 @@ mod tests {
         assert_eq!(back.held.len(), 1);
         assert_eq!(back.held[&[2; 32]].target, t("https://b.example/y"));
         assert!(back.held[&[2; 32]].next_dummy_ms > 1000);
+        assert!(back.allow.is_empty() && back.only.is_none());
+    }
+
+    #[test]
+    fn the_allowlist_and_chosen_mailboxes_are_kept() {
+        let t = |u: &str| PushTarget {
+            url: u.into(),
+            keys: None,
+            dummies_per_day: 0,
+            expires_ms: 0,
+        };
+        let home = "http://127.0.0.1:2586/up/";
+        let mut s = PushState {
+            // Ours, for chosen mailboxes only: any host, with keys.
+            own: Some(PushTarget {
+                keys: Some(WebPushKeys {
+                    p256dh: [4; 65],
+                    auth: [1; 16],
+                }),
+                ..t("https://192.168.1.10/up/me")
+            }),
+            allow: vec![AllowedPush::parse(home).unwrap()],
+            only: Some(vec![[1; 32], [9; 32]]),
+            ..PushState::default()
+        };
+        for (k, url) in [
+            ([1; 32], "http://127.0.0.1:2586/up/a"),
+            // Not admitted by the list: dropped.
+            ([2; 32], "http://127.0.0.1:2375/x"),
+            ([3; 32], "https://b.example/y"),
+        ] {
+            s.held.insert(
+                k,
+                Held {
+                    target: t(url),
+                    until_ms: 5000,
+                    next_dummy_ms: 0,
+                },
+            );
+        }
+        let back = PushState::decode(&s.encode().unwrap(), 1000).unwrap();
+        assert_eq!(back.own, s.own);
+        assert_eq!(back.allow, s.allow);
+        assert_eq!(back.only, s.only);
+        let mut kept: Vec<_> = back.held.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![[1; 32], [3; 32]]);
+
+        // Without the list, the one at home goes too; and our own private
+        // endpoint, once it would go to every contact, isn't taken back.
+        s.allow.clear();
+        s.only = None;
+        let back = PushState::decode(&s.encode().unwrap(), 1000).unwrap();
+        assert_eq!(back.held.keys().collect::<Vec<_>>(), vec![&[3; 32]]);
+        assert_eq!(back.own, None);
+    }
+
+    #[test]
+    fn only_chosen_mailboxes_get_it() {
+        let a = threnody_core::Identity::generate().public();
+        let b = threnody_core::Identity::generate().public();
+        assert!(gets(None, &a) && gets(None, &b));
+        let only = vec![*a.as_bytes()];
+        assert!(gets(Some(&only), &a));
+        assert!(!gets(Some(&only), &b));
     }
 }
