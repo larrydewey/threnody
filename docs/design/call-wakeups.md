@@ -26,11 +26,11 @@ The callee's mailbox, which holds the endpoint and the device's wake-up budget, 
 ### Flow
 
 1. A calls L. `reach_for_call` finds no session with any of L's devices.
-2. A sends M a **ring request**: a new `mailbox` op (say 6), `{ 0: 6, 1: id_L }`, with no payload. Over A's own session with M when A and M are mutually approved (a household member), or over an onion circuit whose last hop is M with a granted tag ([`mailbox-introductions.md`](mailbox-introductions.md)) for a contact outside the household. A sends it once at the start of the reach, and once more 20 s later if nothing has connected.
-3. M checks it exactly as it would a deposit for L: A mutually approved with both, or a valid grant for L; L has given M an endpoint; L is not connected now (if it is, M answers that and does nothing). Then it checks the **ring budget** below.
+2. A sends M a **ring request**: `mailbox` op 6, `{ 0: 6, 1: id_L, 4: ref }`, with no payload (the reference pairs it with the answer). Over A's own session with M when A and M are mutually approved (a household member), or over an onion circuit whose last hop is M with a granted tag ([`mailbox-introductions.md`](mailbox-introductions.md)) for a contact outside the household. A sends it once at the start of the reach, and once more 25 s later (`RING_AGAIN`) if nothing has connected.
+3. M checks it exactly as it would a deposit for L: A mutually approved with both, or a valid grant for L; L has given M an endpoint; Then it checks and charges the **ring budget** below. If L is connected now, M wakes nothing, but answers as if it had (as built: telling A that L is connected would let any contact of M ask whether L is online).
 4. M sends one wake-up to L at once: no jitter, not held back by the 60-second gap, but counted in the 20-an-hour cap. Its body, size and headers are those of every wake-up.
 5. L wakes and runs its usual wake-up sync: it dials every mutually approved contact, A among them. A is online, still reaching. The moment their session comes up, A's offer goes to it (Appendix Q already sends an offer to any device of the callee's whose session comes up while the call rings), and L rings.
-6. M answers the request with a status (`rang`, `connected already`, `budget spent`, `no endpoint`, `declined`), so A's app can say "waking their phone" or "couldn't reach them" honestly.
+6. M answers the request with a status, so A's app can say "waking their phone" or "couldn't reach them" honestly. As built: `rang`, `budget spent` or `declined` (no endpoint folds into declined; `connected already` is never sent).
 
 Expected time to ring, from the request: the push server forwarding a wake-up (about a second at home), the app starting its node (one to three seconds), the dial to A (under a second on a direct path, a few through a relay). Well inside both the 45-second reach and the 60-second ring.
 

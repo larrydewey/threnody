@@ -204,7 +204,7 @@ impl MailboxMsg {
         })
     }
 
-    fn decode(b: &[u8]) -> threnody_core::Result<Self> {
+    pub(crate) fn decode(b: &[u8]) -> threnody_core::Result<Self> {
         let mut dec = Decoder::new(b);
         let (mut op, mut to, mut sealed, mut status, mut reference) =
             (None, None, None, None, None);
@@ -726,8 +726,9 @@ impl Node {
             return;
         }
         let mut want = lock(&self.shared.want_mailbox);
-        // Bounded: past this many, the oldest wishes are simply forgotten
-        // and those texts wait for their recipient, as before.
+        // Bounded: past this many, every wish so far is forgotten (the set
+        // keeps no order) and those texts wait for their recipient, as
+        // before.
         if want.len() >= MAX_WANT_MAILBOX {
             want.clear();
         }
@@ -824,8 +825,8 @@ impl Node {
     }
 
     /// Seals `msg` for `dest` and leaves it with the live mailboxes (only
-    /// with `only`, if given), and at the mailbox `dest`'s hint names
-    /// (Appendix H, *Mailbox hints*) when that isn't one of them.
+    /// with `only`, if given), or, when none of them can take it, at the
+    /// mailbox `dest`'s hint names (Appendix H, *Mailbox hints*).
     fn deposit(
         &self,
         dest: &PublicIdentity,
@@ -847,17 +848,18 @@ impl Node {
             mailboxes.retain(|m| m == only);
             hidden.retain(|m| m == only);
         }
+        let hidden_only = hidden_only && self.prefer_onion();
         // Always through a circuit to its meeting point, tagged with the
-        // grant key `dest` handed us.
+        // grant key `dest` handed us; and only when no mailbox we share
+        // with `dest` can take it (as the hint's sender was told): none is
+        // live, or none is reached through a circuit when only a circuit
+        // will do.
+        let shared = if hidden_only { &hidden } else { &mailboxes };
         let hint = only
             .is_none()
             .then(|| self.hint_for(dest))
             .flatten()
-            .filter(|h| {
-                tokio::runtime::Handle::try_current().is_ok()
-                    && !mailboxes.iter().any(|m| *m.as_bytes() == h.mailbox)
-            });
-        let hidden_only = hidden_only && self.prefer_onion();
+            .filter(|_| tokio::runtime::Handle::try_current().is_ok() && shared.is_empty());
         if hidden_only && hidden.is_empty() {
             if hint.is_none() {
                 return Err(NetError::NoRoute(format!(
@@ -1606,6 +1608,106 @@ pub(crate) fn decode_bundle_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small deterministic generator for the mutation test below.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// `b` with a few random bytes changed, inserted, dropped, or cut off.
+    fn mutate(rng: &mut Rng, b: &[u8]) -> Vec<u8> {
+        let mut out = b.to_vec();
+        for _ in 0..=rng.below(4) {
+            match rng.below(4) {
+                0 if !out.is_empty() => {
+                    let i = rng.below(out.len());
+                    out[i] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    let i = rng.below(out.len() + 1);
+                    out.insert(i, rng.next() as u8);
+                }
+                2 if !out.is_empty() => {
+                    let i = rng.below(out.len());
+                    out.remove(i);
+                }
+                _ => out.truncate(rng.below(out.len() + 1)),
+            }
+        }
+        out
+    }
+
+    /// Grant asks, grants, rings, ring answers and hints come from
+    /// contacts, `RING`/`RANG` cell bodies from anyone, and the stored
+    /// mailbox (with its granted places) from disk: whatever decodes from
+    /// mutated input encodes again to something that decodes the same,
+    /// and nothing panics.
+    #[test]
+    fn grant_and_ring_messages_survive_mutated_input() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let msgs: Vec<Vec<u8>> = [
+            MailboxMsg::GrantAsk { rotate: true },
+            MailboxMsg::Grant {
+                hint: Some(vec![5; 40]),
+            },
+            MailboxMsg::Grant { hint: None },
+            MailboxMsg::Ring {
+                to: [3; 32],
+                reference: 9,
+            },
+            MailboxMsg::Rang {
+                to: [3; 32],
+                status: crate::grant::RingStatus::Budget,
+                reference: u64::MAX,
+            },
+            MailboxMsg::Hint {
+                hint: Some(vec![7; 40]),
+            },
+            MailboxMsg::Hint { hint: None },
+        ]
+        .iter()
+        .map(|m| m.encode().unwrap())
+        .collect();
+        let id = threnody_core::Identity::from_seed(&[4; 32]).public();
+        let mut mb = MailboxStore::default();
+        assert!(mb.hold_as(*id.as_bytes(), vec![1; 16], 5, false, true));
+        assert!(mb.hold(*id.as_bytes(), vec![2; 16], 6, false));
+        let store = mb.encode().unwrap();
+        let mut ring = vec![3; 32];
+        ring.extend_from_slice(&[4; 16]);
+        for _ in 0..2_000 {
+            for m in &msgs {
+                let bad = mutate(&mut rng, m);
+                if let Ok(d) = MailboxMsg::decode(&bad) {
+                    let again = d.encode().unwrap();
+                    assert_eq!(MailboxMsg::decode(&again).unwrap(), d);
+                }
+            }
+            let bad = mutate(&mut rng, &store);
+            if let Ok(d) = MailboxStore::decode(&bad) {
+                assert!(MailboxStore::decode(&d.encode().unwrap()).is_ok());
+            }
+            let bad = mutate(&mut rng, &ring);
+            if let Some((to, tag)) = crate::onion::ring_body(&bad) {
+                assert_eq!(tag.len(), 16);
+                assert_eq!(&bad[..32], &to);
+            }
+            if let Some(s) = crate::onion::rang_body(&mutate(&mut rng, &[2])) {
+                assert!((s as u8) <= 4);
+            }
+        }
+    }
 
     #[test]
     fn messages_round_trip_and_limits_hold() {

@@ -65,6 +65,42 @@ object WakeSetup {
     /** The hint question's text, naming the household's mailbox. */
     fun hintText(mailbox: String): String = listOf(hintWhat(mailbox), Push.HINT_TRADE, LATER).joinToString("\n\n")
 
+    /**
+     * Said when calls may no longer wake this phone: contacts holding the
+     * wake-up address hear it only when they next connect.
+     */
+    const val RING_OFF = "Calls won't wake this phone once each contact that holds its wake-up address has " +
+        "connected again"
+
+    /**
+     * Whether choosing [after] (null: every approved contact) instead of
+     * [before] leaves out someone who may hold the wake-up address: then a
+     * new address is registered, so the old one stops working.
+     */
+    fun narrows(before: List<String>?, after: List<String>?): Boolean = when {
+        after == null -> false
+        before == null -> true
+        else -> before.any { it !in after }
+    }
+
+    /** What the choice under "Who can wake this phone" did, said once it is made. */
+    fun mailboxesSaved(refused: String?, chosen: Boolean, pushOn: Boolean, renewed: Boolean): String = when {
+        refused != null -> "Not changed: $refused"
+        !pushOn && chosen -> "Saved. Once push is on, only the chosen mailboxes can wake this phone"
+        !pushOn -> "Saved. Once push is on, every approved contact holding a message for you can wake this phone"
+        !chosen -> "Every approved contact can wake this phone"
+        renewed -> "Only the chosen mailboxes can wake this phone. It gets a new wake-up address, and the old " +
+            "one stops working; other contacts' messages wait until it next connects"
+        else -> "Only the chosen mailboxes can wake this phone; other contacts' messages wait until it next connects"
+    }
+
+    /**
+     * Whether the hint question was answered for [mailbox]: once the phone
+     * is woken through another mailbox, hints would still name the old one,
+     * so it is asked again.
+     */
+    fun hintsAskedFor(askedFor: String?, mailbox: String): Boolean = askedFor == mailbox
+
     /** The hint question's choices, in order, and what each sets. */
     val HINT_CHOICES = listOf("Nobody" to "nobody", "Every approved contact" to "everyone", "Choose contacts" to "chosen")
 
@@ -77,6 +113,8 @@ object WakeSetupUi {
     private const val PREFS = "wake_setup"
     private const val RING_ASKED = "ring_asked"
     private const val HINTS_ASKED = "hints_asked"
+    /** The mailbox the hint question was answered for (a fingerprint). */
+    private const val HINTS_ASKED_FOR = "hints_asked_for"
     private const val HOUSEHOLD_RING_ASKED = "household_ring_asked"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -101,11 +139,19 @@ object WakeSetupUi {
      * chosen to wake this phone: rings, then hints naming that mailbox.
      */
     fun household(a: Activity, node: ThrenodyNode, mailbox: String, done: () -> Unit = {}) {
+        // Before the mailbox was recorded, an answer counts for the mailbox
+        // hints already name.
+        val askedFor = prefs(a).getString(HINTS_ASKED_FOR, null)
+            ?: Push.hintMailbox(a).takeIf { prefs(a).getBoolean(HINTS_ASKED, false) }
         val steps = WakeSetup.steps(
             uniffi.threnody_ffi.callsBuiltIn(), prefs(a).getBoolean(HOUSEHOLD_RING_ASKED, false), household = true,
-            hintsAsked = prefs(a).getBoolean(HINTS_ASKED, false), persona = false,
+            hintsAsked = WakeSetup.hintsAskedFor(askedFor, mailbox), persona = false,
         )
         run(a, node, steps, mailbox, done)
+    }
+
+    private fun hintsAnswered(a: Activity, mailbox: String) {
+        prefs(a).edit().putBoolean(HINTS_ASKED, true).putString(HINTS_ASKED_FOR, mailbox).apply()
     }
 
     private fun run(a: Activity, node: ThrenodyNode?, steps: List<WakeSetup.Step>, mailbox: String?, done: () -> Unit) {
@@ -136,17 +182,17 @@ object WakeSetupUi {
                     .setTitle("Messages from outside your household")
                     .setMessage(WakeSetup.hintText(name))
                     .setPositiveButton(WakeSetup.HINT_CHOICES[1].first) { _, _ ->
-                        prefs(a).edit().putBoolean(HINTS_ASKED, true).apply()
+                        hintsAnswered(a, m)
                         Threading.background { Push.setHints(a, n, m, WakeSetup.hintAudience(1), emptyList()) }
                         next()
                     }
                     .setNegativeButton(WakeSetup.HINT_CHOICES[0].first) { _, _ ->
-                        prefs(a).edit().putBoolean(HINTS_ASKED, true).apply()
+                        hintsAnswered(a, m)
                         Threading.background { Push.setHints(a, n, null, WakeSetup.hintAudience(0), emptyList()) }
                         next()
                     }
                     .setNeutralButton(WakeSetup.HINT_CHOICES[2].first) { _, _ ->
-                        prefs(a).edit().putBoolean(HINTS_ASKED, true).apply()
+                        hintsAnswered(a, m)
                         chooseContacts(a, n, m, next)
                     }
                     .setCancelable(false)

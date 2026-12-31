@@ -214,6 +214,19 @@ impl OnionMsg {
 
 type Link = (PublicIdentity, u64);
 
+/// A `RING` cell's body: `to (32) || tag (16)`, anything after ignored.
+pub(crate) fn ring_body(data: &[u8]) -> Option<([u8; 32], &[u8])> {
+    let to: [u8; 32] = data.get(..32)?.try_into().ok()?;
+    let got = data.get(32..32 + DEPOSIT_TAG)?;
+    Some((to, got))
+}
+
+/// A `RANG` cell's body: one status byte.
+pub(crate) fn rang_body(data: &[u8]) -> Option<crate::grant::RingStatus> {
+    data.first()
+        .and_then(|b| crate::grant::RingStatus::from_wire(*b))
+}
+
 /// The circuit an encoded onion message is for, read without copying its
 /// cell.
 pub(crate) fn circ_of(b: &[u8]) -> Option<u64> {
@@ -1001,9 +1014,6 @@ impl Node {
                 contact || grant
             }
         });
-        // A grant's deposits have a daily budget for their recipient, so a
-        // leaked key can't keep its places full.
-        let head = head.filter(|(to, _)| !granted || self.granted_deposit_allowed(to));
         // Only for our own mutually approved contacts: anything else would
         // be declined once complete, so it is declined before it is kept.
         let head = head
@@ -1015,12 +1025,19 @@ impl Node {
                 .is_some_and(|h| h.next.is_none() && h.endpoint.is_none() && h.deposit.is_none());
             let net = hop.and_then(|h| h.net);
             let first = data.len().saturating_sub(head_len);
+            // A grant's deposits have a daily budget for their recipient,
+            // so a leaked key can't keep its places full. It is counted
+            // only once the deposit starts.
             match head {
                 Some((to, total))
                     if free
                         && st.deposit_room(&up, first)
+                        && (!granted || self.granted_deposit_room(&to))
                         && st.deposit_allowed(Carrier::of(&up, net)) =>
                 {
+                    if granted {
+                        self.granted_deposit_allowed(&to);
+                    }
                     if let Some(h) = st.hops.get_mut(&up) {
                         h.deposit = Some(PendingDeposit {
                             to,
@@ -1078,6 +1095,21 @@ impl Node {
         self.onion_destroy(up, true);
     }
 
+    /// `to` had its grant key replaced: deposits under the old key still
+    /// arriving are declined, as a new one under it would be.
+    pub(crate) fn drop_granted_deposits(&self, to: &[u8; 32]) {
+        let ups: Vec<Link> = {
+            let mut st = lock(&self.shared.onion);
+            st.hops
+                .iter_mut()
+                .filter_map(|(up, h)| h.deposit.take_if(|d| d.granted && d.to == *to).map(|_| *up))
+                .collect()
+        };
+        for up in ups {
+            self.onion_deposited(up, DepositStatus::Declined);
+        }
+    }
+
     /// Whether `got`, the tag of a deposit (or with `ring`, a ring) for
     /// `to` on hop `up`, was made with our deposit key (a contact built the
     /// circuit) and whether with `to`'s grant key (someone `to` chose).
@@ -1091,7 +1123,7 @@ impl Node {
         ring: bool,
     ) -> (bool, bool) {
         let dk = *lock(&self.shared.deposit_key);
-        let gk = self.grant_key(to);
+        let [gk, old] = self.grant_keys(to);
         let st = lock(&self.shared.onion);
         let Some(h) = st.hops.get(up) else {
             return (false, false);
@@ -1105,8 +1137,11 @@ impl Node {
         };
         let contact = threnody_core::crypto::ct_eq(&tag(&dk), got);
         // Without a grant, the deposit key stands in, and the answer is no.
+        // The key a grant replaced for its age still works until it runs
+        // out; both are always tried.
         let grant = threnody_core::crypto::ct_eq(&tag(gk.as_ref().unwrap_or(&dk)), got);
-        (contact, grant && gk.is_some())
+        let older = threnody_core::crypto::ct_eq(&tag(old.as_ref().unwrap_or(&dk)), got);
+        (contact, (grant && gk.is_some()) | (older && old.is_some()))
     }
 
     /// We are the circuit's last hop and a mailbox: someone, hidden from
@@ -1118,8 +1153,7 @@ impl Node {
     fn onion_ring_asked(&self, up: Link, data: &[u8]) {
         use crate::grant::RingStatus;
         let status = (|| {
-            let to: [u8; 32] = data.get(..32)?.try_into().ok()?;
-            let got = data.get(32..32 + DEPOSIT_TAG)?;
+            let (to, got) = ring_body(data)?;
             let free = lock(&self.shared.onion)
                 .hops
                 .get(&up)
@@ -1139,8 +1173,11 @@ impl Node {
             } else {
                 crate::grant::GRANTED_CALLER
             };
+            // `ring_now` never says "connected" (nor costs less for it);
+            // this stays as a guard.
             Some(match self.ring_now(&dest, caller) {
                 RingStatus::Connected => RingStatus::Rang,
+                RingStatus::NoEndpoint => RingStatus::Declined,
                 s => s,
             })
         })()
@@ -1636,10 +1673,7 @@ impl Node {
                     if let Ok((h, p)) = onion.unwrap(back)
                         && h == last
                         && p.cmd == Cmd::Rang
-                        && let Some(status) = p
-                            .data
-                            .first()
-                            .and_then(|b| crate::grant::RingStatus::from_wire(*b))
+                        && let Some(status) = rang_body(&p.data)
                     {
                         return Ok(status);
                     }
@@ -2349,6 +2383,117 @@ mod tests {
         // L stops being a mutual contact: its grant goes.
         m.set_approval(&l, false).unwrap();
         assert!(m.grant_key(l.as_bytes()).is_none());
+    }
+
+    /// Grant tests' mailbox M with mutual contact L, holding a grant key,
+    /// and a way to open a hop at M from an anonymous-looking session.
+    async fn granting(dir: &tempfile::TempDir) -> (Node, PublicIdentity, Node, PublicIdentity) {
+        let (m, _mrx, maddr) = listening(dir, "m").await;
+        let l = threnody_core::Identity::generate().public();
+        m.set_approval(&l, true).unwrap();
+        lock(&m.shared.contacts)
+            .get_mut(&l)
+            .unwrap()
+            .remote_approved = true;
+        m.on_grant_ask(l, false);
+        let (a, _arx, _) = listening(dir, "a").await;
+        a.connect(&maddr, None).await.unwrap();
+        let aid = a.identity();
+        eventually("M has the session", || m.session_addr(&aid).is_some()).await;
+        (m, l, a, aid)
+    }
+
+    fn grant_hop(m: &Node, aid: PublicIdentity, circ: u64) -> Link {
+        let (_, e_pub) = CreateState::new(m.identity().fingerprint());
+        m.on_onion_from(aid, &create(circ, e_pub), false);
+        (aid, circ)
+    }
+
+    /// Starts a deposit of `body` (of `total` bytes in all) for `to` on
+    /// hop `up`, tagged with `key`.
+    fn grant_deposit(
+        m: &Node,
+        up: Link,
+        to: &PublicIdentity,
+        key: &[u8; 32],
+        body: &[u8],
+        total: u32,
+    ) {
+        let tag = lock(&m.shared.onion).hops[&up]
+            .keys
+            .deposit_tag(key, to.as_bytes());
+        let mut d = to.as_bytes().to_vec();
+        d.extend_from_slice(&total.to_be_bytes());
+        d.extend_from_slice(&tag);
+        d.extend_from_slice(body);
+        m.onion_deposit_start(up, &d);
+    }
+
+    /// M-6: the mailbox ends a grant key [`MAX_HINT_MS`] after it made it,
+    /// whatever its holders do; past half that, the recipient gets a new
+    /// one, and the old one works until it runs out.
+    #[tokio::test]
+    async fn a_grant_key_runs_out_at_the_mailbox() {
+        use threnody_core::grant::MAX_HINT_MS;
+        let dir = tempfile::tempdir().unwrap();
+        let (m, l, _a, aid) = granting(&dir).await;
+        let first = m.grant_key(l.as_bytes()).unwrap();
+        // Half its lifetime on, L's next ask brings a new key; the old one
+        // still works.
+        m.age_grant(l.as_bytes(), MAX_HINT_MS / 2);
+        m.on_grant_ask(l, false);
+        let second = m.grant_key(l.as_bytes()).unwrap();
+        assert_ne!(second, first);
+        grant_deposit(&m, grant_hop(&m, aid, 1), &l, &first, &[1; 8], 8);
+        assert_eq!(m.held_messages(), 1, "the old key until it runs out");
+        // Past its lifetime, a key no longer works.
+        m.age_grant(l.as_bytes(), MAX_HINT_MS / 2);
+        let up = grant_hop(&m, aid, 2);
+        grant_deposit(&m, up, &l, &first, &[2; 8], 8);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&up), "ran out");
+        grant_deposit(&m, grant_hop(&m, aid, 3), &l, &second, &[3; 8], 8);
+        assert_eq!(m.held_messages(), 2);
+        m.age_grant(l.as_bytes(), MAX_HINT_MS);
+        let up = grant_hop(&m, aid, 4);
+        grant_deposit(&m, up, &l, &second, &[4; 8], 8);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&up), "ran out too");
+        assert_eq!(m.held_messages(), 2);
+    }
+
+    /// L-3: a granted deposit that never starts costs no budget, and the
+    /// budget survives a restart.
+    #[tokio::test]
+    async fn only_started_granted_deposits_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, l, _a, aid) = granting(&dir).await;
+        let gk = m.grant_key(l.as_bytes()).unwrap();
+        // One under way (8 of 100 bytes)...
+        let up = grant_hop(&m, aid, 1);
+        grant_deposit(&m, up, &l, &gk, &[1; 8], 100);
+        assert_eq!(m.granted_today(l.as_bytes()), 1);
+        // ...so a second on the same hop is declined, and costs nothing.
+        grant_deposit(&m, up, &l, &gk, &[2; 8], 8);
+        assert_eq!(m.granted_today(l.as_bytes()), 1);
+        // Kept with the state.
+        let saved = lock(&m.shared.grants).encode().unwrap();
+        let again = crate::grant::GrantState::decode(&saved, threnody_core::now_ms()).unwrap();
+        *lock(&m.shared.grants) = again;
+        assert_eq!(m.granted_today(l.as_bytes()), 1);
+    }
+
+    /// L-8: a new key on request ends the deposits still arriving under
+    /// the old one.
+    #[tokio::test]
+    async fn a_rotation_drops_granted_deposits_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, l, _a, aid) = granting(&dir).await;
+        let gk = m.grant_key(l.as_bytes()).unwrap();
+        let up = grant_hop(&m, aid, 1);
+        grant_deposit(&m, up, &l, &gk, &[1; 8], 100);
+        assert!(lock(&m.shared.onion).hops[&up].deposit.is_some());
+        m.on_grant_ask(l, true);
+        assert!(!lock(&m.shared.onion).hops.contains_key(&up), "dropped");
+        assert_eq!(m.held_messages(), 0);
     }
 
     #[tokio::test]

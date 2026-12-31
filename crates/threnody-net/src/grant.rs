@@ -9,7 +9,10 @@
 //! daily budget ([`GRANTED_PER_DAY`]). M learns from it what it learns from
 //! any anonymous deposit: that someone L chose left something for L, when,
 //! and roughly how large. L can have the key replaced at any time, which
-//! ends every hint it handed out at once.
+//! ends every hint it handed out: at once if M is connected, else at M's
+//! next session with L. A key works for at most [`MAX_HINT_MS`] after M
+//! made it, whatever its holders do; M makes a new one for L once the old
+//! one is half that age, and the old one still works until it runs out.
 //!
 //! **Hints.** L passes the key on, with M's meeting points (never M's
 //! address), to the contacts it chooses (op 8). Such a contact C, with no
@@ -41,6 +44,10 @@ use crate::node::{Event, Node, lock};
 /// taking in a day. Each also needs one of the recipient's granted places.
 pub const GRANTED_PER_DAY: u32 = 50;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// A grant key older than this is replaced at the recipient's next ask
+/// (or at once, while it is connected), so the hints it hands out always
+/// have at least this long left.
+const REFRESH_MS: u64 = MAX_HINT_MS / 2;
 /// Stand-ins for anonymous callers in the ring budget: all of our contacts
 /// ringing over circuits share one, and all holders of a recipient's grant
 /// key another (we can't tell them apart).
@@ -151,15 +158,44 @@ impl Audience {
 struct Given {
     key: [u8; 32],
     epoch: u32,
+    /// When we made it: it works for [`MAX_HINT_MS`] from then, whatever
+    /// the contacts holding it do.
+    since_ms: u64,
+    /// The key this one replaced because of its age (never one replaced
+    /// on request), with when that one was made: the hints already handed
+    /// out with it still work until it runs out.
+    prev: Option<([u8; 32], u64)>,
+}
+
+impl Given {
+    fn new(epoch: u32, now: u64) -> Self {
+        Self {
+            key: threnody_core::crypto::random_bytes(),
+            epoch,
+            since_ms: now,
+            prev: None,
+        }
+    }
+
+    /// The keys that still work at `now`: the current one and the one it
+    /// replaced for its age, each while younger than [`MAX_HINT_MS`].
+    fn live(&self, now: u64) -> [Option<[u8; 32]>; 2] {
+        let fresh = |since: u64| now.saturating_sub(since) < MAX_HINT_MS;
+        [
+            fresh(self.since_ms).then_some(self.key),
+            self.prev.filter(|(_, since)| fresh(*since)).map(|(k, _)| k),
+        ]
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct GrantState {
     /// As a mailbox: the grant key of each contact that asked for one.
     given: HashMap<[u8; 32], Given>,
-    /// As a mailbox: granted deposits started per recipient today (start
-    /// of the window, count). In memory only.
-    budget: HashMap<[u8; 32], (u64, u32)>,
+    /// As a mailbox: when each granted deposit per recipient started, over
+    /// the last day ([`GRANTED_PER_DAY`]). Kept with the state, so a
+    /// restart doesn't refill it.
+    budget: HashMap<[u8; 32], Vec<u64>>,
     /// As a recipient: the mailbox our hints name, who gets them, and the
     /// grant it gave us (the hint, ready to pass on).
     mailbox: Option<[u8; 32]>,
@@ -168,9 +204,15 @@ pub(crate) struct GrantState {
     /// Mailboxes to ask for a new grant key at their next session: the
     /// old key went to contacts that should no longer have it.
     rotate_at: BTreeSet<[u8; 32]>,
+    /// For a mailbox in `rotate_at`, the key it is to replace, if we know
+    /// it: an answer still carrying that key (one that crossed our ask)
+    /// doesn't end the wait.
+    stale: HashMap<[u8; 32], [u8; 32]>,
     /// Some contact that had a hint of ours no longer gets one: tell
-    /// contacts left out to forget it.
+    /// those in `told` that are left out to forget it.
     withdrawn: bool,
+    /// Contacts we sent a hint to and haven't since told to forget it.
+    told: BTreeSet<[u8; 32]>,
     /// As a contact: the hints others gave us.
     held: HashMap<[u8; 32], MailboxHint>,
     /// As a caller: rings waiting for their answers, by ref. In memory.
@@ -178,15 +220,22 @@ pub(crate) struct GrantState {
 }
 
 impl GrantState {
-    fn encode(&self) -> threnody_core::Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> threnody_core::Result<Vec<u8>> {
         let grant = self.grant.as_ref().map(MailboxHint::encode).transpose()?;
         let held: Vec<([u8; 32], Vec<u8>)> = self
             .held
             .iter()
             .filter_map(|(k, h)| h.encode().ok().map(|b| (*k, b)))
             .collect();
-        let size = 128
-            + self.given.len() * 80
+        let size = 160
+            + self.given.len() * 140
+            + self.told.len() * 34
+            + self.stale.len() * 70
+            + self
+                .budget
+                .values()
+                .map(|v| 40 + v.len() * 9)
+                .sum::<usize>()
             + match &self.audience {
                 Audience::Chosen(c) => c.len() * 34,
                 _ => 0,
@@ -196,14 +245,21 @@ impl GrantState {
             + held.iter().map(|(_, b)| b.len() + 40).sum::<usize>();
         cbor::to_vec(size, |e| {
             e.map_len(
-                6 + usize::from(self.mailbox.is_some())
+                9 + usize::from(self.mailbox.is_some())
                     + usize::from(matches!(self.audience, Audience::Chosen(_)))
                     + usize::from(grant.is_some()),
             )?;
             e.u8(0)?.u64(STATE_VERSION)?;
             e.u8(1)?.array_len(self.given.len())?;
             for (to, g) in &self.given {
-                e.array_len(3)?.bytes(to)?.bytes(&g.key)?.u32(g.epoch)?;
+                e.array_len(if g.prev.is_some() { 6 } else { 4 })?
+                    .bytes(to)?
+                    .bytes(&g.key)?
+                    .u32(g.epoch)?
+                    .u64(g.since_ms)?;
+                if let Some((k, since)) = &g.prev {
+                    e.bytes(k)?.u64(*since)?;
+                }
             }
             if let Some(m) = &self.mailbox {
                 e.u8(2)?.bytes(m)?;
@@ -231,11 +287,26 @@ impl GrantState {
             for (k, b) in &held {
                 e.array_len(2)?.bytes(k)?.bytes(b)?;
             }
+            e.u8(9)?.array_len(self.told.len())?;
+            for k in &self.told {
+                e.bytes(k)?;
+            }
+            e.u8(10)?.array_len(self.stale.len())?;
+            for (m, k) in &self.stale {
+                e.array_len(2)?.bytes(m)?.bytes(k)?;
+            }
+            e.u8(11)?.array_len(self.budget.len())?;
+            for (to, times) in &self.budget {
+                e.array_len(2)?.bytes(to)?.array_len(times.len())?;
+                for t in times {
+                    e.u64(*t)?;
+                }
+            }
             Ok(())
         })
     }
 
-    fn decode(b: &[u8], now: u64) -> threnody_core::Result<Self> {
+    pub(crate) fn decode(b: &[u8], now: u64) -> threnody_core::Result<Self> {
         let mut me = Self::default();
         let mut dec = Decoder::new(b);
         let (mut ver, mut kind, mut chosen) = (None, 0u8, Vec::new());
@@ -244,16 +315,28 @@ impl GrantState {
                 0 => ver = Some(d.u64()?),
                 1 => {
                     for _ in 0..d.array_len()? {
-                        if d.array_len()? != 3 {
+                        let n = d.array_len()?;
+                        if !matches!(n, 3 | 4 | 6) {
                             return Err(threnody_core::Error::Malformed("grant entry"));
                         }
                         let to = fixed_bytes::<32>(d)?;
                         let key = fixed_bytes::<32>(d)?;
+                        let epoch = d.u32()?;
+                        // One kept before keys had an age has run out: it
+                        // is replaced at the recipient's next ask.
+                        let since_ms = if n > 3 { d.u64()? } else { 0 };
+                        let prev = if n == 6 {
+                            Some((fixed_bytes::<32>(d)?, d.u64()?))
+                        } else {
+                            None
+                        };
                         me.given.insert(
                             to,
                             Given {
                                 key,
-                                epoch: d.u32()?,
+                                epoch,
+                                since_ms,
+                                prev,
                             },
                         );
                     }
@@ -287,6 +370,42 @@ impl GrantState {
                         }
                     }
                 }
+                9 => {
+                    for _ in 0..d.array_len()? {
+                        me.told.insert(fixed_bytes::<32>(d)?);
+                    }
+                }
+                10 => {
+                    for _ in 0..d.array_len()? {
+                        if d.array_len()? != 2 {
+                            return Err(threnody_core::Error::Malformed("stale grant entry"));
+                        }
+                        let m = fixed_bytes::<32>(d)?;
+                        me.stale.insert(m, fixed_bytes::<32>(d)?);
+                    }
+                }
+                11 => {
+                    for _ in 0..d.array_len()? {
+                        if d.array_len()? != 2 {
+                            return Err(threnody_core::Error::Malformed("grant budget entry"));
+                        }
+                        let to = fixed_bytes::<32>(d)?;
+                        let n = d.array_len()?;
+                        if n > GRANTED_PER_DAY as usize {
+                            return Err(threnody_core::Error::Malformed("grant budget entry"));
+                        }
+                        let mut times = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let t = d.u64()?;
+                            if now.saturating_sub(t) < DAY_MS {
+                                times.push(t);
+                            }
+                        }
+                        if !times.is_empty() {
+                            me.budget.insert(to, times);
+                        }
+                    }
+                }
                 _ => return Ok(false),
             }
             Ok(true)
@@ -306,6 +425,18 @@ impl GrantState {
     }
 }
 
+impl GrantState {
+    /// Ends the key our hints through mailbox `m` carry: `m` is asked for a
+    /// new one at once or at its next session, and until it answers with a
+    /// key other than the one ended, no hint goes out.
+    fn rotate(&mut self, m: [u8; 32]) {
+        if let Some(g) = self.grant.take_if(|g| g.mailbox == m) {
+            self.stale.insert(m, g.key);
+        }
+        self.rotate_at.insert(m);
+    }
+}
+
 fn fresh_ref() -> u64 {
     u64::from_le_bytes(threnody_core::crypto::random_bytes())
 }
@@ -315,8 +446,15 @@ impl Node {
         lock(&self.shared.grants)
     }
 
-    fn persist_grants(&self, s: &GrantState) {
-        self.shared.save_state(STATE, s.encode());
+    /// Saves `s`; whether that worked.
+    fn persist_grants(&self, s: &GrantState) -> bool {
+        let r = s
+            .encode()
+            .and_then(|b| self.shared.home.save_state(self.identity_ref(), STATE, &b));
+        if let Err(e) = &r {
+            eprintln!("threnody: failed to save {STATE}: {e}");
+        }
+        r.is_ok()
     }
 
     pub(crate) fn load_grants(&self) {
@@ -334,42 +472,121 @@ impl Node {
 
     /// `peer` is no longer mutually approved (or is gone): the grant key we
     /// gave it, the hint it gave us, and the grant it gave us as our hint
-    /// mailbox all go. Should it come back, it gets a new key.
+    /// mailbox all go. Should it come back, it gets a new key. If we sent
+    /// it our hint, the key in that hint ends too: our mailbox is asked
+    /// to replace it, and those still chosen get the new one.
     pub(crate) fn forget_grants(&self, peer: &PublicIdentity) {
-        let mut s = self.grants();
-        let k = peer.as_bytes();
-        let mut changed = s.given.remove(k).is_some() | s.held.remove(k).is_some();
-        if s.mailbox.as_ref() == Some(k) && s.grant.take().is_some() {
-            changed = true;
+        let ask = {
+            let mut s = self.grants();
+            let k = peer.as_bytes();
+            let mut changed = s.given.remove(k).is_some() | s.held.remove(k).is_some();
+            if s.mailbox.as_ref() == Some(k) && s.grant.take().is_some() {
+                changed = true;
+            }
+            changed |= s.budget.remove(k).is_some();
+            // Every hint goes through `hint_message_for`, which records
+            // who got one, so a contact never sent one (a declined request,
+            // say) costs every other holder nothing.
+            let told = s.told.remove(k);
+            let ask = match s.mailbox {
+                Some(m) if told && m != *k => {
+                    s.rotate(m);
+                    s.withdrawn = true;
+                    changed = true;
+                    Some(m)
+                }
+                _ => None,
+            };
+            changed |= told;
+            if changed {
+                self.persist_grants(&s);
+            }
+            ask
+        };
+        if let Some(m) = ask {
+            self.ask_mailbox_now(&m);
         }
-        s.budget.remove(k);
-        if changed {
-            self.persist_grants(&s);
+    }
+
+    /// Sends mailbox `m` what it should hear about our grant (an ask for a
+    /// new key, say), if it is connected now; else it hears at its next
+    /// session.
+    fn ask_mailbox_now(&self, m: &[u8; 32]) {
+        if let Ok(m) = PublicIdentity::from_bytes(m)
+            && self.sessions().iter().any(|x| x.peer == m)
+        {
+            for msg in self.mailbox_extras_for(&m) {
+                let _ = self.send(&m, msg);
+            }
         }
     }
 
     // ----- As a mailbox -----
 
-    /// The grant key we gave `to`, if any.
+    /// The grant key we gave `to`, if it still works.
+    #[cfg(test)]
     pub(crate) fn grant_key(&self, to: &[u8; 32]) -> Option<[u8; 32]> {
-        self.grants().given.get(to).map(|g| g.key)
+        self.grant_keys(to)[0]
     }
 
-    /// Whether another deposit under `to`'s grant key may start today
-    /// ([`GRANTED_PER_DAY`]); counts it if so.
+    /// The grant keys for `to` that still work: the current one, and the
+    /// one it replaced for its age (each for [`MAX_HINT_MS`] after we made
+    /// it).
+    pub(crate) fn grant_keys(&self, to: &[u8; 32]) -> [Option<[u8; 32]>; 2] {
+        self.grants()
+            .given
+            .get(to)
+            .map_or([None, None], |g| g.live(now_ms()))
+    }
+
+    /// Whether another deposit under `to`'s grant key may start: fewer
+    /// than [`GRANTED_PER_DAY`] in the last day. Counts nothing.
+    pub(crate) fn granted_deposit_room(&self, to: &[u8; 32]) -> bool {
+        let now = now_ms();
+        self.grants().budget.get(to).is_none_or(|t| {
+            t.iter()
+                .filter(|&&t| now.saturating_sub(t) < DAY_MS)
+                .count()
+                < GRANTED_PER_DAY as usize
+        })
+    }
+
+    /// Whether another deposit under `to`'s grant key may start
+    /// ([`GRANTED_PER_DAY`] in any day); counts it if so. Call it only once
+    /// the deposit is starting, so a declined one costs nothing.
     pub(crate) fn granted_deposit_allowed(&self, to: &[u8; 32]) -> bool {
         let now = now_ms();
         let mut s = self.grants();
-        let (start, n) = s.budget.entry(*to).or_insert((now, 0));
-        if now.saturating_sub(*start) >= DAY_MS {
-            *start = now;
-            *n = 0;
-        }
-        if *n >= GRANTED_PER_DAY {
+        let times = s.budget.entry(*to).or_default();
+        times.retain(|&t| now.saturating_sub(t) < DAY_MS);
+        if times.len() >= GRANTED_PER_DAY as usize {
             return false;
         }
-        *n += 1;
+        times.push(now);
+        self.persist_grants(&s);
         true
+    }
+
+    /// How many deposits under `to`'s grant key started in the last day.
+    #[cfg(test)]
+    pub(crate) fn granted_today(&self, to: &[u8; 32]) -> usize {
+        let now = now_ms();
+        self.grants().budget.get(to).map_or(0, |t| {
+            t.iter()
+                .filter(|&&t| now.saturating_sub(t) < DAY_MS)
+                .count()
+        })
+    }
+
+    /// Makes `to`'s grant key look `by_ms` older (tests of its lifetime).
+    #[cfg(test)]
+    pub(crate) fn age_grant(&self, to: &[u8; 32], by_ms: u64) {
+        if let Some(g) = self.grants().given.get_mut(to) {
+            g.since_ms = g.since_ms.saturating_sub(by_ms);
+            if let Some((_, since)) = &mut g.prev {
+                *since = since.saturating_sub(by_ms);
+            }
+        }
     }
 
     /// How many contacts hold a grant key of ours.
@@ -378,28 +595,72 @@ impl Node {
     }
 
     /// A mutually approved contact asks us, as its mailbox, for a grant
-    /// key: a new one with `rotate`, which ends the old one at once.
+    /// key: a new one with `rotate`, which ends the old one at once (and
+    /// the deposits under it still under way). A key half its lifetime old
+    /// is replaced too, but the old one then works until it runs out.
     pub(crate) fn on_grant_ask(&self, from: PublicIdentity, rotate: bool) {
         if self.is_persona() || !self.shared.mutual(&from) || from == self.identity() {
             return;
         }
-        {
+        let now = now_ms();
+        let saved = {
             let mut s = self.grants();
             let old = s.given.get(from.as_bytes()).cloned();
-            if rotate || old.is_none() {
-                let epoch = old.map_or(0, |g| g.epoch.wrapping_add(1));
-                s.given.insert(
-                    *from.as_bytes(),
-                    Given {
-                        key: threnody_core::crypto::random_bytes(),
-                        epoch,
-                    },
-                );
-                self.persist_grants(&s);
+            let renew = old
+                .as_ref()
+                .is_none_or(|g| rotate || now.saturating_sub(g.since_ms) >= REFRESH_MS);
+            if renew {
+                let epoch = old.as_ref().map_or(0, |g| g.epoch.saturating_add(1));
+                let mut g = Given::new(epoch, now);
+                if !rotate {
+                    g.prev = old
+                        .filter(|o| now.saturating_sub(o.since_ms) < MAX_HINT_MS)
+                        .map(|o| (o.key, o.since_ms));
+                }
+                s.given.insert(*from.as_bytes(), g);
+                self.persist_grants(&s)
+            } else {
+                true
             }
+        };
+        if rotate {
+            self.drop_granted_deposits(from.as_bytes());
+        }
+        // A new key we couldn't save would come back as the old one after
+        // a restart: say nothing, so the contact asks again next time.
+        if !saved {
+            self.emit(Event::ReachNote {
+                note: format!(
+                    "couldn't save a new grant key for {}; not handing it out",
+                    from.fingerprint()
+                ),
+            });
+            return;
         }
         if let Some(m) = self.grant_answer(&from) {
             let _ = self.send(&from, m);
+        }
+    }
+
+    /// Keeps the grant keys of contacts connected now fresh: one half its
+    /// lifetime old is replaced and sent, so the hints they hand out never
+    /// run out while they stay connected.
+    pub(crate) fn grants_upkeep(&self) {
+        let now = now_ms();
+        let due: Vec<[u8; 32]> = self
+            .grants()
+            .given
+            .iter()
+            .filter(|(_, g)| now.saturating_sub(g.since_ms) >= REFRESH_MS)
+            .map(|(k, _)| *k)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for sess in self.sessions() {
+            if due.contains(sess.peer.as_bytes()) && self.supports(&sess.peer, FEATURE_HINTS) {
+                self.on_grant_ask(sess.peer, false);
+            }
         }
     }
 
@@ -408,13 +669,15 @@ impl Node {
     fn grant_answer(&self, to: &PublicIdentity) -> Option<AppMessage> {
         let given = self.grants().given.get(to.as_bytes()).cloned()?;
         let meetings = self.own_meetings();
-        let hint = (!meetings.is_empty())
+        // The hint runs out when the key does.
+        let expires_ms = given.since_ms.saturating_add(MAX_HINT_MS);
+        let hint = (!meetings.is_empty() && expires_ms > now_ms())
             .then(|| MailboxHint {
                 mailbox: *self.identity().as_bytes(),
                 meetings,
                 key: given.key,
                 epoch: given.epoch,
-                expires_ms: now_ms() + MAX_HINT_MS,
+                expires_ms,
             })
             .and_then(|h| h.encode().ok());
         MailboxMsg::Grant { hint }
@@ -441,7 +704,10 @@ impl Node {
     }
 
     /// A ring request over `from`'s own session, for `to`: answered with
-    /// what we did. Only between our own mutually approved contacts.
+    /// what we did. Only between our own mutually approved contacts; `from`
+    /// need not be `to`'s contact (we can't tell), as over a circuit. The
+    /// answer never says whether `to` is connected to us now, and costs
+    /// the caller's budget either way ([`Node::ring_now`]).
     pub(crate) fn on_ring(&self, from: PublicIdentity, to: [u8; 32], reference: u64) {
         let status = match PublicIdentity::from_bytes(&to) {
             Ok(dest) if self.shared.mutual(&from) && dest != from => {
@@ -528,7 +794,7 @@ impl Node {
             if shrunk {
                 s.withdrawn = true;
                 if let Some(m) = old_mailbox {
-                    s.rotate_at.insert(m);
+                    s.rotate(m);
                 }
             }
             if old_mailbox != new_mailbox {
@@ -565,18 +831,12 @@ impl Node {
         let mailbox = {
             let mut s = self.grants();
             let Some(m) = s.mailbox else { return };
-            s.rotate_at.insert(m);
+            s.rotate(m);
             s.grant = None;
             self.persist_grants(&s);
             m
         };
-        if let Ok(m) = PublicIdentity::from_bytes(&mailbox)
-            && self.sessions().iter().any(|x| x.peer == m)
-        {
-            for msg in self.mailbox_extras_for(&m) {
-                let _ = self.send(&m, msg);
-            }
-        }
+        self.ask_mailbox_now(&mailbox);
     }
 
     /// Our hint settings ([`Node::set_mailbox_hints`]).
@@ -624,10 +884,12 @@ impl Node {
         ask.into_iter().chain(self.hint_message_for(peer)).collect()
     }
 
-    /// Our hint for `peer`, its withdrawal if `peer` may have had one and
-    /// no longer gets it, or nothing. Never for the mailbox itself.
+    /// Our hint for `peer`, its withdrawal if we sent `peer` one and it no
+    /// longer gets it, or nothing. Never for the mailbox itself, and no
+    /// withdrawal to a contact that never had a hint: that would tell it we
+    /// use hints and left it out.
     fn hint_message_for(&self, peer: &PublicIdentity) -> Option<AppMessage> {
-        let s = self.grants();
+        let mut s = self.grants();
         let k = peer.as_bytes();
         if s.mailbox.as_ref() == Some(k) {
             return None;
@@ -638,8 +900,15 @@ impl Node {
             .as_ref()
             .filter(|g| gets && g.expires_ms > now_ms() && g.mailbox != *k)
             .and_then(|g| g.encode().ok());
-        if hint.is_none() && !s.withdrawn {
+        let changed = if hint.is_some() {
+            s.told.insert(*k)
+        } else if s.withdrawn && s.told.contains(k) {
+            s.told.remove(k)
+        } else {
             return None;
+        };
+        if changed {
+            self.persist_grants(&s);
         }
         MailboxMsg::Hint { hint }
             .encode()
@@ -653,15 +922,32 @@ impl Node {
         let changed = {
             let mut s = self.grants();
             let k = *from.as_bytes();
-            // A replacement we asked for has happened (or the box answered).
-            let rotated = s.rotate_at.remove(&k);
+            let hint = hint.filter(|h| h.mailbox == k);
+            // A replacement we asked for has happened only once the box
+            // answers with a key other than the one to end: an answer that
+            // crossed our ask still carries it, and is not used.
+            let mut rotated = false;
+            if s.rotate_at.contains(&k) {
+                match &hint {
+                    Some(h) if s.stale.get(&k) != Some(&h.key) => {
+                        s.rotate_at.remove(&k);
+                        s.stale.remove(&k);
+                        rotated = true;
+                    }
+                    _ => {
+                        if s.mailbox == Some(k) && s.grant.take().is_some() {
+                            self.persist_grants(&s);
+                        }
+                        return;
+                    }
+                }
+            }
             if s.mailbox != Some(k) || !self.shared.mutual(&from) {
                 if rotated {
                     self.persist_grants(&s);
                 }
                 return;
             }
-            let hint = hint.filter(|h| h.mailbox == k);
             let changed = s.grant != hint;
             s.grant = hint;
             if changed || rotated {
@@ -944,6 +1230,8 @@ mod tests {
             Given {
                 key: [2; 32],
                 epoch: 4,
+                since_ms: 0,
+                prev: None,
             },
         );
         s.mailbox = Some([3; 32]);
@@ -968,6 +1256,171 @@ mod tests {
         let again = GrantState::decode(&empty.encode().unwrap(), 0).unwrap();
         assert_eq!(again.audience, Audience::Nobody);
         assert!(again.given.is_empty() && again.grant.is_none());
+    }
+
+    /// What the state learned to keep: key ages and the keys they replaced,
+    /// who got a hint, the key a rotation is to end, and the day's budget.
+    #[test]
+    fn the_new_state_round_trips() {
+        let mut s = GrantState::default();
+        s.given.insert(
+            [1; 32],
+            Given {
+                key: [2; 32],
+                epoch: 4,
+                since_ms: 5_000,
+                prev: Some(([3; 32], 1_000)),
+            },
+        );
+        s.given.insert([4; 32], Given::new(0, 7_000));
+        s.told.insert([8; 32]);
+        s.rotate_at.insert([3; 32]);
+        s.stale.insert([3; 32], [9; 32]);
+        s.budget.insert([1; 32], vec![10, DAY_MS + 20]);
+        let again = GrantState::decode(&s.encode().unwrap(), DAY_MS + 30).unwrap();
+        assert_eq!(again.given, s.given);
+        assert_eq!(again.told, s.told);
+        assert_eq!(again.stale, s.stale);
+        // Starts older than a day are dropped.
+        assert_eq!(again.budget.get(&[1; 32]), Some(&vec![DAY_MS + 20]));
+    }
+
+    /// A key works for [`MAX_HINT_MS`] from when the mailbox made it, and
+    /// the one it replaced for its age until that one runs out.
+    #[test]
+    fn grant_keys_run_out() {
+        let g = Given::new(0, 1_000);
+        assert_eq!(g.live(1_000), [Some(g.key), None]);
+        assert_eq!(g.live(1_000 + MAX_HINT_MS - 1), [Some(g.key), None]);
+        assert_eq!(g.live(1_000 + MAX_HINT_MS), [None, None]);
+        let g = Given {
+            prev: Some(([5; 32], 0)),
+            ..Given::new(1, REFRESH_MS)
+        };
+        assert_eq!(g.live(REFRESH_MS), [Some(g.key), Some([5; 32])]);
+        assert_eq!(g.live(MAX_HINT_MS), [Some(g.key), None]);
+    }
+
+    async fn node(dir: &tempfile::TempDir, name: &str) -> Node {
+        let home = threnody_core::store::Home::new(dir.path().join(name));
+        let identity = home.create_identity(None).unwrap();
+        Node::new(crate::NodeConfig {
+            home,
+            identity,
+            policy: crate::AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap()
+        .0
+    }
+
+    fn mutual(n: &Node) -> PublicIdentity {
+        let p = threnody_core::Identity::generate().public();
+        n.set_approval(&p, true).unwrap();
+        crate::node::lock(&n.shared.contacts)
+            .get_mut(&p)
+            .unwrap()
+            .remote_approved = true;
+        p
+    }
+
+    /// The grant our hint mailbox `m` would send, with key `key`.
+    fn grant_from(m: &PublicIdentity, key: u8) -> Vec<u8> {
+        MailboxHint {
+            mailbox: *m.as_bytes(),
+            key: [key; 32],
+            epoch: u32::from(key),
+            expires_ms: now_ms() + MAX_HINT_MS,
+            ..hint(0)
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// M-5: an answer from the mailbox that crossed our ask for a new key
+    /// (sent when its meeting point changed, say) still carries the old
+    /// key. It must not end the wait, nor be handed out.
+    #[tokio::test]
+    async fn an_answer_crossing_a_rotation_does_not_end_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let m = mutual(&l);
+        l.set_mailbox_hints(Some(m), HintAudience::Everyone)
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)));
+        assert!(l.mailbox_hints().ready);
+        l.revoke_mailbox_hints();
+        assert!(l.grants().rotate_at.contains(m.as_bytes()));
+        // The old key again: still waiting, and no hint goes out.
+        l.on_grant(m, Some(&grant_from(&m, 1)));
+        assert!(l.grants().rotate_at.contains(m.as_bytes()), "still asking");
+        assert!(!l.mailbox_hints().ready, "the old key isn't handed out");
+        // None (no meeting point) doesn't end it either.
+        l.on_grant(m, None);
+        assert!(l.grants().rotate_at.contains(m.as_bytes()));
+        // The wait survives a restart.
+        let saved = GrantState::decode(&l.grants().encode().unwrap(), now_ms()).unwrap();
+        assert_eq!(saved.stale.get(m.as_bytes()), Some(&[1; 32]));
+        // A new key ends it.
+        l.on_grant(m, Some(&grant_from(&m, 2)));
+        assert!(l.grants().rotate_at.is_empty());
+        assert!(l.grants().stale.is_empty());
+        assert!(l.mailbox_hints().ready);
+    }
+
+    /// L-4: a withdrawal goes only to contacts we gave a hint to.
+    #[tokio::test]
+    async fn only_those_told_hear_a_withdrawal() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c, d) = (mutual(&l), mutual(&l), mutual(&l));
+        l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c]))
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)));
+        let hint_in = |msg: Option<AppMessage>| match msg {
+            Some(AppMessage::Mailbox(b)) => match MailboxMsg::decode(&b).unwrap() {
+                MailboxMsg::Hint { hint } => Some(hint.is_some()),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(hint_in(l.hint_message_for(&c)), Some(true));
+        assert_eq!(hint_in(l.hint_message_for(&d)), None);
+        // C is taken off the list: it hears once; D, never told, doesn't.
+        l.set_mailbox_hints(Some(m), HintAudience::Nobody).unwrap();
+        assert!(l.grants().withdrawn);
+        assert_eq!(hint_in(l.hint_message_for(&d)), None, "D never had one");
+        assert_eq!(hint_in(l.hint_message_for(&c)), Some(false));
+        assert_eq!(hint_in(l.hint_message_for(&c)), None, "told once");
+    }
+
+    /// H-1: blocking (or removing, or no longer approving) a contact that
+    /// got our hint ends the key in it.
+    #[tokio::test]
+    async fn forgetting_a_hint_holder_ends_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c, d) = (mutual(&l), mutual(&l), mutual(&l));
+        l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c, d]))
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)));
+        assert!(l.hint_message_for(&c).is_some());
+        l.block_contact(&c);
+        let s = l.grants();
+        assert!(s.rotate_at.contains(m.as_bytes()), "the mailbox is asked");
+        assert_eq!(s.stale.get(m.as_bytes()), Some(&[1; 32]));
+        assert!(s.grant.is_none(), "the old key isn't handed out");
+        assert!(!s.told.contains(c.as_bytes()));
+        drop(s);
+        // D gets the new key once it comes.
+        l.on_grant(m, Some(&grant_from(&m, 2)));
+        assert!(l.grants().rotate_at.is_empty());
+        assert!(l.hint_message_for(&d).is_some());
+        // Forgetting a contact that never had one changes nothing.
+        let e = mutual(&l);
+        l.set_approval(&e, false).unwrap();
+        assert!(l.grants().rotate_at.is_empty());
     }
 
     #[test]

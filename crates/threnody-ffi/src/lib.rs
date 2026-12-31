@@ -828,9 +828,11 @@ pub enum NodeEvent {
     },
     /// While we reach `peer` for a call, its phone, asleep, was asked to
     /// wake: `status` is `rang` (it is being woken: say "Waking their
-    /// phone…"), `budget` (it was woken too often lately), `no_endpoint`,
-    /// `declined` (it doesn't let calls wake it, or the mailbox isn't its)
-    /// or `connected` (the mailbox has it connected now).
+    /// phone…", though a phone that was online is not woken but answers
+    /// the same), `budget` (it was asked to wake too often lately), or
+    /// `declined` (it doesn't let calls wake it, gave no endpoint, or the
+    /// mailbox isn't its). `no_endpoint` and `connected` come only from
+    /// older mailboxes.
     CallWaking {
         peer: String,
         status: String,

@@ -98,9 +98,10 @@ GroupWire = { 0 => 1..10, 1 => bstr .size 16, ? 2 => bstr, ? 3 => tstr, ? 4 => b
           ; (epoch, term, epoch authenticator and coordinator, 8 bytes each),
           ; the leaver's signed leave statement (leave; absent from 0.19.0 and older, whose readers skip it); see Appendix F
 
-PushReg = { ? 1 => tstr, ? 2 => bstr .size 65, ? 3 => bstr .size 16, ? 4 => uint, ? 5 => uint }
+PushReg = { ? 1 => tstr, ? 2 => bstr .size 65, ? 3 => bstr .size 16, ? 4 => uint, ? 5 => uint, ? 6 => bool }
           ; endpoint URL, Web Push p256dh and auth (both or neither), cover wake-ups per day (≤ 24),
-          ; expires_ms; empty = withdrawn (Appendix R)
+          ; expires_ms, ring (the holder may ring the device for calls; left out when false);
+          ; empty = withdrawn, sent only to contacts that had the endpoint (Appendix R)
 
 ReceiptMsg = { ? 0 => bstr, ? 1 => bstr }
           ; delivered ids, read ids: the sender's message ids, 8 bytes each (big-endian),

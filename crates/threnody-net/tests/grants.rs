@@ -422,3 +422,115 @@ async fn a_contact_outside_the_household_leaves_messages_at_the_hinted_mailbox()
     l.node.connect(&c.addr, None).await.unwrap();
     wait_for(10, "C forgets the hint", || !c.node.holds_hint(&lid)).await;
 }
+
+/// H-1: L blocks C, who holds L's hint. C was offline and never heard (a C
+/// that ignores what it hears is no different), so it still has the old
+/// hint; the key in it no longer works at the mailbox.
+#[tokio::test]
+async fn blocking_a_hint_holder_ends_the_key_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_d, _v, mut m) = mailbox_with_meeting_point(&dir).await;
+    let (mut l, mut c) = (phone(&dir, "l"), spawn(&dir, "c").await);
+    link(&mut l, &mut m).await;
+    link(&mut l, &mut c).await;
+    let (lid, cid, mid) = (l.node.identity(), c.node.identity(), m.node.identity());
+    wait_for(10, "C has L's prekeys", || c.node.can_send_offline(&lid)).await;
+    l.node
+        .set_mailbox_hints(Some(mid), HintAudience::Chosen(vec![cid]))
+        .unwrap();
+    wait_for(10, "L's grant", || l.node.mailbox_hints().ready).await;
+    wait_for(10, "C's hint", || c.node.holds_hint(&lid)).await;
+
+    sleep_device(&l, &[&c]).await;
+    l.node.block_contact(&cid);
+    // L, still connected to M, has the key replaced at once.
+    assert!(
+        !l.node.mailbox_hints().ready,
+        "the old key isn't handed out"
+    );
+    wait_for(10, "a new grant", || l.node.mailbox_hints().ready).await;
+
+    sleep_device(&l, &[&m]).await;
+    assert!(c.node.holds_hint(&lid), "C still has the old one");
+    c.node.send_text(&lid, "still here").unwrap();
+    let Event::DepositReceipt { status, .. } =
+        next(&mut c.rx, |e| matches!(e, Event::DepositReceipt { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(status, DepositStatus::Declined);
+    assert_eq!(m.node.held_messages(), 0);
+}
+
+/// M-1 and M-2: a ring never tells the caller that the device is connected
+/// to the mailbox. While L is connected, a contact of the mailbox that
+/// asks to ring it hears "rang" and pays for it, as if L had been woken;
+/// asked again at once, "budget", as for a sleeping phone.
+#[tokio::test]
+async fn a_ring_does_not_say_whether_the_phone_is_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut l, mut m) = (
+        spawn(&dir, "a").await,
+        phone(&dir, "l"),
+        spawn(&dir, "m").await,
+    );
+    link(&mut l, &mut a).await;
+    link(&mut a, &mut m).await;
+    link(&mut l, &mut m).await;
+    let lid = l.node.identity();
+    let (url, mut posts) = push_server().await;
+    household_push(&l, &m, &url).await;
+    l.node.set_push_ring(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // L stays connected to M, not to A.
+    sleep_device(&l, &[&a]).await;
+    assert!(m.node.sessions().iter().any(|s| s.peer == lid));
+
+    for want in [RingStatus::Rang, RingStatus::Budget] {
+        let call = {
+            let (node, lid) = (a.node.clone(), lid);
+            tokio::spawn(async move { node.reach_for_call(&lid).await })
+        };
+        let (via, status) =
+            ring_answer(&next(&mut a.rx, |e| ring_answer(e).is_some()).await).unwrap();
+        assert_eq!((via, status), (Some(m.node.identity()), want));
+        call.abort();
+    }
+    // Connected, L was never actually woken.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(posts.try_recv().is_err(), "no wake-up while connected");
+}
+
+/// L-5: a contact with L's hint that shares a live mailbox with L leaves
+/// its message there only, as the hint's sender was told; the hinted
+/// mailbox sees nothing.
+#[tokio::test]
+async fn the_hint_is_used_only_when_no_shared_mailbox_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_d, _v, mut m) = mailbox_with_meeting_point(&dir).await;
+    let (mut l, mut c, mut x) = (
+        phone(&dir, "l"),
+        spawn(&dir, "c").await,
+        spawn(&dir, "x").await,
+    );
+    link(&mut l, &mut m).await;
+    link(&mut l, &mut c).await;
+    link(&mut l, &mut x).await;
+    link(&mut c, &mut x).await;
+    let (lid, cid, mid) = (l.node.identity(), c.node.identity(), m.node.identity());
+    wait_for(10, "C has L's prekeys", || c.node.can_send_offline(&lid)).await;
+    l.node
+        .set_mailbox_hints(Some(mid), HintAudience::Chosen(vec![cid]))
+        .unwrap();
+    wait_for(10, "C's hint", || c.node.holds_hint(&lid)).await;
+
+    sleep_device(&l, &[&c, &m, &x]).await;
+    let r = c
+        .node
+        .send_text(&lid, "left with our shared mailbox")
+        .unwrap();
+    assert_eq!(r.sealed, 1, "only the shared mailbox is asked");
+    wait_for(10, "X holds it", || x.node.held_messages() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(m.node.held_messages(), 0, "the hinted mailbox saw nothing");
+}

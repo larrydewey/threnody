@@ -281,9 +281,13 @@ impl AllowedPush {
         {
             return Err(bad);
         }
+        // Plain HTTP only to this machine: a loopback address, or the name
+        // `localhost` itself (the sender connects only to loopback
+        // addresses for it). Not `*.localhost`, which some resolvers send
+        // to DNS.
         let loopback = match ip {
             Some(ip) => ip.is_loopback(),
-            None => host == "localhost" || host.ends_with(".localhost"),
+            None => host == "localhost",
         };
         if url.scheme() == "http" && !loopback {
             return Err(bad);
@@ -317,8 +321,15 @@ impl AllowedPush {
         if self.path == "/" {
             return true;
         }
+        // Encoded separators, dots or percent signs (double encoding), and
+        // `;` path parameters, could lead a server out of the prefix.
         let lower = path.to_ascii_lowercase();
-        if path.contains('\\') || ["%2f", "%5c", "%2e"].iter().any(|e| lower.contains(e)) {
+        if path.contains('\\')
+            || path.contains(';')
+            || ["%2f", "%5c", "%2e", "%25"]
+                .iter()
+                .any(|e| lower.contains(e))
+        {
             return false;
         }
         path.starts_with(&self.path) || format!("{path}/") == self.path
@@ -576,6 +587,9 @@ mod tests {
             "https://255.255.255.255/",
             "https://",
             "https://192.168.1.10/a b",
+            // A name under .localhost may go to DNS: not over plain HTTP.
+            "http://push.localhost:2586/",
+            "http://localhost.localhost/",
         ] {
             assert!(AllowedPush::parse(bad).is_err(), "{bad}");
         }
@@ -650,6 +664,9 @@ mod tests {
             "http://127.0.0.1:2586/up/x%5C..%5Cadmin",
             "http://127.0.0.1:2586/up/../admin",
             "http://user@127.0.0.1:2586/up/device",
+            // Double encoding and path parameters.
+            "http://127.0.0.1:2586/up/%252e%252e/admin",
+            "http://127.0.0.1:2586/up/device;x=1",
         ] {
             assert!(valid_url_allowing(bad, false, &allow).is_err(), "{bad}");
             assert!(!admitted(bad, &allow), "{bad}");

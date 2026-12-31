@@ -56,11 +56,16 @@ const HOUR_MS: u64 = 60 * 60_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const UPKEEP: Duration = Duration::from_secs(15);
 /// Rings (prompt wake-ups for calls) from one caller to one device: at
-/// least this long apart, and at most [`RINGS_PER_CALLER`] in
-/// [`RING_WINDOW_MS`]. All rings also count in [`MAX_PER_HOUR`].
+/// least this long apart, at most [`RINGS_PER_CALLER`] in
+/// [`RING_WINDOW_MS`], and at most [`RINGS_PER_CALLER_HOUR`] an hour. All
+/// rings also count in [`MAX_PER_HOUR`], and together take at most
+/// [`MAX_RINGS_PER_HOUR`] of it, so one caller can't use up the wake-ups
+/// that messages need.
 pub const RING_GAP_MS: u64 = 20_000;
 pub const RINGS_PER_CALLER: usize = 6;
 pub const RING_WINDOW_MS: u64 = 10 * 60_000;
+pub const RINGS_PER_CALLER_HOUR: usize = 8;
+pub const MAX_RINGS_PER_HOUR: u32 = 12;
 const STATE: &str = "push";
 const STATE_VERSION: u64 = 1;
 
@@ -70,6 +75,8 @@ pub(crate) struct Pace {
     last_ms: Option<u64>,
     window_start: u64,
     in_window: u32,
+    /// Of `in_window`, rings ([`MAX_RINGS_PER_HOUR`]).
+    rings_in_window: u32,
     /// A wake-up is already on its way: later reasons share it.
     scheduled: bool,
     backoff_until: u64,
@@ -82,10 +89,7 @@ impl Pace {
         if self.scheduled || now < self.backoff_until {
             return None;
         }
-        if now.saturating_sub(self.window_start) >= HOUR_MS {
-            self.window_start = now;
-            self.in_window = 0;
-        }
+        self.new_window(now);
         if self.in_window >= MAX_PER_HOUR {
             return None;
         }
@@ -107,21 +111,29 @@ impl Pace {
         self.backoff_until = now + BACKOFF_MS;
     }
 
+    fn new_window(&mut self, now: u64) {
+        if now.saturating_sub(self.window_start) >= HOUR_MS {
+            self.window_start = now;
+            self.in_window = 0;
+            self.rings_in_window = 0;
+        }
+    }
+
     /// Whether a ring may go at `now`: at once, without jitter or the gap
     /// after the last wake-up, but counted in the hourly cap like any
-    /// wake-up, so rings can't wake a device more often than messages can.
+    /// wake-up, so rings can't wake a device more often than messages can;
+    /// and rings take at most [`MAX_RINGS_PER_HOUR`] of it, leaving the
+    /// rest for messages.
     pub(crate) fn ring(&mut self, now: u64) -> bool {
         if now < self.backoff_until {
             return false;
         }
-        if now.saturating_sub(self.window_start) >= HOUR_MS {
-            self.window_start = now;
-            self.in_window = 0;
-        }
-        if self.in_window >= MAX_PER_HOUR {
+        self.new_window(now);
+        if self.in_window >= MAX_PER_HOUR || self.rings_in_window >= MAX_RINGS_PER_HOUR {
             return false;
         }
         self.in_window += 1;
+        self.rings_in_window += 1;
         true
     }
 
@@ -149,8 +161,13 @@ struct Held {
 pub(crate) struct PushState {
     /// Ours, handed to mutually approved contacts.
     own: Option<PushTarget>,
-    /// We withdrew ours: tell contacts that may still have it.
+    /// We withdrew ours: tell contacts in `given` that no longer get it.
     withdrawn: bool,
+    /// Contacts we sent our endpoint to and haven't since told it's gone.
+    given: std::collections::BTreeSet<[u8; 32]>,
+    /// A state saved before `given` was kept, with an endpoint withdrawn:
+    /// we don't know who had it, so every contact left out hears.
+    given_unknown: bool,
     held: HashMap<[u8; 32], Held>,
     pace: HashMap<[u8; 32], Pace>,
     upkeep: bool,
@@ -194,10 +211,12 @@ impl PushState {
             + held.iter().map(|(_, b, _)| b.len() + 64).sum::<usize>()
             + allow.iter().map(|a| a.len() + 4).sum::<usize>()
             + self.only.as_ref().map_or(0, |o| o.len() * 34)
+            + self.given.len() * 34
             + 64;
         cbor::to_vec(size, |e| {
             e.map_len(
-                4 + usize::from(!allow.is_empty())
+                5 + usize::from(!allow.is_empty())
+                    + usize::from(self.given_unknown)
                     + usize::from(self.only.is_some())
                     + usize::from(self.ring),
             )?;
@@ -223,6 +242,13 @@ impl PushState {
             if self.ring {
                 e.u8(6)?.bool(true)?;
             }
+            e.u8(7)?.array_len(self.given.len())?;
+            for k in &self.given {
+                e.bytes(k)?;
+            }
+            if self.given_unknown {
+                e.u8(8)?.bool(true)?;
+            }
             Ok(())
         })
     }
@@ -233,6 +259,7 @@ impl PushState {
         let mut ver = None;
         let mut own = None;
         let mut held = Vec::new();
+        let mut has_given = false;
         read_map(&mut dec, |k, d| {
             match k {
                 0 => ver = Some(d.u64()?),
@@ -266,6 +293,13 @@ impl PushState {
                     me.only = Some(only);
                 }
                 6 => me.ring = d.bool()?,
+                7 => {
+                    has_given = true;
+                    for _ in 0..d.array_len()? {
+                        me.given.insert(fixed_bytes::<32>(d)?);
+                    }
+                }
+                8 => me.given_unknown = d.bool()?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -274,12 +308,16 @@ impl PushState {
         if ver != Some(STATE_VERSION) {
             return Err(threnody_core::Error::Malformed("push state version"));
         }
-        // Ours as we set it; contacts check it themselves.
+        if !has_given && me.withdrawn {
+            me.given_unknown = true;
+        }
+        // Ours as we set it, held to the rule `set_push_target` applies (a
+        // loopback one only in tests on one machine, which set it again).
         me.own = own.and_then(|b| {
             if me.only.is_some() {
                 PushReg::decode_for_chosen(&b)
             } else {
-                PushReg::decode_with(&b, true)
+                PushReg::decode_with(&b, me.loopback)
             }
             .ok()
             .and_then(|r| r.0)
@@ -471,11 +509,17 @@ fn client_for(t: &PushTarget, allow: &[AllowedPush]) -> Option<reqwest::Client> 
     if !admitted(&t.url, allow) {
         return client();
     }
-    let host = reqwest::Url::parse(&t.url).ok()?.host_str()?.to_owned();
+    let url = reqwest::Url::parse(&t.url).ok()?;
+    let host = url.host_str()?.to_owned();
+    // Plain HTTP goes only to this machine, whatever the name resolves to.
+    let loopback_only = url.scheme() == "http";
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(std::sync::Arc::new(Admitted(host)))
+        .dns_resolver(std::sync::Arc::new(Admitted {
+            host,
+            loopback_only,
+        }))
         .build()
         .ok()
 }
@@ -485,19 +529,46 @@ fn client_for(t: &PushTarget, allow: &[AllowedPush]) -> Option<reqwest::Client> 
 /// through a name that resolves there.
 struct PublicOnly;
 
-/// Resolves the one host the operator's allowlist admitted to whatever
-/// addresses it has (a push server at home), and any other name to public
-/// addresses only, as [`PublicOnly`] does.
-struct Admitted(String);
+/// Resolves the one host the operator's allowlist admitted (a push server
+/// at home) to its loopback, private or public addresses, never link-local
+/// ones; to loopback addresses only for a plain `http://` entry; and any
+/// other name to public addresses only, as [`PublicOnly`] does.
+struct Admitted {
+    host: String,
+    loopback_only: bool,
+}
+
+/// Whether the admitted host may be reached at `ip`.
+fn admitted_ip(ip: &std::net::IpAddr, loopback_only: bool) -> bool {
+    use std::net::IpAddr;
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*ip, IpAddr::V4),
+        v4 => *v4,
+    };
+    if loopback_only {
+        return ip.is_loopback();
+    }
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+    };
+    !link_local && !ip.is_unspecified() && !ip.is_multicast()
+}
 
 impl reqwest::dns::Resolve for Admitted {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = self.0.clone();
+        let (host, loopback_only) = (self.host.clone(), self.loopback_only);
         Box::pin(async move {
             let mine = name.as_str().eq_ignore_ascii_case(&host);
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|a| mine || public_ip(&a.ip()))
+                .filter(|a| {
+                    if mine {
+                        admitted_ip(&a.ip(), loopback_only)
+                    } else {
+                        public_ip(&a.ip())
+                    }
+                })
                 .collect();
             if addrs.is_empty() {
                 return Err(format!("{} has no usable address", name.as_str()).into());
@@ -612,10 +683,14 @@ impl Node {
 
     /// Gives our endpoint only to `mailboxes` (a household's mailbox at
     /// home, say) instead of to every mutually approved contact; `None`
-    /// goes back to every one. Contacts left out can't wake this device:
-    /// what they hold for it waits until it next connects. Those connected
-    /// now hear at once (the newly chosen get the endpoint, the newly left
-    /// out its withdrawal), the rest at their next session.
+    /// goes back to every one. Those connected now hear at once (the newly
+    /// chosen get the endpoint, the newly left out its withdrawal), the
+    /// rest at their next session: until then a contact left out still
+    /// holds the endpoint, and one that ignores the withdrawal keeps it
+    /// until it expires ([`MAX_KEEP_MS`]). So whoever narrows the choice
+    /// should register a new endpoint too (the Android app does), which
+    /// goes only to the chosen mailboxes; then contacts left out can't wake
+    /// this device, and what they hold for it waits until it next connects.
     ///
     /// Going back to every contact is refused while our endpoint isn't
     /// `https://` to a public host, since contacts would refuse it; and
@@ -734,7 +809,10 @@ impl Node {
     /// those for messages by their timing and by the call that follows; a
     /// mailbox that rings us learns that someone is calling us, and when
     /// (who, if the caller asked over its own session). Off by default.
-    /// Those holding the endpoint and connected now hear at once.
+    /// Those holding the endpoint and connected now hear at once, the rest
+    /// at their next session; and since a wake-up carries nothing, a holder
+    /// that ignores the change can still wake us without delay. Only a new
+    /// endpoint ends that.
     pub fn set_push_ring(&self, on: bool) {
         let only = {
             let mut s = self.push();
@@ -779,8 +857,19 @@ impl Node {
     /// a stand-in for anonymous callers) is making, if it gave us a
     /// ring-enabled endpoint and the budgets allow: at most one ring a
     /// caller every [`RING_GAP_MS`], [`RINGS_PER_CALLER`] a caller in
-    /// [`RING_WINDOW_MS`], and every ring counts in the device's hourly cap
-    /// of wake-ups. A device connected now is not woken.
+    /// [`RING_WINDOW_MS`] and [`RINGS_PER_CALLER_HOUR`] an hour, and every
+    /// ring counts in the device's hourly cap of wake-ups (rings at most
+    /// [`MAX_RINGS_PER_HOUR`] of it).
+    ///
+    /// A device connected now is not woken, but the answer and the cost
+    /// are the same as if it had been ([`RingStatus::Rang`], or
+    /// [`RingStatus::Budget`]), so ringing can't be used to ask whether it
+    /// is online. Every other refusal (not our contact, no endpoint, rings
+    /// off) is [`RingStatus::Declined`]. The budgets are kept in memory.
+    ///
+    /// [`RingStatus::Rang`]: crate::grant::RingStatus::Rang
+    /// [`RingStatus::Budget`]: crate::grant::RingStatus::Budget
+    /// [`RingStatus::Declined`]: crate::grant::RingStatus::Declined
     pub(crate) fn ring_now(
         &self,
         dest: &PublicIdentity,
@@ -799,16 +888,19 @@ impl Node {
             let mut s = self.push();
             match s.held.get(dest.as_bytes()) {
                 Some(h) if h.until_ms > now && h.target.ring => {}
-                Some(h) if h.until_ms > now => return RingStatus::Declined,
-                _ => return RingStatus::NoEndpoint,
+                _ => return RingStatus::Declined,
             }
-            if connected {
-                return RingStatus::Connected;
-            }
+            // The caller's budget first, then the device's, whether or not
+            // it is connected: both answers cost the same.
             let key = (*dest.as_bytes(), caller);
             let recent = s.rings.entry(key).or_default();
-            recent.retain(|&t| now.saturating_sub(t) < RING_WINDOW_MS);
-            if recent.len() >= RINGS_PER_CALLER
+            recent.retain(|&t| now.saturating_sub(t) < HOUR_MS);
+            let in_window = recent
+                .iter()
+                .filter(|&&t| now.saturating_sub(t) < RING_WINDOW_MS)
+                .count();
+            if in_window >= RINGS_PER_CALLER
+                || recent.len() >= RINGS_PER_CALLER_HOUR
                 || recent
                     .last()
                     .is_some_and(|&t| now.saturating_sub(t) < RING_GAP_MS)
@@ -820,10 +912,11 @@ impl Node {
             }
             s.rings.entry(key).or_default().push(now);
             // Forget callers whose rings are all old.
-            s.rings.retain(|_, v| {
-                v.last()
-                    .is_some_and(|&t| now.saturating_sub(t) < RING_WINDOW_MS)
-            });
+            s.rings
+                .retain(|_, v| v.last().is_some_and(|&t| now.saturating_sub(t) < HOUR_MS));
+        }
+        if connected {
+            return RingStatus::Rang;
         }
         let (node, dest) = (self.clone(), *dest);
         handle.spawn(async move {
@@ -844,19 +937,27 @@ impl Node {
     }
 
     /// Our registration (or its withdrawal) for `peer`, for a session's
-    /// setup; `None` when there is nothing to say.
+    /// setup; `None` when there is nothing to say. A withdrawal goes only
+    /// to a contact we gave an endpoint to: anyone else would learn from it
+    /// that we use push and left it out.
     pub(crate) fn push_message_for(&self, peer: &PublicIdentity) -> Option<AppMessage> {
-        let s = self.push();
-        let reg = match &s.own {
+        let mut s = self.push();
+        let k = *peer.as_bytes();
+        let (reg, changed) = match &s.own {
             Some(t) if gets(s.only.as_ref(), peer) => {
                 let mut t = t.clone();
                 t.expires_ms = now_ms() + MAX_KEEP_MS;
                 t.ring = s.ring;
-                PushReg(Some(t))
+                (PushReg(Some(t)), s.given.insert(k))
             }
-            _ if s.withdrawn => PushReg(None),
+            _ if s.withdrawn && (s.given.contains(&k) || s.given_unknown) => {
+                (PushReg(None), s.given.remove(&k))
+            }
             _ => return None,
         };
+        if changed {
+            self.persist_push(&s);
+        }
         reg.encode().ok().map(AppMessage::Push)
     }
 
@@ -1088,7 +1189,10 @@ impl Node {
             let mut tick = tokio::time::interval(UPKEEP);
             loop {
                 tokio::select! {
-                    _ = tick.tick() => node.push_upkeep(),
+                    _ = tick.tick() => {
+                        node.push_upkeep();
+                        node.grants_upkeep();
+                    }
                     () = &mut closed => break,
                 }
             }
@@ -1187,18 +1291,224 @@ mod tests {
         p.fired(5_000, true);
         assert_eq!(p.plan(6_000, 0), Some(65_000));
         p.fired(65_000, true);
-        // Rings share the hourly cap with every other wake-up.
+        // Rings share the hourly cap with every other wake-up, and take at
+        // most their share of it: messages keep the rest.
         let mut p = Pace::default();
-        for i in 0..MAX_PER_HOUR {
+        for i in 0..MAX_RINGS_PER_HOUR {
             assert!(p.ring(u64::from(i)), "ring {i}");
         }
-        assert!(!p.ring(100));
-        assert!(p.plan(200, 0).is_none(), "messages too");
+        assert!(!p.ring(100), "the rings' share is spent");
+        let mut t = 200;
+        for i in MAX_RINGS_PER_HOUR..MAX_PER_HOUR {
+            assert!(p.plan(t, 0).is_some(), "message {i}");
+            p.fired(t, true);
+            t += MIN_GAP_MS;
+        }
+        assert!(p.plan(t, 0).is_none(), "messages too");
+        assert!(!p.ring(t), "and rings");
         assert!(p.ring(HOUR_MS + 1), "a new hour");
+        // Messages that used up the hour leave no room for rings either.
+        let mut p = Pace::default();
+        let mut t = 0;
+        for _ in 0..MAX_PER_HOUR {
+            assert!(p.plan(t, 0).is_some());
+            p.fired(t, true);
+            t += MIN_GAP_MS;
+        }
+        assert!(!p.ring(t));
         // Nor while the push server asked us to back off.
         let mut p = Pace::default();
         p.back_off(0);
         assert!(!p.ring(1));
+    }
+
+    /// A node with `dest`, a mutually approved contact that gave it a
+    /// ring-enabled endpoint (one no wake-up is ever sent to: it isn't
+    /// taken at send time, so nothing backs off).
+    fn ringable() -> (tempfile::TempDir, Node, PublicIdentity) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = threnody_core::store::Home::new(dir.path().join("m"));
+        let identity = home.create_identity(None).unwrap();
+        let (node, _rx) = Node::new(crate::NodeConfig {
+            home,
+            identity,
+            policy: crate::AcceptPolicy::Anyone,
+            constant_rate: None,
+            tunnel_port: None,
+        })
+        .unwrap();
+        let dest = threnody_core::Identity::generate().public();
+        node.set_approval(&dest, true).unwrap();
+        lock(&node.shared.contacts)
+            .get_mut(&dest)
+            .unwrap()
+            .remote_approved = true;
+        node.push().held.insert(
+            *dest.as_bytes(),
+            Held {
+                target: PushTarget {
+                    url: "http://127.0.0.1:9/never".into(),
+                    keys: None,
+                    dummies_per_day: 0,
+                    expires_ms: 0,
+                    ring: true,
+                },
+                until_ms: now_ms() + HOUR_MS,
+                next_dummy_ms: 0,
+            },
+        );
+        (dir, node, dest)
+    }
+
+    /// One caller alone can't use up the device's wake-ups: past
+    /// [`RINGS_PER_CALLER_HOUR`] in an hour its rings stop, though each
+    /// ten minutes allowed more.
+    #[tokio::test]
+    async fn one_caller_cannot_spend_the_whole_hour() {
+        use crate::grant::RingStatus;
+        const { assert!(RINGS_PER_CALLER_HOUR < MAX_RINGS_PER_HOUR as usize) };
+        const { assert!(MAX_RINGS_PER_HOUR < MAX_PER_HOUR) };
+        let (_dir, node, dest) = ringable();
+        let now = now_ms();
+        // Rings spread over the last hour, none in the last ten minutes.
+        let past: Vec<u64> = (0..RINGS_PER_CALLER_HOUR as u64)
+            .map(|i| now - RING_WINDOW_MS - 60_000 - i * 5 * 60_000)
+            .rev()
+            .collect();
+        node.push().rings.insert((*dest.as_bytes(), [1; 32]), past);
+        assert_eq!(node.ring_now(&dest, [1; 32]), RingStatus::Budget);
+        // Another caller still may.
+        assert_eq!(node.ring_now(&dest, [2; 32]), RingStatus::Rang);
+    }
+
+    /// L-4: our endpoint's withdrawal goes only to contacts that had it.
+    #[tokio::test]
+    async fn a_withdrawal_goes_only_to_those_that_had_it() {
+        let (_dir, node, dest) = ringable();
+        let other = threnody_core::Identity::generate().public();
+        node.set_approval(&other, true).unwrap();
+        lock(&node.shared.contacts)
+            .get_mut(&other)
+            .unwrap()
+            .remote_approved = true;
+        let reg = |m: Option<AppMessage>| match m {
+            Some(AppMessage::Push(b)) => Some(PushReg::decode(&b).unwrap().0.is_some()),
+            _ => None,
+        };
+        node.set_push_target(Some(PushTarget {
+            url: "https://push.example/up/me".into(),
+            keys: None,
+            dummies_per_day: 0,
+            expires_ms: 0,
+            ring: false,
+        }))
+        .unwrap();
+        assert_eq!(reg(node.push_message_for(&dest)), Some(true));
+        node.set_push_target(None).unwrap();
+        assert_eq!(reg(node.push_message_for(&other)), None, "never had it");
+        assert_eq!(reg(node.push_message_for(&dest)), Some(false));
+        assert_eq!(reg(node.push_message_for(&dest)), None, "told once");
+    }
+
+    /// No endpoint, rings off, or not a contact: one answer, so a caller
+    /// can't tell which.
+    #[tokio::test]
+    async fn every_refusal_looks_alike() {
+        use crate::grant::RingStatus;
+        let (_dir, node, dest) = ringable();
+        let other = threnody_core::Identity::generate().public();
+        node.set_approval(&other, true).unwrap();
+        lock(&node.shared.contacts)
+            .get_mut(&other)
+            .unwrap()
+            .remote_approved = true;
+        assert_eq!(node.ring_now(&other, [1; 32]), RingStatus::Declined);
+        let stranger = threnody_core::Identity::generate().public();
+        assert_eq!(node.ring_now(&stranger, [1; 32]), RingStatus::Declined);
+        node.push()
+            .held
+            .get_mut(dest.as_bytes())
+            .unwrap()
+            .target
+            .ring = false;
+        assert_eq!(node.ring_now(&dest, [1; 32]), RingStatus::Declined);
+    }
+
+    /// Our own endpoint is read back under the rule that set it: a loopback
+    /// one only while loopback endpoints are taken (tests on one machine).
+    #[test]
+    fn our_loopback_endpoint_is_not_restored_outside_tests() {
+        let s = PushState {
+            own: Some(PushTarget {
+                url: "http://127.0.0.1:2586/up/me".into(),
+                keys: None,
+                dummies_per_day: 0,
+                expires_ms: 0,
+                ring: false,
+            }),
+            ..PushState::default()
+        };
+        assert_eq!(
+            PushState::decode(&s.encode().unwrap(), 0).unwrap().own,
+            None
+        );
+    }
+
+    /// Who had our endpoint is kept, so its withdrawal goes only to them; a
+    /// state saved before that, with an endpoint withdrawn, tells everyone.
+    #[test]
+    fn who_had_our_endpoint_is_kept() {
+        let mut s = PushState {
+            withdrawn: true,
+            ..PushState::default()
+        };
+        s.given.insert([1; 32]);
+        let back = PushState::decode(&s.encode().unwrap(), 0).unwrap();
+        assert_eq!(back.given, s.given);
+        assert!(!back.given_unknown);
+        // As an older version saved it: no key 7.
+        let reg = PushReg(None).encode().unwrap();
+        let old = cbor::to_vec(64, |e| {
+            e.map_len(4)?;
+            e.u8(0)?.u64(STATE_VERSION)?;
+            e.u8(1)?.bytes(&reg)?;
+            e.u8(2)?.bool(true)?;
+            e.u8(3)?.array_len(0)?;
+            Ok(())
+        })
+        .unwrap();
+        let back = PushState::decode(&old, 0).unwrap();
+        assert!(back.given_unknown && back.given.is_empty());
+        assert!(
+            PushState::decode(&back.encode().unwrap(), 0)
+                .unwrap()
+                .given_unknown
+        );
+    }
+
+    #[test]
+    fn the_admitted_host_is_never_reached_at_a_link_local_address() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for ok in ["127.0.0.1", "192.168.1.10", "10.0.0.2", "fd00::5", "::1"] {
+            assert!(admitted_ip(&ip(ok), false), "{ok}");
+        }
+        for bad in [
+            "169.254.169.254",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            assert!(!admitted_ip(&ip(bad), false), "{bad}");
+        }
+        // Plain HTTP: loopback only.
+        assert!(admitted_ip(&ip("127.0.0.1"), true));
+        assert!(admitted_ip(&ip("::1"), true));
+        assert!(admitted_ip(&ip("::ffff:127.0.0.1"), true));
+        for bad in ["192.168.1.10", "93.184.216.34", "fd00::5"] {
+            assert!(!admitted_ip(&ip(bad), true), "{bad}");
+        }
     }
 
     #[test]

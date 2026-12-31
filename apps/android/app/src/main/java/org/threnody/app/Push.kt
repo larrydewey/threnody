@@ -74,8 +74,11 @@ object Push {
         "have. Over time the push server can tell which wake-ups are for calls, because they aren't " +
         "blurred and a call follows. The mailbox that wakes the phone learns that someone is calling you, " +
         "and when; a household member who calls through their own connection to it also shows it who is " +
-        "calling. Calls can still wake this phone at most 20 times an hour, together with every other " +
-        "wake-up. Without this, a call to this phone while it sleeps fails."
+        "calling. Any contact of that mailbox can ask it to wake this phone for a call, not only your own " +
+        "contacts. Each contact that holds this phone's wake-up address (only your mailbox, if you chose one " +
+        "under \u201cWho can wake this phone\u201d) wakes it for calls at most 12 times an hour, and at most " +
+        "20 times an hour for everything together. Turning this off reaches each of them when it next " +
+        "connects. Without this, a call to this phone while it sleeps fails."
 
     /**
      * What mailbox hints reveal, said where they are turned on.
@@ -84,9 +87,11 @@ object Push {
         "they can't reach you and share no mailbox with you. They learn the mailbox's identity key and the " +
         "volunteer relay where it can be met, never its address. The mailbox learns no more than from any " +
         "message left without a sender: that someone you chose left something for you, when, and roughly " +
-        "how large. The key they get works only for messages to you, and only for a limited share of what " +
-        "the mailbox holds for you. Taking someone off the list ends every hint you handed out, and the " +
-        "contacts still chosen get a new one."
+        "how large. The key they get works only for messages to you and, if calls may wake this phone, to " +
+        "wake it for a call; and only for a limited share of what the mailbox holds for you. The mailbox " +
+        "stops taking it after 14 days at most. Taking someone off the list, blocking them or removing them " +
+        "ends every hint you handed out, as soon as this phone next reaches the mailbox, and the contacts " +
+        "still chosen get a new one."
 
     /** A wake-up sync is running: don't sleep under it. */
     @Volatile var waking = false
@@ -121,6 +126,11 @@ object Push {
      * Gives the endpoint only to [fps] (null or empty: every mutually
      * approved contact) and hands that to the node. Returns the node's
      * refusal, if any, with the choice left as it was.
+     *
+     * When the choice narrows ([WakeSetup.narrows]), contacts left out may
+     * still hold the old endpoint (those offline now hear of the change
+     * only when they next connect, and one could ignore it), so the phone
+     * registers a new one, which goes only to those chosen.
      */
     fun setMailboxes(ctx: Context, node: ThrenodyNode, fps: List<String>?): String? {
         val before = mailboxes(ctx)
@@ -130,6 +140,10 @@ object Push {
         }.apply()
         return try {
             node.setPushMailboxes(after)
+            if (WakeSetup.narrows(before, after) && enabled(ctx) && prefs(ctx).getString(URL, null) != null) {
+                Threnody.say("* push: a new endpoint, so contacts left out can't use the old one")
+                renew(ctx)
+            }
             // An endpoint refused before may be taken now.
             apply(ctx, node)
             null
@@ -247,13 +261,7 @@ object Push {
         val url = p.getString(URL, null)
         if (enabled(ctx) && url != null && System.currentTimeMillis() - p.getLong(SINCE, 0) > ROTATE_MS) {
             Threnody.say("* push: rotating the endpoint")
-            p.edit().remove(URL).remove(KEY).remove(AUTH).apply()
-            try {
-                UnifiedPush.unregister(ctx, INSTANCE)
-                UnifiedPush.register(ctx, INSTANCE, "Threnody wake-ups")
-            } catch (e: Exception) {
-                Threnody.say("! push rotate: ${e.message}")
-            }
+            renew(ctx)
         }
         val endpoint = if (enabled(ctx) && p.getString(URL, null) != null) {
             uniffi.threnody_ffi.PushEndpoint(
@@ -302,6 +310,20 @@ object Push {
         }
         // The node keeps it too; this keeps the two in step.
         node.setPushRing(ring(ctx))
+    }
+
+    /**
+     * Forgets the endpoint and registers again, so the distributor drops
+     * the old one and gives a new one ([onEndpoint] hands it to the node).
+     */
+    private fun renew(ctx: Context) {
+        prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).apply()
+        try {
+            UnifiedPush.unregister(ctx, INSTANCE)
+            UnifiedPush.register(ctx, INSTANCE, "Threnody wake-ups")
+        } catch (e: Exception) {
+            Threnody.say("! push rotate: ${e.message}")
+        }
     }
 
     private fun b64(s: String): ByteArray = Base64.decode(s, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)

@@ -1177,9 +1177,13 @@ class MainActivity : Activity() {
                 node?.let { n -> if (it) Tunnels.enable(ctx, n) else Tunnels.disable(ctx, n) }
             }
             toggle("Wake up with UnifiedPush", { Push.enabled(ctx) }, {
-                if (it) "A push distributor wakes Threnody; no permanent notification. No constant cover " +
-                    "traffic while it sleeps, so when you are messaging can show"
-                else "Threnody keeps a notification to stay running, with constant cover traffic"
+                when {
+                    it && Push.active(ctx) -> "A push distributor wakes Threnody; no permanent notification. No " +
+                        "constant cover traffic while it sleeps, so when you are messaging can show"
+                    it -> "On, but no wake-up address is in use yet, so Threnody stays connected, with its " +
+                        "notification and constant cover traffic"
+                    else -> "Threnody keeps a notification to stay running, with constant cover traffic"
+                }
             }) { togglePush() }
             link("Who can wake this phone", pushMailboxesSummary()) { pushMailboxes() }
             if (uniffi.threnody_ffi.callsBuiltIn()) {
@@ -1187,7 +1191,14 @@ class MainActivity : Activity() {
                     if (it) "While Threnody sleeps (with push on), a call wakes this phone at once. The push server " +
                         "can tell those wake-ups apart over time, and the mailbox that wakes it learns that someone is calling"
                     else "A call to this phone while it sleeps fails"
-                }) { on -> if (on) askRing() else Push.setRing(ctx, node, false) }
+                }) { on ->
+                    if (on) {
+                        askRing { refresh() }
+                    } else {
+                        Push.setRing(ctx, node, false)
+                        Toast.makeText(ctx, WakeSetup.RING_OFF, Toast.LENGTH_LONG).show()
+                    }
+                }
             }
             link("Where contacts leave messages", hintsSummary()) { mailboxHints() }
             if (!Push.active(ctx)) {
@@ -1578,13 +1589,14 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** Calls waking this phone: says first what that reveals. */
-    private fun askRing() {
+    /** Calls waking this phone: says first what that reveals; [after] redraws the switch. */
+    private fun askRing(after: () -> Unit) {
         SecureBuilder(this)
             .setTitle("Let calls wake this phone?")
             .setMessage(WakeSetup.ringText(household = Push.mailboxes(this) != null))
             .setPositiveButton("Turn on") { _, _ ->
                 Push.setRing(this, node, true)
+                after()
                 Toast.makeText(this, "Calls can wake this phone", Toast.LENGTH_LONG).show()
             }
             .setNegativeButton("Cancel", null)
@@ -1723,7 +1735,9 @@ class MainActivity : Activity() {
 
     private fun applyPushMailboxes(n: uniffi.threnody_ffi.ThrenodyNode, pick: List<String>?) {
         Threading.background {
+            val before = Push.mailboxes(this)
             val refused = Push.setMailboxes(this, n, pick)
+            val renewed = refused == null && Push.enabled(this) && WakeSetup.narrows(before, pick)
             runOnUiThread {
                 // Household builds: with the household's mailbox chosen,
                 // push is the default, offered here with what it gives up.
@@ -1737,12 +1751,7 @@ class MainActivity : Activity() {
                 if (refused == null) wakeSetup()
                 Toast.makeText(
                     this,
-                    when {
-                        refused != null -> "Not changed: $refused"
-                        pick == null -> "Every approved contact can wake this phone"
-                        else -> "Only the chosen mailboxes can wake this phone; other contacts' messages " +
-                            "wait until it next connects"
-                    },
+                    WakeSetup.mailboxesSaved(refused, chosen = pick != null, pushOn = Push.enabled(this), renewed = renewed),
                     Toast.LENGTH_LONG,
                 ).show()
             }

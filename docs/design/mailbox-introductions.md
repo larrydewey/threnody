@@ -5,7 +5,7 @@ Status: built (2026-12-31), as specified in [Appendix H](../appendix-h-offline.m
 ## As built
 
 - **Grant keys are random per recipient**, not derived from the mailbox's deposit key. The deposit key is replaced whenever any contact stops being mutually approved, which would have ended every grant of every recipient each time.
-- **The tag is the deposit tag's formula with the grant key in place of the deposit key**, `KDF("threnody v1 2026-11-17 onion deposit tag", gk ‖ df ‖ to)`, so the wire is unchanged: the mailbox checks each tagged deposit against both keys, always computing both. The epoch travels in the hint only, to order hints; the mailbox keeps one key per recipient and accepts only it.
+- **The tag is the deposit tag's formula with the grant key in place of the deposit key**, `KDF("threnody v1 2026-11-17 onion deposit tag", gk ‖ df ‖ to)`, so the wire is unchanged: the mailbox checks each tagged deposit against both keys, always computing both. That holds for deposits; a ring's tag uses the ring label instead (`KDF("threnody v1 2026-12-31 onion ring tag", key ‖ df ‖ to)`, Appendix R), so a deposit tag can't be used as a ring tag. The epoch travels in the hint only, to order hints. The mailbox keeps one key per recipient, made at most 14 days ago, and accepts it, and the key it replaced for its age (not on request) until that one is 14 days old.
 - **Op 5 asks with flags** (`{ 0: 5, 3: flags }`, 1 = replace the key) and is answered with the hint ready-made (`{ 0: 5, 2: MailboxHint }`), or with nothing while the mailbox has no meeting point. The recipient checks that the hint names that mailbox and passes it on unchanged.
 - **Granted deposits take at most half of the recipient's places** (50 messages, 8 MiB), as well as the budget of 50 a day, so a leaked key never fills the places kept for the mailbox's own contacts.
 - **How to reach the mailbox** is its meeting points only; an invite meeting key isn't offered. A mailbox keeps a meeting point with `run --meeting-point` and a subscribed directory.
@@ -61,7 +61,7 @@ Exactly what an anonymous deposit tells it today: that someone L chose left some
 
 ### Spam and revocation
 
-- **Bounded by M.** Granted deposits count against L's existing places (100 messages, 16 MiB, 14 days) and against M's per-carrier limits for anonymous links. M adds a per-recipient budget for granted deposits (say 50 a day), so a leaked grant fills at most that, never L's places from M's own contacts.
+- **Bounded by M.** Granted deposits count against at most half of L's existing places (50 of the 100 messages, 8 of the 16 MiB, 14 days; see *As built*) and against M's per-carrier limits for anonymous links. M adds a per-recipient budget for granted deposits (say 50 a day), so a leaked grant fills at most that, never L's places from M's own contacts.
 - **Revocable by L.** L asks M to bump its epoch (`{ 0: 5, 4: e + 1 }` with a "rotate" flag), which kills every outstanding grant for L at once, and resends new hints to the contacts still chosen. That's all-or-nothing per recipient, which is the price of M not being able to tell contacts apart.
 - **Contained.** A misbehaving C can't wake L more often than M's pacing allows (Appendix R: 20 an hour, shared with everything else), and L sees in each opened message who sent it (the sealed sender is inside), so L knows whom to drop.
 

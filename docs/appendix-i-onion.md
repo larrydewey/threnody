@@ -54,7 +54,7 @@ digest    = BLAKE3-keyed(d, le64(n) || plaintext with digest zeroed)[0..4]
 | 7 | DEPOSIT | `to` (32) ‖ `total_len` (u32 BE) ‖ deposit tag (16, only when the circuit reaches the mailbox over an anonymous link) ‖ sealed bytes; the rest follows in DATA (Appendix H, *Deposit keys*) |
 | 8 | DEPOSITED | `status` (1): 0 declined, 1 held, 2 delivered now (older nodes; now reported as held, see Appendix H) |
 | 9 | RING | `to` (32) ‖ ring tag (16, always): wake `to` at once for a call (Appendix R, *Rings*) |
-| 10 | RANG | `status` (1): 0 rang, 1 connected already (never sent: reported as rang), 2 budget spent, 3 no endpoint, 4 declined |
+| 10 | RANG | `status` (1): 0 rang (also for a device that was connected, and charged the same), 2 budget spent, 4 declined (also for no endpoint). 1 (connected already) and 3 (no endpoint) are never sent; older versions sent 3 |
 
 The end-to-end Threnody handshake and session (Appendices A and B) run over the byte stream carried in DATA cells, so the destination authenticates A in the usual way.
 
