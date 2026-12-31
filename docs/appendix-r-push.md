@@ -1,6 +1,6 @@
 # Appendix R: Waking a Sleeping Device with UnifiedPush (v1)
 
-Status: specified here. The protocol (`AppMessage::Push`, feature bit 16384), the endpoint store, the paced wake-ups and the wake-up sync are implemented in `threnody-core::push` and `threnody-net::push`, with FFI calls in `threnody-ffi`. The Android app has it as an opt-in setting. Not yet tested between two phones.
+Status: specified here. The protocol (`AppMessage::Push`, feature bit 16384), the endpoint store, the paced wake-ups and the wake-up sync are implemented in `threnody-core::push` and `threnody-net::push`, with FFI calls in `threnody-ffi`. The Android app has it as an opt-in setting. So do a household's own push server (an operator's allowlist) and endpoints that go only to chosen mailboxes (*A household's own push server* below). Not yet tested between two phones.
 
 ## The problem
 
@@ -42,8 +42,8 @@ PushReg = { ? 1 => tstr,                             ; endpoint URL (≤ 1024 by
 
 An empty map withdraws the endpoint. Keys 2 and 3 come together or not at all, and only with key 1.
 
-- **Who gets it.** A device sends its `Push` once per session, inside the ratchet, and only to a mutually approved peer whose `Hello` has bit 16384. That includes its own other devices, which are mailboxes too. When it turns push on or changes its endpoint, it sends the new one to every such peer connected at the time; the rest get it at their next session. After it turns push off, it sends the withdrawal (an empty `PushReg`) at the start of every session, so contacts that still have the endpoint learn to forget it.
-- **What the contact checks.** It accepts a `Push` only from a mutually approved peer. The URL must be `https://` with no user info, to a public host: the contact sends the wake-up from its own machine, so an address on loopback, a private or shared (CGNAT) network, link-local or other unrouted space, `localhost`, a single-label name or a name with a trailing dot would point the contact at its own machine or network. The host is read as an HTTP client reads it (`https://2130706433/` is 127.0.0.1), and when the contact sends, it connects only to the public addresses a name resolves to. Anything else is dropped, and a device can't set such an endpoint. Endpoints that older versions took are dropped when the node starts. (Loopback is taken only by nodes that tests set up so, all on one machine.)
+- **Who gets it.** A device sends its `Push` once per session, inside the ratchet, and only to a mutually approved peer whose `Hello` has bit 16384. That includes its own other devices, which are mailboxes too. When it turns push on or changes its endpoint, it sends the new one to every such peer connected at the time; the rest get it at their next session. After it turns push off, it sends the withdrawal (an empty `PushReg`) at the start of every session, so contacts that still have the endpoint learn to forget it. A device can also give it only to mailboxes it chooses (*Only to chosen mailboxes* below); the others then get the withdrawal instead, if they might have had it.
+- **What the contact checks.** It accepts a `Push` only from a mutually approved peer. The URL must be `https://` with no user info, to a public host: the contact sends the wake-up from its own machine, so an address on loopback, a private or shared (CGNAT) network, link-local or other unrouted space, `localhost`, a single-label name or a name with a trailing dot would point the contact at its own machine or network. The host is read as an HTTP client reads it (`https://2130706433/` is 127.0.0.1), and when the contact sends, it connects only to the public addresses a name resolves to. Anything else is dropped, and a device can't set such an endpoint (except for chosen mailboxes, below). Endpoints that older versions took are dropped when the node starts. (Loopback is taken only by nodes that tests set up so, all on one machine.) The one exception is a push server the node's operator names in an allowlist (*A household's own push server* below); only the operator sets that list, never a contact, and every other private address stays refused.
 - **How long it is kept.** Until `expires_ms`, capped at 30 days from receipt. The device sets 30 days from sending, and since it resends at every session, the endpoint stays fresh while the two talk. A contact also forgets it the moment approval stops being mutual, and when the push server answers 404 or 410 (the endpoint was unregistered).
 - **Storage.** In the node's encrypted state, keyed by the device's identity key, like mailbox contents.
 - **Anonymous identities never take part.** A persona node refuses to set an endpoint and ignores `Push` from its contacts. They do share the process, though: on Android, with push on, the app sleeps (every identity's node shut down) when nothing needs it, and wakes when the main identity is woken, so anonymous identities are offline and online with the main identity, and a call on one keeps them all awake until it ends. One distributor serving both the main identity and a persona would tie them together: the push server sees one phone with two endpoints, each woken by the other's contacts. A persona's messages arrive whenever the main identity's node wakes (the app opens every identity's node when it starts) or when the app is opened.
@@ -55,6 +55,50 @@ An empty map withdraws the endpoint. Keys 2 and 3 come together or not at all, a
 The endpoint is an identifier: every contact that has it can ask the push server about it, or recognise it. The Android app gets a new one (unregisters and registers again) every 30 days, and whenever the setting is turned off and on. Contacts get the new one at their next session, and the old one stops working at once (the push server answers 404 or 410 and contacts forget it).
 
 Contacts could compare endpoints to learn that they share a contact, but they already know that: the endpoint goes only to contacts that have the device's identity key anyway.
+
+## A household's own push server
+
+A household that runs its own always-on mailbox at home (a relay node, [`relay-node.md`](relay-node.md)) can run its own push server next to it, with no public entrance: only the mailbox and other helpers at home ever post to it, and each phone keeps its one push connection to it through the household's own gateway. The phones' endpoints then name a host that isn't public (`http://127.0.0.1:8471/wp/<token>`, as the mailbox on the same machine reaches it), which every contact refuses, as it should. Two settings make this work without weakening that rule for anyone else.
+
+### The operator's allowlist
+
+A node's operator can name push servers it may wake devices at although they aren't public: `threnody run --push-allow <URL prefix>` (repeatable), `Node::set_push_allowlist` in the library.
+
+- **An entry** is a URL prefix with a scheme, a host, a port (the scheme's default if left out) and a path, such as `http://127.0.0.1:8471/wp/` or `https://push.home.arpa/`. It has no user info, query, fragment or wildcard, and plain `http://` only for a loopback host, so wake-ups never cross a network unencrypted. Unspecified, multicast and broadcast addresses are refused.
+- **What it admits.** An endpoint whose scheme, host and port are an entry's and whose path lies under the entry's path, segment by segment. Under a path narrower than `/`, an endpoint with an encoded slash, backslash or dot (`%2f`, `%5c`, `%2e`) is refused, since some servers decode them into a path outside the prefix. The origin is the boundary that matters; a path prefix only narrows what a well-behaved server serves.
+- **Connecting.** For an admitted endpoint, the node connects to whatever addresses the entry's host resolves to. For every other endpoint it still connects only to public addresses, so a name off the list that resolves into the home network is refused as before. Redirects are never followed.
+- **Kept and replaced.** The list is kept with the push state, so the endpoints it admitted survive a restart. `run` replaces it with the flags it was given every time it starts, so leaving the flag out clears it, and an endpoint the new list doesn't admit is dropped at once.
+- **TLS.** An `https://` entry needs a certificate the node's built-in roots (Mozilla's) trust. A push server on the mailbox's own machine is best reached over loopback with plain `http://`.
+
+The rule it relaxes exists so that a contact can't aim a node's wake-up requests at the node's own machine or network. The list keeps that: a contact can make the node post only to the service its operator named, with the fixed-size body and headers of every wake-up. It can't reach another port, host or (under a path prefix) path.
+
+### Only to chosen mailboxes
+
+A device can give its endpoint only to mailboxes it chooses instead of to every mutually approved contact: `Node::set_push_recipients`, *Who can wake this phone* in the Android app.
+
+- **Who gets it.** Only the chosen mailboxes that are mutually approved and have bit 16384, in the same `Push` message as above. When the choice changes, those connected at the time hear at once: the newly chosen get the endpoint, and the newly left out its withdrawal. A contact that might have had the endpoint (the device gave it to every contact before, or chose it earlier) gets the withdrawal at the start of each session, as after turning push off. Nothing on the wire changes.
+- **Any host, for chosen mailboxes.** In this mode a device may set an endpoint whose host isn't public: the chosen mailboxes check it against their own operators' allowlists, and nobody else gets it. Going back to every contact is refused while the endpoint isn't `https://` to a public host.
+- **Web Push keys required.** In this mode the endpoint must come with Web Push keys (keys 2 and 3), so every wake-up is an RFC 8291 encrypted body. A household's push server refuses a plain body with 400, which a mailbox reads as the endpoint being gone, so a keyless endpoint would fail without anyone noticing. Choosing mailboxes while the endpoint has no keys is refused too.
+- **What contacts left out can do.** They can't wake the device. What they hold for it waits for its next session: one they share a mailbox with deposits there, and that mailbox wakes the device; otherwise the message waits until the device next connects (its owner opens the app, or it wakes for another reason and connects to everyone).
+- **Kept** with the push state, like the endpoint.
+
+### The household flow
+
+Everyone in the household approves the mailbox, and the mailbox approves everyone (as in `relay-node.md`, step 4), so it may take direct deposits between any two of them (Appendix H: a mailbox takes a direct deposit only from and for contacts it is mutually approved with). The members approve each other too. Then:
+
+1. The mailbox runs with `--push-allow` naming the push server at home.
+2. Each phone chooses the mailbox under *Who can wake this phone*, then turns push on with the household's push distributor. Its endpoint, with its Web Push keys, goes to the mailbox and to nobody else. Household builds of the Android app (`-Pthrenody.householdPush=true`) make push the default at this point: choosing the mailbox offers push at once, with the statement of the cover traffic it gives up, and staying connected one tap away. Other builds keep the always-on connection as their default.
+3. A member writes to a sleeping phone. With no session to it, the text is sealed and deposited with the mailbox (directly, when no onion circuit reaches it, which in a small household is usual). If the writer's session with the mailbox wasn't up yet, the text waits and goes to the mailbox once that session comes up (Appendix H, *Depositing*).
+4. The mailbox holds it and wakes the phone through the push server at home: jittered and paced as any wake-up. The phone wakes, connects, takes the message and sleeps again.
+
+What changes, compared with endpoints for every contact:
+
+| Who | Learns |
+|---|---|
+| The push server (the household's own) | Wake-ups from the mailbox only, over loopback: never a contact's IP address. |
+| The mailbox (the household's own) | As before: who in the household writes to whom when a deposit is direct, when, and roughly how large. |
+| Contacts outside the household | Nothing about the push server: they never get the endpoint. They can't wake the phone, so their messages wait, as above. |
+| A network observer near the phone | As before: wake-ups and the sessions after them, instead of constant cover traffic. |
 
 ## The wake-up
 
@@ -127,7 +171,8 @@ The project rule holds: the always-on connection, with cover traffic, stays the 
 
 ## Android
 
-- The setting *Wake up with UnifiedPush* under Settings → Connections is off by default. Turning it on explains the trade above, then asks the UnifiedPush connector library (`org.unifiedpush.android:connector`) for the user's default distributor. With none installed, it says so and stays off.
+- The setting *Wake up with UnifiedPush* under Settings → Connections is off by default. Turning it on explains the trade above, starting with the plain statement that push mode gives up the constant cover traffic that hides when the user is messaging, then asks the UnifiedPush connector library (`org.unifiedpush.android:connector`) for the user's default distributor. With none installed, it says so and stays off. While it is on, the setting's description says so too.
+- *Who can wake this phone*, shown while push is on, gives the endpoint to every mutually approved contact (the default) or only to the mailboxes chosen there (*Only to chosen mailboxes* above). A choice the node refuses (going back to every contact with a private endpoint) is left as it was, with a note saying why.
 - With an endpoint, the app stops its foreground service a minute after it goes to the background (not during a call), then shuts its nodes down and ends its process. Nothing runs until the next wake-up or until the user opens the app.
 - On a wake-up, the connector's `PushService` starts the foreground service in wake mode (a brief "Checking for messages" notification). That brings the nodes up, runs `wake_sync`, and sleeps again if the app is still in the background.
 - Turning the setting off unregisters the endpoint, withdraws it from contacts, and brings back the always-on service.
@@ -143,3 +188,5 @@ Nothing changes. Desktop and server nodes run all the time and are the contacts 
 - **One endpoint per contact.** UnifiedPush allows several registrations per app. Giving each contact its own would let the device tell which contact woke it, and revoke one without rotating for all. But the push server would see more endpoints on one phone, which is no worse, and the app would have more registrations to manage.
 - **iOS.** Apple's push service has no open equivalent. An iOS app would need APNs and its own relay.
 - **Field tests** between two phones, and with push servers other than ntfy.
+- **One endpoint per kind of waker.** A household push server with a narrow ingest that internet senders reach through the household's gateway could take wake-ups from contacts outside the household too. A device would then hand its mailbox the loopback endpoint and other contacts a public one for the same registration. Today a device has one endpoint, for every contact or for chosen mailboxes.
+- **Telling contacts outside the household where to leave messages**, without the mailbox learning more or opening it to spam, and **prompt wake-ups for calls** through one's own mailbox: design notes in [`design/mailbox-introductions.md`](design/mailbox-introductions.md) and [`design/call-wakeups.md`](design/call-wakeups.md).

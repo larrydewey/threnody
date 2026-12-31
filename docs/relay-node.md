@@ -150,6 +150,24 @@ On each phone, open Settings › Connections › **Always-on relay** and choose 
 
 The setting's title says whether the relay is connected right now. On the server, `tctl /peers` lists every device that is.
 
+## A household mailbox with a push server at home
+
+A household can run this node at home instead of on a rented server, as its mailbox, next to a push server of its own that only helpers at home can post to. Phones then sleep and are woken by the mailbox through that push server ([Appendix R](appendix-r-push.md), *A household's own push server*). Nothing changes for anyone else: the defaults stay as they are, and contacts outside the household still refuse a private push address.
+
+1. **Run the push server on the mailbox's machine, its helper ingest on loopback only** (Nyrralis's push server: `127.0.0.1:8471`, endpoints `/wp/<token>`). Phones reach it through the household's own gateway, never through an open port. The endpoint each phone hands out must be the address the mailbox uses, `http://127.0.0.1:8471/wp/<token>`, with the phone's Web Push keys: the push server refuses unencrypted wake-ups.
+2. **Let the mailbox wake devices there.** Add `--push-allow http://127.0.0.1:8471/wp/` to `ExecStart` in step 3. That is the only private push server the node then takes endpoints on: one on another port, host or path is still refused, and so is a name outside the list that resolves into the home network. Leaving the flag out clears the list at the next start. Plain `http://` is taken only on loopback; a push server elsewhere on the home network needs `https://` with a certificate from a public authority.
+3. **Everyone approves the mailbox, and the mailbox approves everyone** (step 4), and the members approve each other. A mailbox takes a direct deposit only when it is mutually approved with both the writer and the recipient, which a household where everyone approves the mailbox always is.
+4. **On each phone**, choose the mailbox under Settings › Connections › **Who can wake this phone**, then turn on **Wake up with UnifiedPush** with the household's push distributor (household builds offer it at once). The phone's push address goes to the mailbox only. Until the mailbox is chosen, or if the distributor gave no Web Push keys, the phone refuses to hand the address out, says why under *Who can wake this phone*, and stays connected.
+
+What each part then sees:
+
+- **The push server** sees wake-ups from the mailbox only, over loopback: never a contact's address.
+- **The mailbox** sees, as before, who in the household writes to whom when a deposit is direct, which is usual in a small household (an onion circuit to the mailbox needs two other live contacts), when, and roughly how large. It can't read anything.
+- **Contacts outside the household** never get the push address, so they can't wake the phones. What they write waits in a mailbox they share with the recipient, or until the phone next connects.
+- **Push mode gives up the constant cover traffic** that hides when someone is messaging. The app says so where push is turned on.
+
+**The one open port.** Phones away from home reach the mailbox on TCP and UDP port 7450, which has to be forwarded to it. It is the household's one deliberate exception to "no public entrance", besides the gateway itself: it answers a Threnody handshake from anyone (which tells them the mailbox's identity key, Appendix A), and with `--policy approved` gives a session only to approved contacts. The node also asks the router to forward the port by itself (UPnP, PCP, NAT-PMP; Appendix N, section 0) unless `--no-rendezvous` is set; at home, set up the forward yourself and decide on that flag knowingly. Ways to avoid the port altogether are in [`design/mailbox-port.md`](design/mailbox-port.md).
+
 ## Updating
 
 Replace `/usr/local/bin/threnody` with the new release's binary and run `sudo systemctl restart threnody`. Phones reconnect within seconds.
