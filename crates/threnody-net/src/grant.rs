@@ -213,6 +213,10 @@ pub(crate) struct GrantState {
     withdrawn: bool,
     /// Contacts we sent a hint to and haven't since told to forget it.
     told: BTreeSet<[u8; 32]>,
+    /// A state saved before `told` was kept, with hints on: we don't know
+    /// who got one, so forgetting any contact the audience covers ends the
+    /// key (N-3). Cleared when the key is next replaced on request.
+    told_unknown: bool,
     /// As a contact: the hints others gave us.
     held: HashMap<[u8; 32], MailboxHint>,
     /// As a caller: rings waiting for their answers, by ref. In memory.
@@ -245,7 +249,8 @@ impl GrantState {
             + held.iter().map(|(_, b)| b.len() + 40).sum::<usize>();
         cbor::to_vec(size, |e| {
             e.map_len(
-                9 + usize::from(self.mailbox.is_some())
+                9 + usize::from(self.told_unknown)
+                    + usize::from(self.mailbox.is_some())
                     + usize::from(matches!(self.audience, Audience::Chosen(_)))
                     + usize::from(grant.is_some()),
             )?;
@@ -302,6 +307,9 @@ impl GrantState {
                     e.u64(*t)?;
                 }
             }
+            if self.told_unknown {
+                e.u8(12)?.bool(true)?;
+            }
             Ok(())
         })
     }
@@ -309,7 +317,7 @@ impl GrantState {
     pub(crate) fn decode(b: &[u8], now: u64) -> threnody_core::Result<Self> {
         let mut me = Self::default();
         let mut dec = Decoder::new(b);
-        let (mut ver, mut kind, mut chosen) = (None, 0u8, Vec::new());
+        let (mut ver, mut kind, mut chosen, mut has_told) = (None, 0u8, Vec::new(), false);
         read_map(&mut dec, |k, d| {
             match k {
                 0 => ver = Some(d.u64()?),
@@ -371,6 +379,7 @@ impl GrantState {
                     }
                 }
                 9 => {
+                    has_told = true;
                     for _ in 0..d.array_len()? {
                         me.told.insert(fixed_bytes::<32>(d)?);
                     }
@@ -406,6 +415,7 @@ impl GrantState {
                         }
                     }
                 }
+                12 => me.told_unknown = d.bool()?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -421,6 +431,11 @@ impl GrantState {
             2 => Audience::Everyone,
             _ => Audience::Nobody,
         };
+        // Saved before `told` was kept: hints may have gone to anyone the
+        // audience covers.
+        if !has_told && me.mailbox.is_some() && me.audience != Audience::Nobody {
+            me.told_unknown = true;
+        }
         Ok(me)
     }
 }
@@ -434,6 +449,37 @@ impl GrantState {
             self.stale.insert(m, g.key);
         }
         self.rotate_at.insert(m);
+        // Every hint handed out so far ends with the key.
+        self.told_unknown = false;
+    }
+}
+
+/// Whether `m` tells a contact to forget our endpoint or our hint: such a
+/// message must reach it, so it is tracked (acknowledged, and sent again
+/// at each session until it is), wherever it is sent (N-2).
+pub(crate) fn is_withdrawal(m: &AppMessage) -> bool {
+    match m {
+        AppMessage::Push(b) => {
+            matches!(
+                threnody_core::push::PushReg::decode(b),
+                Ok(threnody_core::push::PushReg(None))
+            )
+        }
+        AppMessage::Mailbox(b) => {
+            matches!(MailboxMsg::decode(b), Ok(MailboxMsg::Hint { hint: None }))
+        }
+        _ => false,
+    }
+}
+
+/// `m` for `peer`'s session setup: tracked if it is a withdrawal
+/// ([`is_withdrawal`]), else as it is.
+pub(crate) fn track_withdrawal(node: &Node, peer: &PublicIdentity, m: AppMessage) -> AppMessage {
+    if is_withdrawal(&m) {
+        node.shared
+            .delivery(|d| d.track(peer, m, crate::delivery::Tag::NONE))
+    } else {
+        m
     }
 }
 
@@ -487,7 +533,8 @@ impl Node {
             // Every hint goes through `hint_message_for`, which records
             // who got one, so a contact never sent one (a declined request,
             // say) costs every other holder nothing.
-            let told = s.told.remove(k);
+            let unknown = s.told_unknown && s.audience.gets(peer);
+            let told = s.told.remove(k) | unknown;
             let ask = match s.mailbox {
                 Some(m) if told && m != *k => {
                     s.rotate(m);
@@ -669,9 +716,13 @@ impl Node {
     fn grant_answer(&self, to: &PublicIdentity) -> Option<AppMessage> {
         let given = self.grants().given.get(to.as_bytes()).cloned()?;
         let meetings = self.own_meetings();
+        let now = now_ms();
         // The hint runs out when the key does.
         let expires_ms = given.since_ms.saturating_add(MAX_HINT_MS);
-        let hint = (!meetings.is_empty() && expires_ms > now_ms())
+        // Whether a key the contact had before still works (N-1): it is
+        // waiting for a replacement on request only once this is false.
+        let older = Some(given.live(now)[1].is_some());
+        let hint = (!meetings.is_empty() && expires_ms > now)
             .then(|| MailboxHint {
                 mailbox: *self.identity().as_bytes(),
                 meetings,
@@ -680,7 +731,7 @@ impl Node {
                 expires_ms,
             })
             .and_then(|h| h.encode().ok());
-        MailboxMsg::Grant { hint }
+        MailboxMsg::Grant { hint, older }
             .encode()
             .ok()
             .map(AppMessage::Mailbox)
@@ -735,7 +786,7 @@ impl Node {
     // ----- As a recipient -----
 
     /// Tells chosen contacts where to leave messages for us when they
-    /// can't reach us and share no mailbox with us: at `mailbox`, a
+    /// can't reach us or any mailbox they share with us: at `mailbox`, a
     /// mutually approved contact that holds messages for us (a household's
     /// mailbox at home), which reaches it at its meeting point (Appendix
     /// H, *Mailbox hints*). `audience` says who: nobody (the default),
@@ -884,6 +935,16 @@ impl Node {
         ask.into_iter().chain(self.hint_message_for(peer)).collect()
     }
 
+    /// [`Node::mailbox_extras_for`], for a session's setup: a withdrawal
+    /// is tracked, so it goes again at each session until the contact
+    /// acknowledges it (N-2).
+    pub(crate) fn mailbox_setup_for(&self, peer: &PublicIdentity) -> Vec<AppMessage> {
+        self.mailbox_extras_for(peer)
+            .into_iter()
+            .map(|m| track_withdrawal(self, peer, m))
+            .collect()
+    }
+
     /// Our hint for `peer`, its withdrawal if we sent `peer` one and it no
     /// longer gets it, or nothing. Never for the mailbox itself, and no
     /// withdrawal to a contact that never had a hint: that would tell it we
@@ -917,7 +978,9 @@ impl Node {
     }
 
     /// Our hint mailbox's grant (or none, while it has no meeting point).
-    pub(crate) fn on_grant(&self, from: PublicIdentity, hint: Option<&[u8]>) {
+    /// `older`: whether the mailbox says a key it gave us before still
+    /// works (`None` from a mailbox too old to say).
+    pub(crate) fn on_grant(&self, from: PublicIdentity, hint: Option<&[u8]>, older: Option<bool>) {
         let hint = hint.and_then(|b| MailboxHint::decode(b).ok());
         let changed = {
             let mut s = self.grants();
@@ -925,11 +988,15 @@ impl Node {
             let hint = hint.filter(|h| h.mailbox == k);
             // A replacement we asked for has happened only once the box
             // answers with a key other than the one to end: an answer that
-            // crossed our ask still carries it, and is not used.
+            // crossed our ask still carries it, and is not used. A box that
+            // says an older key still works renewed the key for its age,
+            // keeping the old one (N-1): our ask is still to come, or was
+            // lost, so we keep asking. Only an old box, which can't say,
+            // is taken at its new key.
             let mut rotated = false;
             if s.rotate_at.contains(&k) {
                 match &hint {
-                    Some(h) if s.stale.get(&k) != Some(&h.key) => {
+                    Some(h) if s.stale.get(&k) != Some(&h.key) && older != Some(true) => {
                         s.rotate_at.remove(&k);
                         s.stale.remove(&k);
                         rotated = true;
@@ -1348,25 +1415,135 @@ mod tests {
         let m = mutual(&l);
         l.set_mailbox_hints(Some(m), HintAudience::Everyone)
             .unwrap();
-        l.on_grant(m, Some(&grant_from(&m, 1)));
+        l.on_grant(m, Some(&grant_from(&m, 1)), None);
         assert!(l.mailbox_hints().ready);
         l.revoke_mailbox_hints();
         assert!(l.grants().rotate_at.contains(m.as_bytes()));
         // The old key again: still waiting, and no hint goes out.
-        l.on_grant(m, Some(&grant_from(&m, 1)));
+        l.on_grant(m, Some(&grant_from(&m, 1)), None);
         assert!(l.grants().rotate_at.contains(m.as_bytes()), "still asking");
         assert!(!l.mailbox_hints().ready, "the old key isn't handed out");
         // None (no meeting point) doesn't end it either.
-        l.on_grant(m, None);
+        l.on_grant(m, None, None);
         assert!(l.grants().rotate_at.contains(m.as_bytes()));
         // The wait survives a restart.
         let saved = GrantState::decode(&l.grants().encode().unwrap(), now_ms()).unwrap();
         assert_eq!(saved.stale.get(m.as_bytes()), Some(&[1; 32]));
         // A new key ends it.
-        l.on_grant(m, Some(&grant_from(&m, 2)));
+        l.on_grant(m, Some(&grant_from(&m, 2)), None);
         assert!(l.grants().rotate_at.is_empty());
         assert!(l.grants().stale.is_empty());
         assert!(l.mailbox_hints().ready);
+    }
+
+    /// The `older` flag in `grant`'s answer, as the mailbox sends it.
+    fn older_in(m: Option<AppMessage>) -> Option<bool> {
+        match m {
+            Some(AppMessage::Mailbox(b)) => match MailboxMsg::decode(&b).unwrap() {
+                MailboxMsg::Grant { older, .. } => older,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// N-1: a key renewed for its age leaves the old one working, and the
+    /// mailbox says so; a key replaced on request is the only one.
+    #[tokio::test]
+    async fn the_mailbox_says_whether_an_older_key_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = node(&dir, "m").await;
+        let l = mutual(&m);
+        m.on_grant_ask(l, false);
+        assert_eq!(older_in(m.grant_answer(&l)), Some(false), "the first key");
+        m.age_grant(l.as_bytes(), REFRESH_MS);
+        m.on_grant_ask(l, false);
+        assert_eq!(older_in(m.grant_answer(&l)), Some(true), "renewed for age");
+        m.on_grant_ask(l, true);
+        assert_eq!(
+            older_in(m.grant_answer(&l)),
+            Some(false),
+            "replaced on request"
+        );
+        // Once the key it replaced for age runs out, the new one is alone.
+        m.age_grant(l.as_bytes(), REFRESH_MS);
+        m.on_grant_ask(l, false);
+        assert_eq!(older_in(m.grant_answer(&l)), Some(true));
+        m.age_grant(l.as_bytes(), REFRESH_MS);
+        assert_eq!(older_in(m.grant_answer(&l)), Some(false));
+    }
+
+    /// N-1: while we wait for a replacement, an answer with a new key
+    /// that the mailbox renewed for its age (the old key still works)
+    /// doesn't end the wait: our ask hasn't been handled yet, or was lost.
+    #[tokio::test]
+    async fn an_age_renewal_does_not_end_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c) = (mutual(&l), mutual(&l));
+        l.set_mailbox_hints(Some(m), HintAudience::Everyone)
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)), Some(false));
+        assert!(l.hint_message_for(&c).is_some());
+        l.block_contact(&c);
+        assert!(l.grants().rotate_at.contains(m.as_bytes()));
+        // The mailbox renewed key 1 for its age before it read our ask.
+        l.on_grant(m, Some(&grant_from(&m, 2)), Some(true));
+        assert!(l.grants().rotate_at.contains(m.as_bytes()), "still asking");
+        assert!(!l.mailbox_hints().ready, "not handed out meanwhile");
+        // The ask survives a restart, so the next session asks again.
+        let saved = GrantState::decode(&l.grants().encode().unwrap(), now_ms()).unwrap();
+        assert!(saved.rotate_at.contains(m.as_bytes()));
+        // The replacement: the new key is the only one.
+        l.on_grant(m, Some(&grant_from(&m, 3)), Some(false));
+        assert!(l.grants().rotate_at.is_empty());
+        assert!(l.mailbox_hints().ready);
+    }
+
+    /// N-3: a state saved before `told` was kept, with hints on, doesn't
+    /// say who got one: forgetting any contact the audience covers ends the
+    /// key, until the key is next replaced.
+    #[tokio::test]
+    async fn hints_from_before_told_was_kept_still_end_on_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c, d, x) = (mutual(&l), mutual(&l), mutual(&l), mutual(&l));
+        // As the earlier build saved it: no key 9.
+        let old = |audience: u8| {
+            cbor::to_vec(200, |e| {
+                e.map_len(6)?.u8(0)?.u64(STATE_VERSION)?;
+                e.u8(1)?.array_len(0)?;
+                e.u8(2)?.bytes(m.as_bytes())?;
+                e.u8(3)?.u8(audience)?;
+                e.u8(6)?.array_len(0)?;
+                e.u8(7)?.bool(false)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let s = GrantState::decode(&old(2), now_ms()).unwrap();
+        assert!(s.told_unknown && s.told.is_empty());
+        // It survives a save, and hints off never set it.
+        let again = GrantState::decode(&s.encode().unwrap(), now_ms()).unwrap();
+        assert!(again.told_unknown);
+        assert!(!GrantState::decode(&old(0), now_ms()).unwrap().told_unknown);
+        *l.grants() = s;
+        l.on_grant(m, Some(&grant_from(&m, 1)), Some(false));
+        // C never connected since the upgrade: blocking it still ends the key.
+        l.block_contact(&c);
+        assert!(
+            l.grants().rotate_at.contains(m.as_bytes()),
+            "the mailbox is asked"
+        );
+        assert!(!l.grants().told_unknown, "every old hint ends with the key");
+        l.on_grant(m, Some(&grant_from(&m, 2)), Some(false));
+        assert!(l.grants().rotate_at.is_empty());
+        // From now on `told` says who has it: D got the new hint, X didn't.
+        assert!(l.hint_message_for(&d).is_some());
+        l.set_approval(&x, false).unwrap();
+        assert!(l.grants().rotate_at.is_empty(), "X never had the new key");
+        l.block_contact(&d);
+        assert!(l.grants().rotate_at.contains(m.as_bytes()));
     }
 
     /// L-4: a withdrawal goes only to contacts we gave a hint to.
@@ -1377,7 +1554,7 @@ mod tests {
         let (m, c, d) = (mutual(&l), mutual(&l), mutual(&l));
         l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c]))
             .unwrap();
-        l.on_grant(m, Some(&grant_from(&m, 1)));
+        l.on_grant(m, Some(&grant_from(&m, 1)), None);
         let hint_in = |msg: Option<AppMessage>| match msg {
             Some(AppMessage::Mailbox(b)) => match MailboxMsg::decode(&b).unwrap() {
                 MailboxMsg::Hint { hint } => Some(hint.is_some()),
@@ -1395,6 +1572,35 @@ mod tests {
         assert_eq!(hint_in(l.hint_message_for(&c)), None, "told once");
     }
 
+    /// N-2: a hint's withdrawal is kept until the contact acknowledges
+    /// it, so a session that drops before it goes doesn't lose it.
+    #[tokio::test]
+    async fn a_hint_withdrawal_goes_again_until_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c) = (mutual(&l), mutual(&l));
+        l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c]))
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)), Some(false));
+        // FEATURE_HINTS, as C's Hello would say.
+        crate::node::lock(&l.shared.peer_features).insert(c, FEATURE_HINTS);
+        let hint = l.mailbox_setup_for(&c);
+        assert!(
+            matches!(hint.as_slice(), [AppMessage::Mailbox(_)]),
+            "a hint goes plain"
+        );
+        l.set_mailbox_hints(Some(m), HintAudience::Nobody).unwrap();
+        let out = l.mailbox_setup_for(&c);
+        let [AppMessage::Tracked { id, inner }] = out.as_slice() else {
+            panic!("the withdrawal is tracked: {out:?}");
+        };
+        assert!(is_withdrawal(inner));
+        let again = l.shared.delivery(|d| d.resend(&c));
+        assert!(matches!(again.as_slice(), [AppMessage::Tracked { id: i, .. }] if i == id));
+        l.shared.delivery(|d| d.acked(&c, &[*id]));
+        assert!(l.shared.delivery(|d| d.resend(&c)).is_empty());
+    }
+
     /// H-1: blocking (or removing, or no longer approving) a contact that
     /// got our hint ends the key in it.
     #[tokio::test]
@@ -1404,7 +1610,7 @@ mod tests {
         let (m, c, d) = (mutual(&l), mutual(&l), mutual(&l));
         l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c, d]))
             .unwrap();
-        l.on_grant(m, Some(&grant_from(&m, 1)));
+        l.on_grant(m, Some(&grant_from(&m, 1)), None);
         assert!(l.hint_message_for(&c).is_some());
         l.block_contact(&c);
         let s = l.grants();
@@ -1414,7 +1620,7 @@ mod tests {
         assert!(!s.told.contains(c.as_bytes()));
         drop(s);
         // D gets the new key once it comes.
-        l.on_grant(m, Some(&grant_from(&m, 2)));
+        l.on_grant(m, Some(&grant_from(&m, 2)), None);
         assert!(l.grants().rotate_at.is_empty());
         assert!(l.hint_message_for(&d).is_some());
         // Forgetting a contact that never had one changes nothing.

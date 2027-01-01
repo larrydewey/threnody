@@ -90,9 +90,13 @@ pub(crate) enum MailboxMsg {
         rotate: bool,
     },
     /// Our grant for the asking contact, as the hint it passes on; `None`
-    /// while we have no meeting point to offer.
+    /// while we have no meeting point to offer. `older` (key 5) says
+    /// whether a key we gave that contact before still works: true after a
+    /// renewal for age, false once the key in `hint` is the only one (after
+    /// a replacement on request, say). Older mailboxes leave it out.
     Grant {
         hint: Option<Vec<u8>>,
+        older: Option<bool>,
     },
     /// Wake `to` at once for a call.
     Ring {
@@ -124,7 +128,7 @@ impl MailboxMsg {
     pub(crate) fn encode(&self) -> threnody_core::Result<Vec<u8>> {
         let size = match self {
             Self::Deposit { sealed, .. } | Self::Deliver { sealed } => sealed.len(),
-            Self::Grant { hint } | Self::Hint { hint } => hint.as_ref().map_or(0, Vec::len),
+            Self::Grant { hint, .. } | Self::Hint { hint } => hint.as_ref().map_or(0, Vec::len),
             Self::Receipt { .. }
             | Self::Key { .. }
             | Self::GrantAsk { .. }
@@ -159,13 +163,19 @@ impl MailboxMsg {
                     e.map_len(2)?.u8(0)?.u8(5)?;
                     e.u8(3)?.u8(u8::from(*rotate))?;
                 }
-                Self::Grant { hint } | Self::Hint { hint } => {
-                    let op = if matches!(self, Self::Grant { .. }) {
-                        5
-                    } else {
-                        8
-                    };
-                    e.map_len(1 + usize::from(hint.is_some()))?.u8(0)?.u8(op)?;
+                Self::Grant { hint, older } => {
+                    e.map_len(1 + usize::from(hint.is_some()) + usize::from(older.is_some()))?
+                        .u8(0)?
+                        .u8(5)?;
+                    if let Some(h) = hint {
+                        e.u8(2)?.bytes(h)?;
+                    }
+                    if let Some(o) = older {
+                        e.u8(5)?.bool(*o)?;
+                    }
+                }
+                Self::Hint { hint } => {
+                    e.map_len(1 + usize::from(hint.is_some()))?.u8(0)?.u8(8)?;
                     if let Some(h) = hint {
                         e.u8(2)?.bytes(h)?;
                     }
@@ -206,8 +216,8 @@ impl MailboxMsg {
 
     pub(crate) fn decode(b: &[u8]) -> threnody_core::Result<Self> {
         let mut dec = Decoder::new(b);
-        let (mut op, mut to, mut sealed, mut status, mut reference) =
-            (None, None, None, None, None);
+        let (mut op, mut to, mut sealed, mut status, mut reference, mut older) =
+            (None, None, None, None, None, None);
         read_map(&mut dec, |k, d| {
             match k {
                 0 => op = Some(d.u8()?),
@@ -215,6 +225,7 @@ impl MailboxMsg {
                 2 => sealed = Some(d.bytes()?.to_vec()),
                 3 => status = Some(d.u8()?),
                 4 => reference = Some(d.u64()?),
+                5 => older = Some(d.bool()?),
                 _ => return Ok(false),
             }
             Ok(true)
@@ -235,13 +246,17 @@ impl MailboxMsg {
                     .map_err(|_| threnody_core::Error::Malformed("deposit key"))?,
             },
             // Asked for, it carries flags (key 3) and nothing else;
-            // answered, the hint, or nothing while there is none.
+            // answered, the hint, or nothing while there is none, and
+            // whether an older key still works (key 5).
             5 => match status {
-                Some(f) if f > 1 || sealed.is_some() => {
+                Some(f) if f > 1 || sealed.is_some() || older.is_some() => {
                     return Err(threnody_core::Error::Malformed("grant flags"));
                 }
                 Some(f) => Self::GrantAsk { rotate: f == 1 },
-                None => Self::Grant { hint: sealed },
+                None => Self::Grant {
+                    hint: sealed,
+                    older,
+                },
             },
             6 => Self::Ring {
                 to: required(to, "recipient")?,
@@ -1284,7 +1299,7 @@ impl Node {
                 }
             }
             MailboxMsg::GrantAsk { rotate } => self.on_grant_ask(from, rotate),
-            MailboxMsg::Grant { hint } => self.on_grant(from, hint.as_deref()),
+            MailboxMsg::Grant { hint, older } => self.on_grant(from, hint.as_deref(), older),
             MailboxMsg::Ring { to, reference } => self.on_ring(from, to, reference),
             MailboxMsg::Rang {
                 to,
@@ -1660,8 +1675,16 @@ mod tests {
             MailboxMsg::GrantAsk { rotate: true },
             MailboxMsg::Grant {
                 hint: Some(vec![5; 40]),
+                older: None,
             },
-            MailboxMsg::Grant { hint: None },
+            MailboxMsg::Grant {
+                hint: Some(vec![5; 40]),
+                older: Some(true),
+            },
+            MailboxMsg::Grant {
+                hint: None,
+                older: None,
+            },
             MailboxMsg::Ring {
                 to: [3; 32],
                 reference: 9,
@@ -1735,9 +1758,21 @@ mod tests {
             },
             MailboxMsg::GrantAsk { rotate: false },
             MailboxMsg::GrantAsk { rotate: true },
-            MailboxMsg::Grant { hint: None },
+            MailboxMsg::Grant {
+                hint: None,
+                older: None,
+            },
             MailboxMsg::Grant {
                 hint: Some(vec![5, 6]),
+                older: None,
+            },
+            MailboxMsg::Grant {
+                hint: Some(vec![5, 6]),
+                older: Some(false),
+            },
+            MailboxMsg::Grant {
+                hint: Some(vec![5, 6]),
+                older: Some(true),
             },
             MailboxMsg::Ring {
                 to: [3; 32],

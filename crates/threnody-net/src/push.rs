@@ -73,10 +73,11 @@ const STATE_VERSION: u64 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pace {
     last_ms: Option<u64>,
-    window_start: u64,
-    in_window: u32,
-    /// Of `in_window`, rings ([`MAX_RINGS_PER_HOUR`]).
-    rings_in_window: u32,
+    /// The wake-ups counted over the last hour, a rolling hour, so no
+    /// hour ever holds more than [`MAX_PER_HOUR`] of them (N-4): when each
+    /// was counted, and whether it was a ring ([`MAX_RINGS_PER_HOUR`]).
+    /// At most [`MAX_PER_HOUR`] entries.
+    recent: Vec<(u64, bool)>,
     /// A wake-up is already on its way: later reasons share it.
     scheduled: bool,
     backoff_until: u64,
@@ -90,10 +91,10 @@ impl Pace {
             return None;
         }
         self.new_window(now);
-        if self.in_window >= MAX_PER_HOUR {
+        if self.in_window() >= MAX_PER_HOUR {
             return None;
         }
-        self.in_window += 1;
+        self.recent.push((now, false));
         self.scheduled = true;
         let earliest = self.last_ms.map_or(now, |l| now.max(l + MIN_GAP_MS));
         Some(earliest + jitter)
@@ -111,12 +112,20 @@ impl Pace {
         self.backoff_until = now + BACKOFF_MS;
     }
 
+    /// Forgets the wake-ups counted an hour or more before `now`.
     fn new_window(&mut self, now: u64) {
-        if now.saturating_sub(self.window_start) >= HOUR_MS {
-            self.window_start = now;
-            self.in_window = 0;
-            self.rings_in_window = 0;
-        }
+        self.recent
+            .retain(|&(t, _)| now.saturating_sub(t) < HOUR_MS);
+    }
+
+    /// Wake-ups counted in the last hour.
+    fn in_window(&self) -> u32 {
+        u32::try_from(self.recent.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Of those, rings.
+    fn rings_in_window(&self) -> u32 {
+        u32::try_from(self.recent.iter().filter(|&&(_, ring)| ring).count()).unwrap_or(u32::MAX)
     }
 
     /// Whether a ring may go at `now`: at once, without jitter or the gap
@@ -129,11 +138,10 @@ impl Pace {
             return false;
         }
         self.new_window(now);
-        if self.in_window >= MAX_PER_HOUR || self.rings_in_window >= MAX_RINGS_PER_HOUR {
+        if self.in_window() >= MAX_PER_HOUR || self.rings_in_window() >= MAX_RINGS_PER_HOUR {
             return false;
         }
-        self.in_window += 1;
-        self.rings_in_window += 1;
+        self.recent.push((now, true));
         true
     }
 
@@ -703,7 +711,7 @@ impl Node {
                 continue;
             }
             if let Some(m) = self.push_message_for(&sess.peer) {
-                let _ = self.send(&sess.peer, m);
+                let _ = self.send_push(&sess.peer, m);
             }
         }
         Ok(())
@@ -774,7 +782,7 @@ impl Node {
                 continue;
             }
             if let Some(m) = self.push_message_for(&sess.peer) {
-                let _ = self.send(&sess.peer, m);
+                let _ = self.send_push(&sess.peer, m);
             }
         }
         Ok(())
@@ -878,7 +886,7 @@ impl Node {
                 continue;
             }
             if let Some(m) = self.push_message_for(&sess.peer) {
-                let _ = self.send(&sess.peer, m);
+                let _ = self.send_push(&sess.peer, m);
             }
         }
     }
@@ -1003,6 +1011,25 @@ impl Node {
             self.persist_push(&s);
         }
         reg.encode().ok().map(AppMessage::Push)
+    }
+
+    /// [`Node::push_message_for`], for a session's setup: a withdrawal is
+    /// tracked, so it goes again at each session until the contact
+    /// acknowledges it (N-2), as a text does.
+    pub(crate) fn push_setup_for(&self, peer: &PublicIdentity) -> Option<AppMessage> {
+        self.push_message_for(peer)
+            .map(|m| crate::grant::track_withdrawal(self, peer, m))
+    }
+
+    /// Sends `m` from [`Node::push_message_for`] to `peer`, connected now:
+    /// a withdrawal tracked, so a session that drops before it goes
+    /// doesn't lose it (N-2).
+    fn send_push(&self, peer: &PublicIdentity, m: AppMessage) -> Result<()> {
+        if crate::grant::is_withdrawal(&m) {
+            self.send_tracked(peer, m)
+        } else {
+            self.send(peer, m)
+        }
     }
 
     /// A contact's registration or withdrawal.
@@ -1393,6 +1420,40 @@ mod tests {
         assert!(p.plan(1000 + HOUR_MS + 2 + BACKOFF_MS, 0).is_some());
     }
 
+    /// N-4: the caps hold over any hour, not per clock window: wake-ups
+    /// bunched at the end of one hour leave no room at the start of the
+    /// next.
+    #[test]
+    fn the_hourly_caps_hold_over_any_hour() {
+        let mut p = Pace::default();
+        assert!(p.plan(0, 0).is_some());
+        p.fired(0, true);
+        let mut t = 50 * 60_000;
+        for _ in 1..MAX_PER_HOUR {
+            assert!(p.plan(t, 0).is_some());
+            p.fired(t, true);
+            t += MIN_GAP_MS / 2;
+        }
+        // Just past the hour from the first: only that one has left it.
+        let mut allowed = 0;
+        let mut t = HOUR_MS + 1;
+        for _ in 0..MAX_PER_HOUR {
+            if p.plan(t, 0).is_some() {
+                allowed += 1;
+                p.fired(t, true);
+            }
+            t += MIN_GAP_MS;
+        }
+        assert_eq!(allowed, 1, "one hour holds at most MAX_PER_HOUR");
+        // Rings the same way.
+        let mut p = Pace::default();
+        for i in 0..MAX_RINGS_PER_HOUR {
+            assert!(p.ring(50 * 60_000 + u64::from(i)));
+        }
+        assert!(!p.ring(HOUR_MS + 1), "the rings' share is still spent");
+        assert!(p.ring(50 * 60_000 + HOUR_MS), "an hour after the first");
+    }
+
     #[test]
     fn rings_skip_jitter_and_gap_but_count_in_the_cap() {
         let mut p = Pace::default();
@@ -1521,6 +1582,42 @@ mod tests {
         assert_eq!(reg(node.push_message_for(&other)), None, "never had it");
         assert_eq!(reg(node.push_message_for(&dest)), Some(false));
         assert_eq!(reg(node.push_message_for(&dest)), None, "told once");
+    }
+
+    /// N-2: a withdrawal is kept until the contact acknowledges it, so a
+    /// session that drops before it goes doesn't lose it. A registration
+    /// isn't: it goes again at every session anyway.
+    #[tokio::test]
+    async fn a_withdrawal_goes_again_until_acknowledged() {
+        let (_dir, node, dest) = ringable();
+        node.set_push_target(Some(PushTarget {
+            url: "https://push.example/up/me".into(),
+            keys: None,
+            dummies_per_day: 0,
+            expires_ms: 0,
+            ring: false,
+        }))
+        .unwrap();
+        let given = node.push_setup_for(&dest).unwrap();
+        assert!(
+            matches!(given, AppMessage::Push(_)),
+            "a registration goes plain"
+        );
+        assert_eq!(node.shared.delivery(|d| d.unacked(&dest)), 0);
+        node.set_push_target(None).unwrap();
+        let Some(AppMessage::Tracked { id, inner }) = node.push_setup_for(&dest) else {
+            panic!("the withdrawal is tracked");
+        };
+        assert!(
+            matches!(*inner, AppMessage::Push(ref b) if PushReg::decode(b).unwrap().0.is_none())
+        );
+        // The session drops: the next one sends it again.
+        let again = node.shared.delivery(|d| d.resend(&dest));
+        assert!(matches!(again.as_slice(), [AppMessage::Tracked { id: i, .. }] if *i == id));
+        assert_eq!(node.push_setup_for(&dest), None, "not queued twice");
+        // Acknowledged: done.
+        node.shared.delivery(|d| d.acked(&dest, &[id]));
+        assert!(node.shared.delivery(|d| d.resend(&dest)).is_empty());
     }
 
     /// No endpoint, rings off, or not a contact: one answer, so a caller

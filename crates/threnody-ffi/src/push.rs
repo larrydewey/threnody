@@ -148,7 +148,7 @@ impl ThrenodyNode {
     }
 
     /// Tells contacts where to leave messages for this device when they
-    /// can't reach it and share no mailbox with it: at `mailbox` (a name or
+    /// can't reach it or any mailbox they share with it: at `mailbox` (a name or
     /// fingerprint of a mutually approved contact that holds messages for
     /// it, such as the household's mailbox at home). The mailbox gives a
     /// key good only for deposits and rings addressed to this device, and

@@ -2828,11 +2828,11 @@ where
                 && shared.mutual(&peer)
                 && node.supports(&peer, FEATURE_PUSH)
             {
-                pending.extend(node.push_message_for(&peer));
+                pending.extend(node.push_setup_for(&peer));
                 push_sent = true;
             }
             if !hints_sent && peer_acks.is_some() && shared.mutual(&peer) {
-                pending.extend(node.mailbox_extras_for(&peer));
+                pending.extend(node.mailbox_setup_for(&peer));
                 hints_sent = true;
             }
             // Offer a tunnel once per session, as soon as approval is mutual.
