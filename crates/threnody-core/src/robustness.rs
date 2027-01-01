@@ -531,7 +531,10 @@ fn call_parsers_survive_mutated_input() {
 /// service on the node's own machine or network.
 #[test]
 fn push_registrations_survive_mutated_input() {
-    use crate::push::{AllowedPush, PushReg, PushTarget, WebPushKeys, admitted, valid_url};
+    use crate::push::{
+        AllowedPush, PushAnswer, PushAnswerStatus, PushReg, PushTarget, WebPushKeys, admitted,
+        endpoint_id, valid_url,
+    };
 
     let mut rng = rand_chacha::ChaCha20Rng::from_seed([13; 32]);
     let allow = [AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap()];
@@ -557,7 +560,26 @@ fn push_registrations_survive_mutated_input() {
         .unwrap()
     })
     .collect();
+    // Holders' answers come from contacts too, in the same message.
+    let answers: Vec<Vec<u8>> = [PushAnswerStatus::Taken, PushAnswerStatus::Refused]
+        .into_iter()
+        .map(|status| {
+            PushAnswer {
+                status,
+                endpoint: endpoint_id("https://push.example.org/up/device"),
+            }
+            .encode()
+            .unwrap()
+        })
+        .collect();
     for _ in 0..ITERATIONS {
+        for b in regs.iter().chain(&answers) {
+            let bad = mutate(&mut rng, b);
+            let _ = PushReg::endpoint_id_of(&bad);
+            if let Ok(Some(a)) = PushAnswer::decode(&bad) {
+                assert_eq!(PushAnswer::decode(&a.encode().unwrap()).unwrap(), Some(a));
+            }
+        }
         for reg in &regs {
             let bad = mutate(&mut rng, reg);
             let _ = PushReg::decode(&bad);

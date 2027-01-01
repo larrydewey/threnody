@@ -467,6 +467,13 @@ pub enum Event {
     ReachNote {
         note: String,
     },
+    /// A holder of our push endpoint answered about it (Appendix R, *The
+    /// holder's answer*): it took it (`taken`), so it can wake us, or
+    /// refused it, so it can't. See [`Node::push_answers`].
+    PushAnswer {
+        peer: PublicIdentity,
+        taken: bool,
+    },
     /// Progress with relay directories or volunteering (Appendix P).
     VolunteerNote {
         note: String,

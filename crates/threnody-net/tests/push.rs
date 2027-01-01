@@ -549,3 +549,79 @@ async fn a_text_written_before_the_mailbox_connects_still_reaches_it() {
     }
     let _ = &mut m.rx;
 }
+
+/// The mailbox answers a registration (Appendix R, *The holder's answer*):
+/// refused while its operator's allowlist doesn't name the push server,
+/// taken once it does, and refused again, at once, when the list drops it.
+/// The phone keeps only answers about the endpoint it has now.
+#[tokio::test]
+async fn the_mailbox_says_whether_it_took_the_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, mut m) = (spawn(&dir, "b").await, spawn(&dir, "m").await);
+    for n in [&b, &m] {
+        n.node.allow_loopback_push(false);
+    }
+    link(&mut b, &mut m).await;
+    let mid = m.node.identity();
+    b.node.set_push_recipients(Some(vec![mid])).unwrap();
+    assert!(b.node.push_answers().is_empty(), "nothing set yet");
+
+    // No allowlist at M: refused, and B hears so.
+    b.node
+        .set_push_target(Some(keyed("http://127.0.0.1:2586/up/b1")))
+        .unwrap();
+    let answered = |e: &Event, want: bool| matches!(e, Event::PushAnswer { peer, taken } if *peer == mid && *taken == want);
+    next(&mut b.rx, |e| answered(e, false)).await;
+    assert_eq!(b.node.push_answers(), vec![(mid, false)]);
+    assert_eq!(m.node.push_targets(), 0);
+
+    // The operator names the push server; B's next endpoint is taken.
+    m.node.set_push_allowlist(vec![
+        AllowedPush::parse("http://127.0.0.1:2586/up/").unwrap(),
+    ]);
+    b.node
+        .set_push_target(Some(keyed("http://127.0.0.1:2586/up/b2")))
+        .unwrap();
+    // Until the answer comes, the new endpoint is not confirmed: the
+    // refusal of the old one no longer counts.
+    assert!(b.node.push_answers().is_empty());
+    next(&mut b.rx, |e| answered(e, true)).await;
+    assert_eq!(b.node.push_answers(), vec![(mid, true)]);
+    assert_eq!(m.node.push_targets(), 1);
+
+    // Taken off the list: M drops the endpoint and tells B at once.
+    m.node.set_push_allowlist(Vec::new());
+    next(&mut b.rx, |e| answered(e, false)).await;
+    assert_eq!(b.node.push_answers(), vec![(mid, false)]);
+}
+
+/// A device that doesn't read answers (an older version, here one that
+/// withholds the bit) gets none: it would read one as the holder
+/// withdrawing its own endpoint.
+#[tokio::test]
+async fn a_device_without_the_bit_gets_no_answer() {
+    use threnody_core::message::FEATURE_PUSH_ANSWER;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, mut m) = (spawn(&dir, "b").await, spawn(&dir, "m").await);
+    b.node.withhold_features(FEATURE_PUSH_ANSWER);
+    link(&mut b, &mut m).await;
+    // Each holds the other's endpoint.
+    m.node
+        .set_push_target(Some(target("http://127.0.0.1:9/up/m")))
+        .unwrap();
+    wait_for(10, || b.node.push_targets() == 1).await;
+    b.node
+        .set_push_target(Some(target("http://127.0.0.1:9/up/b")))
+        .unwrap();
+    wait_for(10, || m.node.push_targets() == 1).await;
+    // M sent no answer: B still holds M's endpoint, and heard nothing.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.node.push_targets(), 1);
+    assert!(b.node.push_answers().is_empty());
+    while let Ok(e) = b.rx.try_recv() {
+        assert!(!matches!(e, Event::PushAnswer { .. }), "{e:?}");
+    }
+    // M, which reads answers, still gets B's.
+    wait_for(10, || m.node.push_answers().len() == 1).await;
+    assert_eq!(m.node.push_answers(), vec![(b.node.identity(), true)]);
+}

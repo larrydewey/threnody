@@ -44,7 +44,8 @@ Hello    = { 0 => 0, ? 5 => uint }                         ; feature bits (1 ack
                                                            ; 131072 receipts, 262144 device sync,
                                                            ; 524288 large files: only nodes with a large-file store, Appendix U,
                                                            ; 1048576 cards, Appendix V, 2097152 themes, Appendix W,
-                                                           ; 8388608 ring, Appendix R, 16777216 hints, Appendix H); absent = 0
+                                                           ; 8388608 ring, Appendix R, 16777216 hints, Appendix H,
+                                                           ; 33554432 push answer, Appendix R); absent = 0
 Text     = { 0 => 1, 1 => uint, 2 => tstr, ? 4 => uint, ? 5 => uint,   ; sent_ms, body, disappear after (s), sender's message id,
              ? 6 => uint,                                              ; flags (8 forwarded, 16 timer off)
              ? 10 => uint, ? 11 => bstr .size 32, ? 12 => tstr,    ; quoted message id, its sender's device, its text (≤ 200 chars)
@@ -82,7 +83,8 @@ Media      = { 0 => 26, 2 => bstr }                        ; one sealed call med
 Pin        = { 0 => 27, 3 => bstr, 5 => uint, ? 6 => uint }  ; conversation id, message id, flags (1 = unpin)
 List       = { 0 => 28, 2 => bstr }                        ; a shared list's state, see *Lists*
 Tunnel     = { 0 => 29, 2 => bstr }                        ; one WireGuard packet, Appendix D
-Push       = { 0 => 30, 2 => bstr .cbor PushReg }         ; wake-up endpoint or its withdrawal, mutual contacts only, Appendix R
+Push       = { 0 => 30, 2 => bstr .cbor (PushReg / PushAnswer) }  ; wake-up endpoint or its withdrawal, or a holder's
+                                                           ; answer to one; mutual contacts only, Appendix R
 Receipt    = { 0 => 31, 2 => bstr .cbor ReceiptMsg }      ; delivery and read receipts, live or sealed, Appendix H
 Offer      = { 0 => 32, 2 => bstr .cbor FileOffer }       ; a file offered rather than sent inline, Appendix U
 Transfer   = { 0 => 33, 2 => bstr .cbor TransferMsg }     ; pulling an offered file in pieces, Appendix U
@@ -103,6 +105,11 @@ PushReg = { ? 1 => tstr, ? 2 => bstr .size 65, ? 3 => bstr .size 16, ? 4 => uint
           ; expires_ms, ring (the holder may ring the device for calls; left out when false);
           ; empty = withdrawn, sent only to contacts that had the endpoint (Appendix R)
 
+PushAnswer = { 7 => uint, 8 => bstr .size 16 }
+          ; status (0 taken, 1 refused), endpoint id: the first 16 bytes of
+          ; KDF("threnody v1 2026-12-31 push endpoint id", url) of the URL answered;
+          ; never with keys 1 to 6; sent only to devices whose Hello has bit 33554432 (Appendix R)
+
 ReceiptMsg = { ? 0 => bstr, ? 1 => bstr }
           ; delivered ids, read ids: the sender's message ids, 8 bytes each (big-endian),
           ; ≤ 512 per list, ≥ 1 in all (Appendix H, *Receipts*)
@@ -110,7 +117,7 @@ ReceiptMsg = { ? 0 => bstr, ? 1 => bstr }
 
 `Tunnel` (`{ 0 => 29, 2 => bstr }`) carries one WireGuard packet for the tunnel with the peer (Appendix D, *Over the session*), only to devices whose `Hello` has bit 8192. It is sent at once even under cover traffic, like call media. On QUIC sessions the same packets go as QUIC datagrams when they fit, recognised by WireGuard's header (a message type from 1 to 4, then three zero bytes) rather than a call id.
 
-`Push` (`{ 0 => 30, 2 => bstr .cbor PushReg }`) hands a mutually approved contact the UnifiedPush endpoint at which it may wake this device, or withdraws it (an empty `PushReg`). It is sent once per session, only to devices whose `Hello` has bit 16384, and ignored from anyone not mutually approved and by anonymous identities. See Appendix R.
+`Push` (`{ 0 => 30, 2 => bstr .cbor PushReg }`) hands a mutually approved contact the UnifiedPush endpoint at which it may wake this device, or withdraws it (an empty `PushReg`). It is sent once per session, only to devices whose `Hello` has bit 16384, and ignored from anyone not mutually approved and by anonymous identities. A holder answers each registration it gets with a `PushAnswer` in the same kind of message (taken or refused, naming the endpoint by its id), but only to a device whose `Hello` has bit 33554432: an older device would read the answer, a map without key 1, as an empty `PushReg`, that is, as the holder withdrawing its own endpoint. A `Push` payload with key 7 is an answer, never a registration. See Appendix R, *The holder's answer*.
 
 `Theme` (`{ 0 => 34, 2 => theme, 3 => conversation }`) sets a chat's theme (Appendix W): from a contact, for our chat with them; from one of our devices, for the conversation it names. It travels like `Edit` (*Deleting and editing messages*), only to devices whose `Hello` has bit 2097152. Each theme carries when it was chosen and the newest wins, so a late copy changes nothing. In groups, themes travel inside MLS (Appendix F).
 

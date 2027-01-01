@@ -7,6 +7,19 @@
 //!             ? 4: dummies_per_day uint, ? 5: expires_ms uint, ? 6: ring bool }
 //! ```
 //!
+//! A holder that got a registration answers it, to devices whose `Hello`
+//! has `FEATURE_PUSH_ANSWER`, in the same `AppMessage::Push`:
+//!
+//! ```text
+//! PushAnswer = { 7: status uint (0 taken, 1 refused), 8: endpoint bstr(16) }
+//! ```
+//!
+//! `endpoint` is [`endpoint_id`] of the URL answered, so an answer about an
+//! older endpoint is never read as one about the current one. Keys 7 and 8
+//! never appear in a registration. Older nodes would read an answer as an
+//! empty map (a withdrawal), which is why it goes only to devices with
+//! the bit.
+//!
 //! An empty map withdraws the endpoint. The wake-up itself carries nothing:
 //! a fixed-size random body, encrypted to `p256dh`/`auth` (RFC 8291) when
 //! the device gave them.
@@ -450,6 +463,93 @@ impl PushReg {
     }
 }
 
+/// Length of an [`endpoint_id`].
+pub const ENDPOINT_ID_LEN: usize = 16;
+
+/// Names an endpoint in a [`PushAnswer`] without repeating its URL: the
+/// first 16 bytes of `KDF("threnody v1 2026-12-31 push endpoint id", url)`.
+pub fn endpoint_id(url: &str) -> [u8; ENDPOINT_ID_LEN] {
+    crate::crypto::kdf::derive(
+        crate::crypto::kdf::label::PUSH_ENDPOINT_ID,
+        &[url.as_bytes()],
+    )
+}
+
+/// What a holder did with a registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushAnswerStatus {
+    /// It keeps the endpoint and will wake the device through it.
+    Taken = 0,
+    /// It refused the endpoint (not a public `https://` host, and not on
+    /// its operator's allowlist; or malformed), so it can't wake the device.
+    Refused = 1,
+}
+
+/// A holder's answer to a registration (Appendix R, *The holder's answer*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushAnswer {
+    pub status: PushAnswerStatus,
+    /// [`endpoint_id`] of the URL answered.
+    pub endpoint: [u8; ENDPOINT_ID_LEN],
+}
+
+impl PushAnswer {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        cbor::to_vec(40, |e| {
+            e.map_len(2)?;
+            e.u8(7)?.u8(self.status as u8)?;
+            e.u8(8)?.bytes(&self.endpoint)?;
+            Ok(())
+        })
+    }
+
+    /// The answer in `b`, or `None` when `b` is a registration (it has no
+    /// key 7). A map with key 7 and any registration key, or without key 8,
+    /// or with an unknown status, is malformed.
+    pub fn decode(b: &[u8]) -> Result<Option<Self>> {
+        let mut dec = Decoder::new(b);
+        let (mut status, mut endpoint, mut reg) = (None, None, false);
+        read_map(&mut dec, |k, d| {
+            match k {
+                1..=6 => {
+                    reg = true;
+                    return Ok(false);
+                }
+                7 => status = Some(d.u64()?),
+                8 => endpoint = Some(fixed_bytes::<ENDPOINT_ID_LEN>(d)?),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        finish(&dec)?;
+        let Some(status) = status else {
+            return Ok(None);
+        };
+        if reg {
+            return Err(Error::Malformed("push answer with a registration"));
+        }
+        let status = match status {
+            0 => PushAnswerStatus::Taken,
+            1 => PushAnswerStatus::Refused,
+            _ => return Err(Error::Malformed("push answer status")),
+        };
+        let endpoint = endpoint.ok_or(Error::Malformed("push answer without endpoint"))?;
+        Ok(Some(Self { status, endpoint }))
+    }
+}
+
+impl PushReg {
+    /// [`endpoint_id`] of the URL in registration `b`, read without the
+    /// checks a holder applies, so a refused endpoint can be answered too.
+    /// `None` for a withdrawal or bytes that don't parse.
+    pub fn endpoint_id_of(b: &[u8]) -> Option<[u8; ENDPOINT_ID_LEN]> {
+        Self::decode_unchecked(b)
+            .ok()
+            .and_then(|r| r.0)
+            .map(|t| endpoint_id(&t.url))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +593,61 @@ mod tests {
             PushReg(Some(rings)).encode().unwrap().len(),
             "ring adds only its key"
         );
+    }
+
+    #[test]
+    fn answers_round_trip_and_are_told_apart_from_registrations() {
+        let id = endpoint_id(&target().url);
+        assert_ne!(id, endpoint_id("https://push.example.org/up/other"));
+        for status in [PushAnswerStatus::Taken, PushAnswerStatus::Refused] {
+            let a = PushAnswer {
+                status,
+                endpoint: id,
+            };
+            let enc = a.encode().unwrap();
+            assert_eq!(PushAnswer::decode(&enc).unwrap(), Some(a));
+            // An older node reads it as an empty registration: a
+            // withdrawal. That is why it goes only to devices with the bit.
+            assert_eq!(PushReg::decode(&enc).unwrap(), PushReg(None));
+        }
+        // Registrations and withdrawals are not answers.
+        for r in [PushReg(Some(target())), PushReg(None)] {
+            assert_eq!(PushAnswer::decode(&r.encode().unwrap()).unwrap(), None);
+        }
+        // The id is read from a registration whatever a holder thinks of it.
+        let mut local = target();
+        local.url = "http://127.0.0.1:8471/wp/abc".into();
+        let enc = PushReg(Some(local.clone())).encode().unwrap();
+        assert!(PushReg::decode(&enc).is_err());
+        assert_eq!(PushReg::endpoint_id_of(&enc), Some(endpoint_id(&local.url)));
+        assert_eq!(
+            PushReg::endpoint_id_of(&PushReg(None).encode().unwrap()),
+            None
+        );
+        // Mixed, unknown status, or no endpoint: malformed.
+        let bad = |f: &dyn Fn(
+            &mut const_cbor::Encoder<'_>,
+        ) -> core::result::Result<(), const_cbor::Error>| {
+            let b = cbor::to_vec(64, |e| f(e)).unwrap();
+            assert!(PushAnswer::decode(&b).is_err());
+        };
+        bad(&|e| {
+            e.map_len(3)?.u8(1)?.str("https://a.example/")?;
+            e.u8(7)?.u8(0)?.u8(8)?.bytes(&id)?;
+            Ok(())
+        });
+        bad(&|e| {
+            e.map_len(2)?.u8(7)?.u8(2)?.u8(8)?.bytes(&id)?;
+            Ok(())
+        });
+        bad(&|e| {
+            e.map_len(1)?.u8(7)?.u8(0)?;
+            Ok(())
+        });
+        bad(&|e| {
+            e.map_len(2)?.u8(7)?.u8(0)?.u8(8)?.bytes(&[0; 8])?;
+            Ok(())
+        });
     }
 
     #[test]

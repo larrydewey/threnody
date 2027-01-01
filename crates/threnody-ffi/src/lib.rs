@@ -49,7 +49,7 @@ pub use present::{
 mod push;
 #[cfg(all(feature = "radio", target_os = "linux"))]
 mod radio;
-pub use push::{PushEndpoint, WakeReport};
+pub use push::{PushAnswerEntry, PushEndpoint, WakeReport};
 mod schedule;
 pub use schedule::{ScheduleFailure, ScheduledInfo};
 mod tap;
@@ -836,6 +836,13 @@ pub enum NodeEvent {
     CallWaking {
         peer: String,
         status: String,
+    },
+    /// A holder of our push endpoint (`peer`, a chosen mailbox or a
+    /// contact) answered about it: `taken` (it can wake this device) or
+    /// refused (it can't). `push_answers` has them all.
+    PushAnswered {
+        peer: String,
+        taken: bool,
     },
     /// Our call to `peer` is ringing there.
     CallRinging {
@@ -1769,6 +1776,10 @@ fn convert(e: Event) -> NodeEvent {
         Event::Ring { to, status, .. } => NodeEvent::CallWaking {
             peer: fp(&to),
             status: status.as_str().into(),
+        },
+        Event::PushAnswer { peer, taken } => NodeEvent::PushAnswered {
+            peer: fp(&peer),
+            taken,
         },
         Event::Fallback { peer, path } => NodeEvent::Fallback {
             peer: fp(&peer),

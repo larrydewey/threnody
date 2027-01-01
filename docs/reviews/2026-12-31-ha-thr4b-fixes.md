@@ -317,3 +317,34 @@ them, with `THRENODY_SKIP_ANDROID=1` (no Android NDK here):
   ships, under JUnit 4.13.2. All 11 tests pass; with the old `Push` texts
   the two text tests fail. `MainActivity.kt` and the rest of the app were
   not compiled here; CI's Android job builds them.
+
+## Follow-up: L-7, the mailbox's answer
+
+The owner chose the fix L-7 recommended. A holder of a push endpoint now
+answers each registration: taken or refused (Appendix R, *The holder's
+answer*).
+
+- **Wire.** A new `Hello` bit, 33554432 (`FEATURE_PUSH_ANSWER`). The
+  answer travels in `AppMessage::Push` as `PushAnswer = { 7: status,
+  8: endpoint id }`. Keys 7 and 8 never appear in a `PushReg`. An older
+  device would read the answer as an empty `PushReg` (a withdrawal of the
+  holder's own endpoint), so a holder answers only devices with the bit.
+  Older holders never answer. Appendices C, I and R and `relay-node.md`
+  say this.
+- **Which endpoint.** The id is the first 16 bytes of
+  `KDF("threnody v1 2026-12-31 push endpoint id", url)`. A device keeps an
+  answer only for its current endpoint, and only from a holder it gives
+  the endpoint to. A new endpoint starts with no answers.
+- **Allowlist changes.** When the operator's allowlist drops an endpoint,
+  the holder sends `refused` at once to each such device connected then.
+- **Android.** *Who can wake this phone* shows *Not confirmed yet* until
+  an answer comes, then whether wake-ups will work. If every chosen
+  mailbox refused, nothing can wake the phone, so the app stays
+  connected. A mailbox that never answers (an older version) doesn't keep
+  the app awake. Upstream defaults are unchanged.
+- **Tests.** `answers_round_trip_and_are_told_apart_from_registrations`
+  (`threnody-core`), the push mutation test (answers added),
+  `answers_count_only_for_the_endpoint_we_have_now` (`push.rs`),
+  `the_mailbox_says_whether_it_took_the_endpoint` and
+  `a_device_without_the_bit_gets_no_answer` (`tests/push.rs`), and three
+  Kotlin tests in `WakeSetupTest`.

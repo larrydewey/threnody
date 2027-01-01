@@ -144,6 +144,11 @@ pub const FEATURE_RING: u64 = 8_388_608;
 /// addressed to that contact alone, and as a contact it keeps the hints
 /// others send it (Appendix H, *Mailbox hints*).
 pub const FEATURE_HINTS: u64 = 16_777_216;
+/// The peer understands a holder's answer to its push registration
+/// (`AppMessage::Push` with a `PushAnswer`, Appendix R, *The holder's
+/// answer*): as a device it reads whether a holder took or refused its
+/// endpoint, and as a holder it sends that answer to devices with this bit.
+pub const FEATURE_PUSH_ANSWER: u64 = 33_554_432;
 
 /// What a deletion leaves where the messages were (`Delete`'s flags).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,7 +208,8 @@ pub const FEATURES: u64 = FEATURE_CARDS
     | FEATURE_RECEIPTS
     | FEATURE_DEVICE_SYNC
     | FEATURE_RING
-    | FEATURE_HINTS;
+    | FEATURE_HINTS
+    | FEATURE_PUSH_ANSWER;
 /// Longest quote snippet, in characters.
 pub const MAX_QUOTE_CHARS: usize = 200;
 
@@ -1227,6 +1233,7 @@ mod tests {
             FEATURE_ADMIT,
             FEATURE_RING,
             FEATURE_HINTS,
+            FEATURE_PUSH_ANSWER,
         ];
         let mut all = 0;
         for b in bits {

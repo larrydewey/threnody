@@ -23,10 +23,10 @@ use std::time::Duration;
 
 use const_cbor::Decoder;
 use threnody_core::cbor::{self, finish, fixed_bytes, read_map};
-use threnody_core::message::FEATURE_PUSH;
+use threnody_core::message::{FEATURE_PUSH, FEATURE_PUSH_ANSWER};
 use threnody_core::push::{
-    AllowedPush, MAX_KEEP_MS, PushReg, PushTarget, WebPushKeys, admitted, public_ip,
-    valid_url_allowing,
+    AllowedPush, MAX_KEEP_MS, PushAnswer, PushAnswerStatus, PushReg, PushTarget, WebPushKeys,
+    admitted, endpoint_id, public_ip, valid_url_allowing,
 };
 use threnody_core::{AppMessage, PublicIdentity, now_ms};
 
@@ -168,6 +168,10 @@ pub(crate) struct PushState {
     /// A state saved before `given` was kept, with an endpoint withdrawn:
     /// we don't know who had it, so every contact left out hears.
     given_unknown: bool,
+    /// What each holder answered about our current endpoint: taken (true)
+    /// or refused (Appendix R, *The holder's answer*). Cleared when the
+    /// endpoint changes.
+    answers: std::collections::BTreeMap<[u8; 32], bool>,
     held: HashMap<[u8; 32], Held>,
     pace: HashMap<[u8; 32], Pace>,
     upkeep: bool,
@@ -212,11 +216,13 @@ impl PushState {
             + allow.iter().map(|a| a.len() + 4).sum::<usize>()
             + self.only.as_ref().map_or(0, |o| o.len() * 34)
             + self.given.len() * 34
+            + self.answers.len() * 38
             + 64;
         cbor::to_vec(size, |e| {
             e.map_len(
                 5 + usize::from(!allow.is_empty())
                     + usize::from(self.given_unknown)
+                    + usize::from(!self.answers.is_empty())
                     + usize::from(self.only.is_some())
                     + usize::from(self.ring),
             )?;
@@ -248,6 +254,12 @@ impl PushState {
             }
             if self.given_unknown {
                 e.u8(8)?.bool(true)?;
+            }
+            if !self.answers.is_empty() {
+                e.u8(9)?.array_len(self.answers.len())?;
+                for (k, taken) in &self.answers {
+                    e.array_len(2)?.bytes(k)?.bool(*taken)?;
+                }
             }
             Ok(())
         })
@@ -300,6 +312,15 @@ impl PushState {
                     }
                 }
                 8 => me.given_unknown = d.bool()?,
+                9 => {
+                    for _ in 0..d.array_len()? {
+                        if d.array_len()? != 2 {
+                            return Err(threnody_core::Error::Malformed("push answer entry"));
+                        }
+                        let k = fixed_bytes::<32>(d)?;
+                        me.answers.insert(k, d.bool()?);
+                    }
+                }
                 _ => return Ok(false),
             }
             Ok(true)
@@ -322,6 +343,9 @@ impl PushState {
             .ok()
             .and_then(|r| r.0)
         });
+        if me.own.is_none() {
+            me.answers.clear();
+        }
         for (k, reg, until_ms) in held {
             // One an older version took, or the allowlist admitted, that we
             // no longer would (on the local network, say) is dropped.
@@ -660,6 +684,10 @@ impl Node {
                 // one still hear that it's gone.
                 (Some(_), true) => s.withdrawn,
             };
+            // Answers were about the old endpoint.
+            if s.own.as_ref().map(|t| &t.url) != target.as_ref().map(|t| &t.url) {
+                s.answers.clear();
+            }
             s.own = target;
             self.persist_push(&s);
         }
@@ -778,9 +806,25 @@ impl Node {
         }
         s.allow = allow;
         let (loopback, allow) = (s.loopback, s.allow.clone());
-        s.held
-            .retain(|_, h| h.target.validate_allowing(loopback, &allow).is_ok());
+        let mut dropped = Vec::new();
+        s.held.retain(|k, h| {
+            let keep = h.target.validate_allowing(loopback, &allow).is_ok();
+            if !keep {
+                dropped.push((*k, endpoint_id(&h.target.url)));
+            }
+            keep
+        });
         self.persist_push(&s);
+        drop(s);
+        // Devices connected now learn at once that we can no longer wake
+        // them; the rest when they next send their endpoint.
+        for (k, id) in dropped {
+            if let Ok(peer) = PublicIdentity::from_bytes(&k)
+                && self.sessions().iter().any(|x| x.peer == peer)
+            {
+                self.answer_push(&peer, PushAnswerStatus::Refused, id);
+            }
+        }
     }
 
     /// The operator's allowlist ([`Node::set_push_allowlist`]).
@@ -968,6 +1012,12 @@ impl Node {
         if self.is_persona() || !self.shared.mutual(&from) {
             return;
         }
+        // A holder's answer about our own endpoint, not a registration.
+        match PushAnswer::decode(payload) {
+            Ok(Some(answer)) => return self.on_push_answer(from, answer),
+            Ok(None) => {}
+            Err(_) => return,
+        }
         let (loopback, allow) = {
             let s = self.push();
             (s.loopback, s.allow.clone())
@@ -978,9 +1028,15 @@ impl Node {
                 self.emit(Event::ReachNote {
                     note: format!("push endpoint from {} refused: {e}", from.fingerprint()),
                 });
+                if let Some(id) = PushReg::endpoint_id_of(payload) {
+                    self.answer_push(&from, PushAnswerStatus::Refused, id);
+                }
                 return;
             }
         };
+        if let Some(t) = &reg {
+            self.answer_push(&from, PushAnswerStatus::Taken, endpoint_id(&t.url));
+        }
         self.emit(Event::ReachNote {
             note: format!(
                 "{} {}",
@@ -1021,12 +1077,69 @@ impl Node {
         self.persist_push(&s);
     }
 
-    /// `peer` is no longer mutually approved: forget its endpoint.
+    /// `peer` is no longer mutually approved: forget its endpoint, and its
+    /// answer about ours.
     pub(crate) fn forget_push(&self, peer: &PublicIdentity) {
         let mut s = self.push();
-        if s.held.remove(peer.as_bytes()).is_some() {
+        let held = s.held.remove(peer.as_bytes()).is_some();
+        if held | s.answers.remove(peer.as_bytes()).is_some() {
             self.persist_push(&s);
         }
+    }
+
+    /// Tells `device`, if it reads answers ([`FEATURE_PUSH_ANSWER`]), what
+    /// we did with the endpoint whose [`endpoint_id`] is `endpoint`. To
+    /// any other device we say nothing: an older one would read the answer
+    /// as a withdrawal.
+    fn answer_push(&self, device: &PublicIdentity, status: PushAnswerStatus, endpoint: [u8; 16]) {
+        if !self.supports(device, FEATURE_PUSH_ANSWER) {
+            return;
+        }
+        if let Ok(b) = (PushAnswer { status, endpoint }).encode() {
+            let _ = self.send(device, AppMessage::Push(b));
+        }
+    }
+
+    /// A holder answered about our endpoint. Kept only when it is about
+    /// the endpoint we have now and the holder is one we give it to: an
+    /// answer about an older one, or from a contact we left out, says
+    /// nothing about whether we can be woken now.
+    fn on_push_answer(&self, from: PublicIdentity, answer: PushAnswer) {
+        let taken = answer.status == PushAnswerStatus::Taken;
+        {
+            let mut s = self.push();
+            let current = s
+                .own
+                .as_ref()
+                .is_some_and(|t| endpoint_id(&t.url) == answer.endpoint);
+            if !current || !gets(s.only.as_ref(), &from) {
+                return;
+            }
+            if s.answers.insert(*from.as_bytes(), taken) != Some(taken) {
+                self.persist_push(&s);
+            }
+        }
+        self.emit(Event::PushAnswer { peer: from, taken });
+    }
+
+    /// What the holders of our current endpoint answered: for each that
+    /// answered, whether it took the endpoint (true) or refused it. Only
+    /// those we give it to now (every mutually approved contact, or the
+    /// chosen mailboxes). A holder that hasn't answered yet, or runs an
+    /// older version that never answers, is not listed.
+    pub fn push_answers(&self) -> Vec<(PublicIdentity, bool)> {
+        let (answers, only) = {
+            let s = self.push();
+            if s.own.is_none() {
+                return Vec::new();
+            }
+            (s.answers.clone(), s.only.clone())
+        };
+        answers
+            .into_iter()
+            .filter_map(|(k, taken)| PublicIdentity::from_bytes(&k).ok().map(|p| (p, taken)))
+            .filter(|(p, _)| gets(only.as_ref(), p) && self.shared.mutual(p))
+            .collect()
     }
 
     /// We hold something for `dest` (a sealed message, or a message of our
@@ -1484,6 +1597,75 @@ mod tests {
                 .unwrap()
                 .given_unknown
         );
+    }
+
+    /// A holder's answer counts only for our current endpoint and for a
+    /// holder we give it to; it is kept with the state, and a new endpoint
+    /// starts with no answers.
+    #[tokio::test]
+    async fn answers_count_only_for_the_endpoint_we_have_now() {
+        let (_dir, node, dest) = ringable();
+        let url = "https://push.example/up/me";
+        let t = |url: &str| PushTarget {
+            url: url.into(),
+            keys: Some(WebPushKeys {
+                p256dh: {
+                    let mut k = [7; 65];
+                    k[0] = 4;
+                    k
+                },
+                auth: [9; 16],
+            }),
+            dummies_per_day: 0,
+            expires_ms: 0,
+            ring: false,
+        };
+        node.set_push_target(Some(t(url))).unwrap();
+        assert!(node.push_answers().is_empty(), "not confirmed yet");
+        let answer = |status, url: &str| PushAnswer {
+            status,
+            endpoint: endpoint_id(url),
+        };
+        // About another endpoint (an older one, say): ignored.
+        node.on_push_answer(
+            dest,
+            answer(PushAnswerStatus::Taken, "https://push.example/up/old"),
+        );
+        assert!(node.push_answers().is_empty());
+        node.on_push_answer(dest, answer(PushAnswerStatus::Refused, url));
+        assert_eq!(node.push_answers(), vec![(dest, false)]);
+        node.on_push_answer(dest, answer(PushAnswerStatus::Taken, url));
+        assert_eq!(node.push_answers(), vec![(dest, true)]);
+        // Kept with the state.
+        let back = PushState::decode(&node.push().encode().unwrap(), now_ms()).unwrap();
+        assert_eq!(back.answers.get(dest.as_bytes()), Some(&true));
+        // A contact we leave out: its answer isn't listed, nor taken.
+        let other = threnody_core::Identity::generate().public();
+        node.set_approval(&other, true).unwrap();
+        lock(&node.shared.contacts)
+            .get_mut(&other)
+            .unwrap()
+            .remote_approved = true;
+        node.set_push_recipients(Some(vec![dest])).unwrap();
+        node.on_push_answer(other, answer(PushAnswerStatus::Taken, url));
+        assert_eq!(node.push_answers(), vec![(dest, true)]);
+        // A new endpoint: nothing is confirmed until it is answered.
+        node.set_push_recipients(None).unwrap();
+        node.set_push_target(Some(t("https://push.example/up/new")))
+            .unwrap();
+        assert!(node.push_answers().is_empty());
+        // Withdrawn: nothing to confirm.
+        node.on_push_answer(
+            dest,
+            answer(PushAnswerStatus::Taken, "https://push.example/up/new"),
+        );
+        node.set_push_target(None).unwrap();
+        assert!(node.push_answers().is_empty());
+        // Forgetting the contact drops its answer.
+        node.set_push_target(Some(t(url))).unwrap();
+        node.on_push_answer(dest, answer(PushAnswerStatus::Taken, url));
+        node.forget_push(&dest);
+        assert!(node.push().answers.is_empty());
     }
 
     #[test]

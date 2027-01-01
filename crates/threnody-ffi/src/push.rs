@@ -43,6 +43,17 @@ pub struct MailboxHintSettings {
     pub ready: bool,
 }
 
+/// What a holder of this device's endpoint (a chosen mailbox, or a
+/// contact) answered about it (Appendix R, *The holder's answer*).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PushAnswerEntry {
+    /// The holder (fingerprint).
+    pub peer: String,
+    /// It took the endpoint, so it can wake this device; false: it
+    /// refused it, so it can't.
+    pub taken: bool,
+}
+
 /// What a wake-up sync found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct WakeReport {
@@ -193,6 +204,21 @@ impl ThrenodyNode {
     /// The endpoint contacts may wake us at, if any.
     pub fn push_endpoint(&self) -> Option<String> {
         self.node.push_target().map(|t| t.url)
+    }
+
+    /// What the holders of our current endpoint answered about it, one
+    /// entry per holder that answered. A chosen mailbox missing here hasn't
+    /// answered yet ("not confirmed yet"), or runs an older version that
+    /// never does. Empty without an endpoint; a new endpoint starts empty.
+    pub fn push_answers(&self) -> Vec<PushAnswerEntry> {
+        self.node
+            .push_answers()
+            .into_iter()
+            .map(|(p, taken)| PushAnswerEntry {
+                peer: fp(&p),
+                taken,
+            })
+            .collect()
     }
 
     /// How many contacts gave us an endpoint to wake them at.

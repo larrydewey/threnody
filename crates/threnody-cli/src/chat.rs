@@ -1700,6 +1700,11 @@ impl Ui {
                 );
             }
             Event::ReachNote { note } => say!("  · {note}"),
+            Event::PushAnswer { peer, taken } => say!(
+                "  · {} {} our push endpoint",
+                self.name(&peer),
+                if taken { "took" } else { "refused" }
+            ),
             Event::VolunteerNote { note } => say!("  · {note}"),
             Event::CredentialOffered { offer } => {
                 let attrs: Vec<String> = offer

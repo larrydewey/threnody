@@ -58,6 +58,8 @@ digest    = BLAKE3-keyed(d, le64(n) || plaintext with digest zeroed)[0..4]
 
 The end-to-end Threnody handshake and session (Appendices A and B) run over the byte stream carried in DATA cells, so the destination authenticates A in the usual way.
 
+No cell carries a push registration or a holder's answer to one (Appendix R, *The holder's answer*). Both travel only as `AppMessage::Push` inside a session between mutually approved contacts, so a holder answers a device it knows, never someone hidden behind a circuit.
+
 ## Link messages
 
 These are carried as `AppMessage::Onion` (Appendix C, kind 10):
