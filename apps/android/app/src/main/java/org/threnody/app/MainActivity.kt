@@ -1180,6 +1180,8 @@ class MainActivity : Activity() {
                 when {
                     it && Push.active(ctx) -> "A push distributor wakes Threnody; no permanent notification. No " +
                         "constant cover traffic while it sleeps, so when you are messaging can show"
+                    it && Push.confirmation(ctx) == WakeSetup.Confirm.FAILS -> "On, but the mailbox refused the " +
+                        "wake-up address, so Threnody stays connected, with its notification and constant cover traffic"
                     it -> "On, but no wake-up address is in use yet, so Threnody stays connected, with its " +
                         "notification and constant cover traffic"
                     else -> "Threnody keeps a notification to stay running, with constant cover traffic"
@@ -1696,7 +1698,10 @@ class MainActivity : Activity() {
             1 -> "Only the mailbox you chose"
             else -> "Only the $n mailboxes you chose"
         }
-        val why = Push.refusedWhy(this) ?: return who
+        val why = Push.refusedWhy(this) ?: return listOfNotNull(
+            who,
+            WakeSetup.confirmationText(Push.confirmation(this), Push.mailboxes(this), Push.answers(this)),
+        ).joinToString(". ")
         return when {
             why.contains("Web Push keys") ->
                 "$who. Your push distributor gave no encryption keys, which a household's push server needs; staying connected"

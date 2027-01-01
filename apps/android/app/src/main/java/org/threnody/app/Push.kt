@@ -48,6 +48,13 @@ object Push {
      */
     private const val REFUSED = "refused"
     private const val REFUSED_WHY = "refused_why"
+    /**
+     * What the holders answered about the current endpoint (Appendix R,
+     * *The holder's answer*), kept here from [noteAnswers]: those that took
+     * it and those that refused it (fingerprints). Cleared with a new one.
+     */
+    private const val TOOK = "answers_took"
+    private const val REFUSED_BY = "answers_refused"
     /** Our one registration with the distributor. */
     const val INSTANCE = "default"
     /** A fresh endpoint this often, so an old one stops identifying us. */
@@ -104,10 +111,60 @@ object Push {
     /**
      * On, with an endpoint the node took: the app may sleep in the
      * background. One the node refused (a private push server, while it
-     * would go to every contact) wakes nobody, so the app stays connected.
+     * would go to every contact) wakes nobody, so the app stays connected;
+     * so does one every chosen mailbox refused ([WakeSetup.nothingCanWake]).
+     * A mailbox that hasn't answered yet (or never does: an older version)
+     * doesn't keep the app awake.
      */
-    fun active(ctx: Context) =
+    fun active(ctx: Context) = inUse(ctx) && !WakeSetup.nothingCanWake(mailboxes(ctx), answers(ctx))
+
+    /**
+     * On, with an endpoint the node took, whatever its holders answered.
+     * [active] also needs one of them not to have refused it: when every
+     * chosen mailbox refused it, nothing can wake the phone, so it stays
+     * connected.
+     */
+    private fun inUse(ctx: Context) =
         enabled(ctx) && prefs(ctx).getString(URL, null) != null && !prefs(ctx).getBoolean(REFUSED, false)
+
+    /** What each holder that answered said about the current endpoint: took it (true) or refused it. */
+    fun answers(ctx: Context): Map<String, Boolean> {
+        val p = prefs(ctx)
+        val took = p.getStringSet(TOOK, null).orEmpty()
+        val refused = p.getStringSet(REFUSED_BY, null).orEmpty()
+        return refused.associateWith { false } + took.associateWith { true }
+    }
+
+    /** Whether wake-ups are confirmed to work, not yet, or won't. */
+    fun confirmation(ctx: Context): WakeSetup.Confirm =
+        WakeSetup.confirmation(inUse(ctx), mailboxes(ctx), answers(ctx))
+
+    /**
+     * Keeps what the holders answered about our endpoint, so the app knows
+     * without asking the node. If every chosen mailbox has now refused it,
+     * the app stays connected; if one now takes it, the app may sleep again.
+     */
+    fun noteAnswers(ctx: Context, node: ThrenodyNode) {
+        val wasActive = active(ctx)
+        val answers = try {
+            node.pushAnswers()
+        } catch (e: Exception) {
+            Threnody.say("! push answers: ${e.message}")
+            return
+        }
+        prefs(ctx).edit()
+            .putStringSet(TOOK, answers.filter { it.taken }.map { it.peer }.toSet())
+            .putStringSet(REFUSED_BY, answers.filter { !it.taken }.map { it.peer }.toSet())
+            .apply()
+        if (wasActive && !active(ctx)) {
+            Threnody.say("* push: every chosen mailbox refused the endpoint; staying connected")
+            try {
+                ThrenodyService.start(ctx)
+            } catch (e: Exception) {
+                Threnody.say("! push: can't stay connected (${e.message})")
+            }
+        }
+    }
 
     /** The node refused the endpoint: say so where push is set up. */
     fun refused(ctx: Context) = enabled(ctx) && prefs(ctx).getBoolean(REFUSED, false)
@@ -310,6 +367,7 @@ object Push {
         }
         // The node keeps it too; this keeps the two in step.
         node.setPushRing(ring(ctx))
+        noteAnswers(ctx, node)
     }
 
     /**
@@ -317,7 +375,7 @@ object Push {
      * the old one and gives a new one ([onEndpoint] hands it to the node).
      */
     private fun renew(ctx: Context) {
-        prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).apply()
+        prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).remove(TOOK).remove(REFUSED_BY).apply()
         try {
             UnifiedPush.unregister(ctx, INSTANCE)
             UnifiedPush.register(ctx, INSTANCE, "Threnody wake-ups")
@@ -330,18 +388,23 @@ object Push {
 
     internal fun onEndpoint(ctx: Context, e: PushEndpoint) {
         if (!enabled(ctx)) return
+        // Answers were about the old endpoint, if any; the node clears its own too.
+        val same = prefs(ctx).getString(URL, null) == e.url
         prefs(ctx).edit()
             .putString(URL, e.url)
             .putString(KEY, e.pubKeySet?.pubKey)
             .putString(AUTH, e.pubKeySet?.auth)
             .putLong(SINCE, System.currentTimeMillis())
+            .apply {
+                if (!same) remove(TOOK).remove(REFUSED_BY)
+            }
             .apply()
         Threnody.say("* push: new endpoint${if (e.pubKeySet == null) " (no Web Push keys)" else ""}")
         Threnody.running()?.let { n -> Threading.background { apply(ctx, n) } }
     }
 
     internal fun onGone(ctx: Context, why: String) {
-        prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).apply()
+        prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).remove(TOOK).remove(REFUSED_BY).apply()
         Threnody.say("* push: $why; staying connected instead")
         Threnody.running()?.let { n -> Threading.background { apply(ctx, n) } }
     }

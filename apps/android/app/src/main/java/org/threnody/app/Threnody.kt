@@ -1289,6 +1289,11 @@ object Threnody {
                         notices[persona to e.peer] = e.notice
                         say("* ${short(e.peer)}: ${e.notice}")
                     }
+                    // A holder of our wake-up address said whether it took it.
+                    is NodeEvent.PushAnswered -> if (persona == null) {
+                        say("* push: ${short(e.peer)} ${if (e.taken) "took" else "refused"} the endpoint")
+                        Push.noteAnswers(ctx, node)
+                    }
                     // The event's kind only: its fields can hold group names and the like.
                     else -> say("· ${e::class.simpleName}")
                 }

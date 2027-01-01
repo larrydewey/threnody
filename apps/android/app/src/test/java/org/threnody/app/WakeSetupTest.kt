@@ -2,6 +2,7 @@ package org.threnody.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -116,6 +117,57 @@ class WakeSetupTest {
         assertTrue(WakeSetup.hintsAskedFor("m", "m"))
         assertFalse(WakeSetup.hintsAskedFor("m", "n"))
         assertFalse(WakeSetup.hintsAskedFor(null, "m"))
+    }
+
+    /** The mailbox's answer: not confirmed until it comes, then whether wake-ups will work. */
+    @Test
+    fun wakeUpsAreConfirmedByTheMailboxAnswer() {
+        val m = listOf("m")
+        assertEquals(WakeSetup.Confirm.NONE, WakeSetup.confirmation(false, m, mapOf("m" to true)))
+        assertEquals(WakeSetup.Confirm.WAITING, WakeSetup.confirmation(true, m, emptyMap()))
+        assertEquals(WakeSetup.Confirm.WORKS, WakeSetup.confirmation(true, m, mapOf("m" to true)))
+        assertEquals(WakeSetup.Confirm.FAILS, WakeSetup.confirmation(true, m, mapOf("m" to false)))
+        // A contact not chosen doesn't count, either way.
+        assertEquals(WakeSetup.Confirm.WAITING, WakeSetup.confirmation(true, m, mapOf("x" to true)))
+        // Of two mailboxes, one refusing and one silent: not yet known.
+        val two = listOf("m", "n")
+        assertEquals(WakeSetup.Confirm.WAITING, WakeSetup.confirmation(true, two, mapOf("m" to false)))
+        assertEquals(WakeSetup.Confirm.WORKS, WakeSetup.confirmation(true, two, mapOf("m" to false, "n" to true)))
+        assertEquals(WakeSetup.Confirm.FAILS, WakeSetup.confirmation(true, two, mapOf("m" to false, "n" to false)))
+        // Every contact: an older one may take it silently, so never FAILS.
+        assertEquals(WakeSetup.Confirm.WAITING, WakeSetup.confirmation(true, null, mapOf("x" to false)))
+        assertEquals(WakeSetup.Confirm.WORKS, WakeSetup.confirmation(true, null, mapOf("x" to true)))
+    }
+
+    /** Only when every chosen mailbox refused does the phone stay connected. */
+    @Test
+    fun thePhoneStaysConnectedOnlyWhenNothingCanWakeIt() {
+        assertFalse(WakeSetup.nothingCanWake(null, mapOf("x" to false)))
+        assertFalse(WakeSetup.nothingCanWake(emptyList(), emptyMap()))
+        assertFalse(WakeSetup.nothingCanWake(listOf("m"), emptyMap()))
+        assertTrue(WakeSetup.nothingCanWake(listOf("m"), mapOf("m" to false)))
+        assertFalse(WakeSetup.nothingCanWake(listOf("m", "n"), mapOf("m" to false)))
+    }
+
+    /** What the person reads under "Who can wake this phone". */
+    @Test
+    fun theConfirmationTextTellsTheTruth() {
+        val m = listOf("m")
+        assertNull(WakeSetup.confirmationText(WakeSetup.Confirm.NONE, m, emptyMap()))
+        val waiting = WakeSetup.confirmationText(WakeSetup.Confirm.WAITING, m, emptyMap())!!
+        assertTrue(waiting.startsWith("Not confirmed yet"))
+        assertTrue(WakeSetup.confirmationText(WakeSetup.Confirm.WAITING, null, emptyMap())!!
+            .startsWith("Not confirmed yet"))
+        val partly = WakeSetup.confirmationText(WakeSetup.Confirm.WAITING, listOf("m", "n"), mapOf("m" to false))!!
+        assertTrue(partly.contains("1 of the 2 mailboxes refused"))
+        val works = WakeSetup.confirmationText(WakeSetup.Confirm.WORKS, m, mapOf("m" to true))!!
+        assertTrue(works.contains("took") && works.contains("wake-ups will work"))
+        val fails = WakeSetup.confirmationText(WakeSetup.Confirm.FAILS, m, mapOf("m" to false))!!
+        assertTrue(fails.startsWith("Wake-ups won't work"))
+        assertTrue(fails.contains("--push-allow"))
+        assertTrue(fails.contains("stays connected"))
+        val some = WakeSetup.confirmationText(WakeSetup.Confirm.WORKS, null, mapOf("a" to true, "b" to true))!!
+        assertTrue(some.contains("2 contacts took"))
     }
 
     @Test

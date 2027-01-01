@@ -94,6 +94,72 @@ object WakeSetup {
         else -> "Only the chosen mailboxes can wake this phone; other contacts' messages wait until it next connects"
     }
 
+    /** What the holders' answers say about wake-ups (Appendix R, *The holder's answer*). */
+    enum class Confirm {
+        /** Push is off, or no wake-up address is in use: nothing to confirm. */
+        NONE,
+        /** No holder has said it took the address yet (or none answers: an older version). */
+        WAITING,
+        /** A holder took it, so it can wake this phone. */
+        WORKS,
+        /** Every chosen mailbox refused it, so nothing can wake this phone. */
+        FAILS,
+    }
+
+    /**
+     * What the answers about the current wake-up address say. [chosen] is
+     * the mailboxes chosen under "Who can wake this phone" (null: every
+     * approved contact); [answers] maps each holder that answered to
+     * whether it took the address. Answers from contacts not chosen don't
+     * count. Only chosen mailboxes can make it [Confirm.FAILS]: with every
+     * contact, an older one may take it without saying so.
+     */
+    fun confirmation(inUse: Boolean, chosen: List<String>?, answers: Map<String, Boolean>): Confirm {
+        if (!inUse) return Confirm.NONE
+        val counted = if (chosen == null) answers else answers.filterKeys { it in chosen }
+        return when {
+            counted.values.any { it } -> Confirm.WORKS
+            nothingCanWake(chosen, answers) -> Confirm.FAILS
+            else -> Confirm.WAITING
+        }
+    }
+
+    /**
+     * Every chosen mailbox refused the wake-up address: then the phone
+     * must stay connected, since nothing can wake it.
+     */
+    fun nothingCanWake(chosen: List<String>?, answers: Map<String, Boolean>): Boolean =
+        !chosen.isNullOrEmpty() && chosen.all { answers[it] == false }
+
+    /** The confirmation, said under "Who can wake this phone" while push is on. */
+    fun confirmationText(c: Confirm, chosen: List<String>?, answers: Map<String, Boolean>): String? {
+        val mailboxes = chosen?.size ?: 0
+        val took = (if (chosen == null) answers else answers.filterKeys { it in chosen }).count { it.value }
+        val refused = chosen?.count { answers[it] == false } ?: 0
+        return when (c) {
+            Confirm.NONE -> null
+            Confirm.WAITING -> when {
+                chosen == null -> "Not confirmed yet: no contact has said it took this phone's wake-up address"
+                refused > 0 -> "Not confirmed yet: $refused of the $mailboxes mailboxes refused this phone's " +
+                    "wake-up address, and the others haven't answered"
+                mailboxes == 1 -> "Not confirmed yet: the mailbox hasn't said it took this phone's wake-up address"
+                else -> "Not confirmed yet: no mailbox has said it took this phone's wake-up address"
+            }
+            Confirm.WORKS -> when {
+                chosen == null -> if (took == 1) "Confirmed: a contact took this phone's wake-up address, so " +
+                    "wake-ups will work" else "Confirmed: $took contacts took this phone's wake-up address, so " +
+                    "wake-ups will work"
+                mailboxes == 1 -> "Confirmed: the mailbox took this phone's wake-up address, so wake-ups will work"
+                else -> "Confirmed: $took of the $mailboxes mailboxes took this phone's wake-up address, so " +
+                    "wake-ups will work"
+            }
+            Confirm.FAILS -> (if (mailboxes == 1) "Wake-ups won't work: the mailbox refused this phone's " +
+                "wake-up address" else "Wake-ups won't work: every chosen mailbox refused this phone's wake-up " +
+                "address") + ". Its operator must allow your push server (--push-allow). Threnody stays " +
+                "connected until then"
+        }
+    }
+
     /**
      * Whether the hint question was answered for [mailbox]: once the phone
      * is woken through another mailbox, hints would still name the old one,
