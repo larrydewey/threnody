@@ -111,6 +111,38 @@ class WakeSetupTest {
         assertEquals("Not changed: no", WakeSetup.mailboxesSaved("no", chosen = true, pushOn = true, renewed = true))
     }
 
+    /** N-4: who can ask for a ring, in both modes, and how the caps are kept. */
+    @Test
+    fun theRingTextSaysWhoCanAskInBothModes() {
+        val t = Push.RING_TRADE
+        assertTrue(t.contains("wakes it for a call when any of its own contacts asks"))
+        assertTrue(t.contains("If you chose a mailbox under \u201cWho can wake this phone\u201d, only that mailbox holds the address"))
+        assertTrue(t.contains("If you didn't choose one, every approved contact of yours holds the address, so any contact of any of them can ask"))
+        assertTrue(t.contains("Contacts you gave a mailbox hint can ask that mailbox too"))
+        assertTrue(t.contains("if it keeps the rules"))
+        assertTrue(t.contains("counted over any hour"))
+    }
+
+    /** N-6: a hint is used when no shared mailbox can be reached, not only when none is shared. */
+    @Test
+    fun theHintTextSaysWhenTheHintIsUsed() {
+        val t = Push.HINT_TRADE
+        assertTrue(t.contains("when they can't reach you or any mailbox they share with you"))
+        assertFalse(t.contains("share no mailbox"))
+    }
+
+    /** N-5: a new address only when one is in use, and the toast says only what happened. */
+    @Test
+    fun aNewAddressOnlyWhenOneIsInUse() {
+        assertTrue(WakeSetup.renews(null, listOf("m"), pushOn = true, hasAddress = true))
+        assertFalse(WakeSetup.renews(null, listOf("m"), pushOn = true, hasAddress = false))
+        assertFalse(WakeSetup.renews(null, listOf("m"), pushOn = false, hasAddress = true))
+        assertFalse(WakeSetup.renews(listOf("m"), listOf("m", "n"), pushOn = true, hasAddress = true))
+        val none = WakeSetup.mailboxesSaved(null, chosen = true, pushOn = true, renewed = false)
+        assertFalse(none.contains("new wake-up address"))
+        assertTrue(none.startsWith("Only the chosen mailboxes can wake this phone"))
+    }
+
     /** L-10: the hint question comes again for another mailbox. */
     @Test
     fun hintsAreAskedAgainForAnotherMailbox() {

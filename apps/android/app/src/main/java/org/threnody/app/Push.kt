@@ -81,17 +81,21 @@ object Push {
         "have. Over time the push server can tell which wake-ups are for calls, because they aren't " +
         "blurred and a call follows. The mailbox that wakes the phone learns that someone is calling you, " +
         "and when; a household member who calls through their own connection to it also shows it who is " +
-        "calling. Any contact of that mailbox can ask it to wake this phone for a call, not only your own " +
-        "contacts. Each contact that holds this phone's wake-up address (only your mailbox, if you chose one " +
-        "under \u201cWho can wake this phone\u201d) wakes it for calls at most 12 times an hour, and at most " +
-        "20 times an hour for everything together. Turning this off reaches each of them when it next " +
-        "connects. Without this, a call to this phone while it sleeps fails."
+        "calling. A device that holds this phone's wake-up address wakes it for a call when any of its own " +
+        "contacts asks. If you chose a mailbox under \u201cWho can wake this phone\u201d, only that mailbox " +
+        "holds the address. Any contact of that mailbox can ask it to wake this phone for a call, not only " +
+        "your own contacts. If you didn't choose one, every approved contact of yours holds the address, so " +
+        "any contact of any of them can ask. Contacts you gave a mailbox hint can ask that mailbox too. Each " +
+        "contact that holds this phone's wake-up address (only your mailbox, if you chose one), if it keeps " +
+        "the rules, wakes it for calls at most 12 times an hour, and at most 20 times an hour for everything " +
+        "together, counted over any hour. Turning this off reaches each of them when it next connects. " +
+        "Without this, a call to this phone while it sleeps fails."
 
     /**
      * What mailbox hints reveal, said where they are turned on.
      */
     const val HINT_TRADE = "The contacts you choose are told to leave messages for you at the mailbox, when " +
-        "they can't reach you and share no mailbox with you. They learn the mailbox's identity key and the " +
+        "they can't reach you or any mailbox they share with you. They learn the mailbox's identity key and the " +
         "volunteer relay where it can be met, never its address. The mailbox learns no more than from any " +
         "message left without a sender: that someone you chose left something for you, when, and roughly " +
         "how large. The key they get works only for messages to you and, if calls may wake this phone, to " +
@@ -182,14 +186,16 @@ object Push {
     /**
      * Gives the endpoint only to [fps] (null or empty: every mutually
      * approved contact) and hands that to the node. Returns the node's
-     * refusal, if any, with the choice left as it was.
+     * refusal, if any, with the choice left as it was, and whether a new
+     * endpoint was asked for.
      *
-     * When the choice narrows ([WakeSetup.narrows]), contacts left out may
-     * still hold the old endpoint (those offline now hear of the change
-     * only when they next connect, and one could ignore it), so the phone
-     * registers a new one, which goes only to those chosen.
+     * When the choice narrows while an endpoint is in use
+     * ([WakeSetup.renews]), contacts left out may still hold it (those
+     * offline now hear of the change only when they next connect, and one
+     * could ignore it), so the phone registers a new one, which goes only
+     * to those chosen. With no endpoint yet, no contact holds one.
      */
-    fun setMailboxes(ctx: Context, node: ThrenodyNode, fps: List<String>?): String? {
+    fun setMailboxes(ctx: Context, node: ThrenodyNode, fps: List<String>?): WakeSetup.MailboxesResult {
         val before = mailboxes(ctx)
         val after = fps?.takeIf { it.isNotEmpty() }
         prefs(ctx).edit().apply {
@@ -197,18 +203,19 @@ object Push {
         }.apply()
         return try {
             node.setPushMailboxes(after)
-            if (WakeSetup.narrows(before, after) && enabled(ctx) && prefs(ctx).getString(URL, null) != null) {
+            val renewed = WakeSetup.renews(before, after, enabled(ctx), prefs(ctx).getString(URL, null) != null)
+            if (renewed) {
                 Threnody.say("* push: a new endpoint, so contacts left out can't use the old one")
                 renew(ctx)
             }
             // An endpoint refused before may be taken now.
             apply(ctx, node)
-            null
+            WakeSetup.MailboxesResult(null, renewed)
         } catch (e: Exception) {
             prefs(ctx).edit().apply {
                 if (before == null) remove(MAILBOXES) else putStringSet(MAILBOXES, before.toSet())
             }.apply()
-            e.message ?: "refused"
+            WakeSetup.MailboxesResult(e.message ?: "refused", false)
         }
     }
 

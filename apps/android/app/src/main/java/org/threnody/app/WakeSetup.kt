@@ -83,6 +83,18 @@ object WakeSetup {
         else -> before.any { it !in after }
     }
 
+    /**
+     * Whether choosing [after] instead of [before] registers a new wake-up
+     * address: only when the choice narrows ([narrows]) while push is on
+     * and an address is in use. With none yet, no contact holds an old one,
+     * and nothing is renewed (N-5).
+     */
+    fun renews(before: List<String>?, after: List<String>?, pushOn: Boolean, hasAddress: Boolean): Boolean =
+        narrows(before, after) && pushOn && hasAddress
+
+    /** What [Push.setMailboxes] did: the node's refusal, if any, and whether a new address was asked for. */
+    data class MailboxesResult(val refused: String?, val renewed: Boolean)
+
     /** What the choice under "Who can wake this phone" did, said once it is made. */
     fun mailboxesSaved(refused: String?, chosen: Boolean, pushOn: Boolean, renewed: Boolean): String = when {
         refused != null -> "Not changed: $refused"

@@ -1740,9 +1740,7 @@ class MainActivity : Activity() {
 
     private fun applyPushMailboxes(n: uniffi.threnody_ffi.ThrenodyNode, pick: List<String>?) {
         Threading.background {
-            val before = Push.mailboxes(this)
-            val refused = Push.setMailboxes(this, n, pick)
-            val renewed = refused == null && Push.enabled(this) && WakeSetup.narrows(before, pick)
+            val (refused, renewed) = Push.setMailboxes(this, n, pick)
             runOnUiThread {
                 // Household builds: with the household's mailbox chosen,
                 // push is the default, offered here with what it gives up.
