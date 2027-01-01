@@ -348,3 +348,163 @@ answer*).
   `the_mailbox_says_whether_it_took_the_endpoint` and
   `a_device_without_the_bit_gets_no_answer` (`tests/push.rs`), and three
   Kotlin tests in `WakeSetupTest`.
+
+## Round 2
+
+Date: 2026-12-31. Fixes for the new findings in the verification
+(`docs/reviews/2026-12-31-ha-thr4b-fixes-verify.md`, on
+`claude/verify-ha-thr4b-fixes`), and for what it marked partly fixed.
+Each finding was first confirmed against the code. Each test below was
+run with the fix undone in place: it fails then, and passes with the fix.
+
+### N-1. An age renewal could end a pending rotation
+
+- **Verdict:** confirmed. `on_grant` ended the wait on any key other than
+  the stale one. `grants_upkeep` sends a renewed key on its own, and a
+  renewal keeps the old key working as `prev`.
+- **Fix:** the mailbox now says, in its `Grant` answer, whether a key it
+  gave before still works (key 5, `older`: true after a renewal for age,
+  false when the new key is the only one). The phone ends the wait only
+  on a new key with `older` false. On a new key with `older` true it
+  keeps waiting and hands nothing out; if the session ends first, it asks
+  again at the next one. An answer without key 5 (a mailbox built before
+  it) is taken as before. Hints ship with key 5, so only pre-release
+  builds lack it. Old phones skip the unknown key. Appendix H says this.
+- **Tests:** `an_age_renewal_does_not_end_a_rotation` (fails when the
+  phone ignores `older`) and
+  `the_mailbox_says_whether_an_older_key_still_works` (`grant.rs`). The
+  round-trip and mutation tests in `mailbox.rs` now include answers with
+  key 5.
+
+### N-2. A withdrawal was sent once, and lost if the session dropped
+
+- **Verdict:** confirmed for both push and hints. At a session's start
+  the withdrawal went into the queue untracked, and the contact left the
+  list at once.
+- **Fix:** a withdrawal (an empty `PushReg`, or `{ 0: 8 }`) now travels
+  as `Tracked`, wherever it is sent. The delivery state keeps it and
+  sends it again at each session until the contact acknowledges it, as
+  for a text. The contact still leaves the list when it is first sent,
+  so it isn't queued twice. A contact without acknowledgements (`Hello`
+  bit 1) gets it once, plain, as before. Registrations and hints are not
+  tracked: they go again at every session anyway. Appendices C, H and R
+  say this.
+- **Tests:** `a_withdrawal_goes_again_until_acknowledged` (`push.rs`) and
+  `a_hint_withdrawal_goes_again_until_acknowledged` (`grant.rs`). Both
+  fail when withdrawals are not tracked.
+- **Not covered by a test:** the sends to contacts connected at the
+  moment of the change (`set_push_target`, `set_push_recipients`,
+  `set_push_ring`). They go through the same check (`send_push`), which
+  needs a live session to test. Hint withdrawals sent that way already
+  went through `Node::send`, which tracks every mailbox message.
+
+### N-3. Hints given before `told` was kept didn't rotate on block
+
+- **Verdict:** confirmed. State without key 9 loaded an empty `told`.
+- **Fix:** such state, with a mailbox and an audience other than
+  Nobody, sets `told_unknown` (saved as key 12). While it is set,
+  forgetting any contact that the audience covers asks for a new key.
+  Any replacement on request clears it, since every old hint ends then.
+  Only pre-release builds saved state like this.
+- **Test:** `hints_from_before_told_was_kept_still_end_on_block`
+  (`grant.rs`).
+
+### N-4. RING_TRADE named one mailbox; the hourly window was fixed
+
+- **Verdict:** confirmed. In the default mode every mutually approved
+  contact holds the endpoint and rings for its own contacts (`on_ring`),
+  and over a circuit for anyone with its deposit key
+  (`onion_ring_asked`). The wake-up caps used a fixed window, so up to
+  twice a cap could land close together across its edge.
+- **Fix:** the caps now count over a rolling hour (`Pace` keeps the times
+  of the last hour's wake-ups, at most 20). `RING_TRADE` now says who can
+  ask in both modes: with a chosen mailbox, its contacts; without, the
+  contacts of any of your contacts; and contacts you gave a hint, through
+  that mailbox. It says the caps hold "if it keeps the rules" and are
+  "counted over any hour". Appendices Q and R and `relay-node.md` say the
+  same.
+- **Tests:** `the_hourly_caps_hold_over_any_hour` (`push.rs`; fails with
+  the fixed window) and `theRingTextSaysWhoCanAskInBothModes`
+  (`WakeSetupTest.kt`; fails with the old text). The existing text test
+  `theRingTextSaysWhoKeepsTheCap` is unchanged and still passes.
+
+### N-5. The narrowing toast could claim a new address that wasn't registered
+
+- **Verdict:** confirmed. The toast checked `Push.enabled` and
+  `narrows`, not that an endpoint existed; `setMailboxes` renewed only
+  with one.
+- **Fix:** the decision is now `WakeSetup.renews(before, after, pushOn,
+  hasAddress)`. `Push.setMailboxes` uses it, returns whether it renewed,
+  and the toast is built from that. This also answers the verification's
+  note on M-3: the rule for calling `renew` now has a unit test.
+- **Test:** `aNewAddressOnlyWhenOneIsInUse` (`WakeSetupTest.kt`; fails
+  when `renews` ignores `hasAddress`). The `renew` call itself
+  (`UnifiedPush.unregister` and `register`) still needs a device.
+
+### N-6. HINT_TRADE said "share no mailbox"
+
+- **Verdict:** confirmed. `Node::deposit` (`mailbox.rs`) uses the hint whenever no
+  shared mailbox can take the message: none is live, or none is reached
+  through a circuit when only a circuit will do.
+- **Fix:** "when they can't reach you or any mailbox they share with
+  you". The same words in the `set_mailbox_hints` docs (library and FFI)
+  and in `relay-node.md`.
+- **Test:** `theHintTextSaysWhenTheHintIsUsed` (`WakeSetupTest.kt`).
+
+### Partly fixed in the verification
+
+- **M-1** (any contact of a holder can ring): this is how rings work, not
+  a bug to restrict. It is now stated exactly, in both modes (N-4).
+- **M-3** (no test covered `renew`): the decision now has one (N-5).
+- **M-5** (a pending rotation can be lost): the rest is N-1, now fixed.
+- **L-7** (the mailbox's answer): done in the follow-up above. Its tests
+  still pass (`the_mailbox_says_whether_it_took_the_endpoint`,
+  `a_device_without_the_bit_gets_no_answer`,
+  `answers_count_only_for_the_endpoint_we_have_now`, and the Kotlin
+  confirmation tests).
+- **L-8** (no test for a failed save): still none. It needs a disk that
+  refuses writes.
+
+No test or mutation test was weakened or removed. Three existing tests
+gained a third argument for `on_grant` (`None`, the old behaviour they
+test). Upstream defaults are unchanged: always-on, rings and hints chosen
+at setup. Appendix I needed no change (the `RING` cell is unchanged).
+
+### A new advisory: zbus
+
+`cargo audit` found RUSTSEC-2026-0752 (zbus, a deadlock can stop a D-Bus
+service answering), published on 2026-12-31. It affects `master` too
+(zbus 5.19.0). `Cargo.lock` now takes zbus and zbus_macros 5.19.3, the
+fixed release, as the last round did for the earlier zbus advisories.
+Only `threnody-cli` and `threnody-desktop` use it; their tests and
+clippy pass with it.
+
+### Round 2 checks
+
+Run in a Linux container with the CI's system packages and clang 21, as
+`scripts/pre-push` and `.github/workflows/ci.yml` define them, with
+`THRENODY_SKIP_ANDROID=1` (no Android SDK or NDK here):
+
+- `cargo fmt --all --check`: clean.
+- `cargo clippy --workspace --all-targets --all-features --locked`, the
+  default-features clippy of `threnody-cli` and `threnody-ffi`,
+  `threnody-desktop` without calls, and CI's `threnody-ffi` and
+  `threnody-desktop` without default features: no warnings
+  (`-D warnings`). Run again after the zbus update.
+- `cargo test --workspace --all-features --locked --no-fail-fast`: all
+  pass except the 11 tests in `threnody-net/tests/wireguard.rs`, which
+  fail binding `[::]:0` ("Address family not supported by protocol"):
+  the container has no IPv6, as on `master`. After the zbus update,
+  `threnody-cli` and `threnody-desktop` were tested again: pass.
+- `cargo test -p threnody-ffi --locked --no-fail-fast`: pass.
+- `crates/threnody-ffi/bindings.sh`: pass.
+- `cargo build -p threnody-cli -p threnody-ffi --locked` and
+  `cargo build -p threnody-cli --no-default-features --locked`: build.
+- `cargo audit`: no vulnerabilities after the zbus update; 11 allowed
+  warnings (unmaintained or yanked crates), as before.
+- Kotlin unit tests: no Android SDK here, so Gradle can't run them. As
+  in the verification, `WakeSetupTest` was run outside Gradle: the
+  `WakeSetup` object and the `Push` text constants, copied unchanged by a
+  script, compiled with the Kotlin compiler Gradle ships, under JUnit
+  4.13.2. All 17 tests pass. `MainActivity.kt` and `Push.setMailboxes`
+  were not compiled here; CI's Android job builds them.

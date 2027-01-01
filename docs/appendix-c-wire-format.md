@@ -103,7 +103,7 @@ GroupWire = { 0 => 1..10, 1 => bstr .size 16, ? 2 => bstr, ? 3 => tstr, ? 4 => b
 PushReg = { ? 1 => tstr, ? 2 => bstr .size 65, ? 3 => bstr .size 16, ? 4 => uint, ? 5 => uint, ? 6 => bool }
           ; endpoint URL, Web Push p256dh and auth (both or neither), cover wake-ups per day (≤ 24),
           ; expires_ms, ring (the holder may ring the device for calls; left out when false);
-          ; empty = withdrawn, sent only to contacts that had the endpoint (Appendix R)
+          ; empty = withdrawn, sent only to contacts that had the endpoint, as Tracked (Appendix R)
 
 PushAnswer = { 7 => uint, 8 => bstr .size 16 }
           ; status (0 taken, 1 refused), endpoint id: the first 16 bytes of
@@ -117,7 +117,7 @@ ReceiptMsg = { ? 0 => bstr, ? 1 => bstr }
 
 `Tunnel` (`{ 0 => 29, 2 => bstr }`) carries one WireGuard packet for the tunnel with the peer (Appendix D, *Over the session*), only to devices whose `Hello` has bit 8192. It is sent at once even under cover traffic, like call media. On QUIC sessions the same packets go as QUIC datagrams when they fit, recognised by WireGuard's header (a message type from 1 to 4, then three zero bytes) rather than a call id.
 
-`Push` (`{ 0 => 30, 2 => bstr .cbor PushReg }`) hands a mutually approved contact the UnifiedPush endpoint at which it may wake this device, or withdraws it (an empty `PushReg`). It is sent once per session, only to devices whose `Hello` has bit 16384, and ignored from anyone not mutually approved and by anonymous identities. A holder answers each registration it gets with a `PushAnswer` in the same kind of message (taken or refused, naming the endpoint by its id), but only to a device whose `Hello` has bit 33554432: an older device would read the answer, a map without key 1, as an empty `PushReg`, that is, as the holder withdrawing its own endpoint. A `Push` payload with key 7 is an answer, never a registration. See Appendix R, *The holder's answer*.
+`Push` (`{ 0 => 30, 2 => bstr .cbor PushReg }`) hands a mutually approved contact the UnifiedPush endpoint at which it may wake this device, or withdraws it (an empty `PushReg`). It is sent once per session, only to devices whose `Hello` has bit 16384; a withdrawal travels as `Tracked`, so it goes again until acknowledged, and ignored from anyone not mutually approved and by anonymous identities. A holder answers each registration it gets with a `PushAnswer` in the same kind of message (taken or refused, naming the endpoint by its id), but only to a device whose `Hello` has bit 33554432: an older device would read the answer, a map without key 1, as an empty `PushReg`, that is, as the holder withdrawing its own endpoint. A `Push` payload with key 7 is an answer, never a registration. See Appendix R, *The holder's answer*.
 
 `Theme` (`{ 0 => 34, 2 => theme, 3 => conversation }`) sets a chat's theme (Appendix W): from a contact, for our chat with them; from one of our devices, for the conversation it names. It travels like `Edit` (*Deleting and editing messages*), only to devices whose `Hello` has bit 2097152. Each theme carries when it was chosen and the newest wins, so a late copy changes nothing. In groups, themes travel inside MLS (Appendix F).
 
