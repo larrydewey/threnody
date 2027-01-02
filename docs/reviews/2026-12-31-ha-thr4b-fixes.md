@@ -508,3 +508,111 @@ Run in a Linux container with the CI's system packages and clang 21, as
   script, compiled with the Kotlin compiler Gradle ships, under JUnit
   4.13.2. All 17 tests pass. `MainActivity.kt` and `Push.setMailboxes`
   were not compiled here; CI's Android job builds them.
+
+## Round 3
+
+This round fixes the new items in the second verification,
+`docs/reviews/2027-01-02-ha-thr4b-fixes-verify2.md` (on
+`claude/verify-ha-thr4b-fixes-2`): N3-1 to N3-6. That verification found
+every earlier finding fixed. Each fix below has a test that fails with
+the fix undone and passes with it. The "Revert check" line says what was
+undone and what failed.
+
+### N3-1. A stale withdrawal could land after a newer registration
+
+- **Verdict:** confirmed. A tracked withdrawal stayed queued until
+  acknowledged. Nothing removed it when the contact was given the
+  endpoint (or a hint) again, and the session loop does not keep resends
+  strictly ahead of setup messages.
+- **Fix:** two parts, so order no longer matters.
+  1. When `push_message_for` returns a registration for a contact, it
+     drops any push withdrawal still waiting for that contact
+     (`Delivery::drop_withdrawals`). `hint_message_for` does the same for
+     hint withdrawals when it returns a hint. Both the session setup and
+     the live path go through these two functions.
+  2. `ready` (in `node.rs`) drops a tracked withdrawal that the delivery
+     queue no longer holds (`Delivery::holds`). So a copy already put in
+     this session's outbox does not go either.
+- **Tests:** `a_newer_registration_cancels_a_waiting_withdrawal`
+  (`push.rs`), `a_newer_hint_cancels_a_waiting_withdrawal` (`grant.rs`),
+  `a_replaced_withdrawal_does_not_go` (`node.rs`).
+- **Revert check:** without the drop in `push_message_for`, the first
+  fails. Without the drop in `hint_message_for`, the second fails.
+  Without the check in `ready`, the third fails.
+
+### N3-2. A withdrawal could be pushed out of the delivery queue
+
+- **Verdict:** confirmed. Withdrawals shared the 256 places of texts and
+  the 32 MiB cap, and the contact had already left `given` or `told`.
+- **Fix:** `Delivery::track` never drops a withdrawal, by count or by
+  bytes. To keep this bounded, a newer withdrawal replaces an equal
+  older one for the same peer. So at most one push withdrawal and one
+  hint withdrawal wait per peer (both are a few bytes). Texts are still
+  dropped oldest first, as before.
+- **Test:** `a_withdrawal_is_never_pushed_out` (`delivery.rs`).
+- **Revert check:** the test fails if the count cap may drop a
+  withdrawal, if the byte cap may drop one, or if a newer copy does not
+  replace the older one.
+
+### N3-3. The holder check on receipt had no test of its own
+
+- **Fix:** `answers_count_only_for_the_endpoint_we_have_now` now also
+  asserts that `node.push().answers` holds nothing for the left-out
+  contact after its answer.
+- **Revert check:** removing only the `gets` check in `on_push_answer`
+  now fails that test.
+
+### N3-4. RING_TRADE: the count restarts, and "that mailbox"
+
+- **Fix:** the text now says "only the mailboxes you chose hold the
+  address", "Any contact of a chosen mailbox can ask it", "(only the
+  mailboxes you chose, if you chose any)", and "counted over any hour
+  while it keeps running (a restart starts its count again)".
+  `relay-node.md` says the same about the mailbox's count. Appendix R
+  already said it (*The budget*).
+- **Tests:** new `theRingTextSaysTheCountStartsAgainOnRestart`. Three
+  assertions in `theRingTextSaysWhoKeepsTheCap` and
+  `theRingTextSaysWhoCanAskInBothModes` named the old wording, which was
+  the bug. Each now asserts the new wording, and a new `assertFalse`
+  checks that the old wording is gone. No assertion was dropped.
+- **Revert check:** with the old `RING_TRADE`, those three tests fail.
+
+### N3-5. The narrowing toast said "the old one stops working" when unregistering failed
+
+- **Verdict:** confirmed. `renew` only logged a failure.
+- **Fix:** `renew` returns false if `UnifiedPush.unregister` or
+  `register` throws. `setMailboxes` reports `renewed` only when it worked,
+  and a new `renewFailed` when it was needed and failed. The toast for
+  that case says: the chosen mailboxes get the address now, a new one
+  couldn't be made, so the old one may still work; contacts left out are
+  told to forget it (those away when they next connect), and one that
+  keeps the rules stops using it within 30 days at most. It no longer
+  says that only the chosen mailboxes can wake the phone. Appendix R and
+  `relay-node.md` say the app reports this.
+- **Test:** `theToastSaysWhenTheOldAddressMayStillWork`
+  (`WakeSetupTest.kt`).
+- **Revert check:** against the old `WakeSetup.kt` the test does not
+  compile (no way to report the failure). The `renew` calls themselves
+  still need a device to run.
+
+### N3-6. `is_withdrawal` read a holder's answer as a withdrawal
+
+- **Fix:** `is_withdrawal` returns false when `PushAnswer::decode` gives
+  an answer.
+- **Test:** `an_answer_is_not_a_withdrawal` (`grant.rs`). It also checks
+  that an answer still decodes as an empty `PushReg`, so the test stays
+  meaningful, and that a real withdrawal is still one.
+- **Revert check:** without the answer check, the test fails.
+
+### Docs
+
+- Appendix C (*Acknowledgements*): withdrawals are never pushed out, at
+  most one of each kind waits, and a newer registration or hint drops it.
+- Appendix H (*Handing them out*) and Appendix R (*Who gets it*): a
+  withdrawal stops when the contact is given a hint or endpoint again,
+  and other messages never push it out.
+- Appendix R (the 30-day renewal) and `relay-node.md`: if renewing fails,
+  the old address may still work, and the app says so.
+- Appendix Q needed no change.
+
+No test was weakened or removed. Upstream defaults are unchanged.
