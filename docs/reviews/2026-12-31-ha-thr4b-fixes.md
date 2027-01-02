@@ -616,3 +616,31 @@ undone and what failed.
 - Appendix Q needed no change.
 
 No test was weakened or removed. Upstream defaults are unchanged.
+
+### Round 3 checks
+
+I ran these in a Linux container with CI's system packages and clang 21.
+I followed `scripts/pre-push` and `.github/workflows/ci.yml`, with
+`THRENODY_SKIP_ANDROID=1`, because there is no Android SDK or NDK here:
+
+- `cargo fmt --all --check`: clean.
+- All four clippy runs in `scripts/pre-push`, plus CI's run of
+  `threnody-ffi` and `threnody-desktop` without default features: no
+  warnings (`-D warnings`).
+- `cargo test --workspace --all-features --locked --no-fail-fast`: all
+  pass except the 11 tests in `threnody-net/tests/wireguard.rs`. They
+  fail binding `[::]:0` ("Address family not supported by protocol")
+  because this container has no IPv6. Round 2 hit the same failure.
+- `cargo test -p threnody-ffi --locked --no-fail-fast`: pass.
+- `crates/threnody-ffi/bindings.sh`: pass.
+- `cargo build -p threnody-cli -p threnody-ffi --locked` and
+  `cargo build -p threnody-cli --no-default-features --locked`: build.
+- `cargo audit`: no vulnerabilities. It gives 11 allowed warnings
+  (unmaintained or yanked crates), the same as before.
+- Kotlin unit tests: Gradle can't run them without the Android SDK. So,
+  as in round 2, `WakeSetupTest` ran outside Gradle. A script copied the
+  `WakeSetup` object and the `Push` text constants unchanged. They were
+  compiled with the Kotlin 2.0.21 compiler that Gradle ships and run
+  under JUnit 4.13.2: 19 of 19 pass. `MainActivity.kt` and
+  `Push.setMailboxes` were not compiled here. CI's Android job builds
+  them.
