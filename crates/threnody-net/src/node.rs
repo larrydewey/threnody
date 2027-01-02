@@ -3624,6 +3624,12 @@ fn ready(
     match (m, peer_acks) {
         (m @ AppMessage::Tracked { .. }, None) => Err(m),
         (AppMessage::Tracked { id, inner }, Some(acks)) => {
+            // A withdrawal a newer registration or hint replaced (N3-1):
+            // it may still sit in this session's queue, ahead of or behind
+            // the registration, but it no longer goes.
+            if crate::grant::is_withdrawal(&inner) && !shared.delivery(|d| d.holds(peer, id)) {
+                return Ok(None);
+            }
             let features = lock(&shared.peer_features).get(peer).copied();
             // A receipt as the switch and this session's `Hello` now allow.
             let inner = match *inner {
@@ -4111,6 +4117,22 @@ mod tests {
         let r = track(receipt(&[1], &[]));
         assert_eq!(ready(&node, &p, r.clone(), Some(true)), Ok(Some(r)));
         assert_eq!(node.unacked(&p), 1);
+    }
+
+    /// N3-1: a withdrawal dropped from the queue (a newer registration
+    /// replaced it) doesn't go, even from a session's queue it was already
+    /// put in.
+    #[test]
+    fn a_replaced_withdrawal_does_not_go() {
+        let (_dir, node) = test_node();
+        let shared = &node.shared;
+        let p = Identity::generate().public();
+        lock(&shared.peer_features).insert(p, FEATURES);
+        let empty = threnody_core::push::PushReg(None).encode().unwrap();
+        let w = shared.delivery(|d| d.track(&p, AppMessage::Push(empty), Tag::NONE));
+        assert_eq!(ready(&node, &p, w.clone(), Some(true)), Ok(Some(w.clone())));
+        shared.delivery(|d| d.drop_withdrawals(&p, |m| matches!(m, AppMessage::Push(_))));
+        assert_eq!(ready(&node, &p, w, Some(true)), Ok(None));
     }
 
     #[test]

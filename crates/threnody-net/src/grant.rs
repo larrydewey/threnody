@@ -459,11 +459,13 @@ impl GrantState {
 /// at each session until it is), wherever it is sent (N-2).
 pub(crate) fn is_withdrawal(m: &AppMessage) -> bool {
     match m {
+        // A holder's answer decodes as an empty `PushReg` too (N3-6).
         AppMessage::Push(b) => {
-            matches!(
-                threnody_core::push::PushReg::decode(b),
-                Ok(threnody_core::push::PushReg(None))
-            )
+            !matches!(threnody_core::push::PushAnswer::decode(b), Ok(Some(_)))
+                && matches!(
+                    threnody_core::push::PushReg::decode(b),
+                    Ok(threnody_core::push::PushReg(None))
+                )
         }
         AppMessage::Mailbox(b) => {
             matches!(MailboxMsg::decode(b), Ok(MailboxMsg::Hint { hint: None }))
@@ -970,6 +972,14 @@ impl Node {
         };
         if changed {
             self.persist_grants(&s);
+        }
+        drop(s);
+        // A withdrawal still waiting for `peer` is stale now: were it to
+        // arrive after this hint, `peer` would drop the hint (N3-1).
+        if hint.is_some() {
+            self.shared.delivery(|d| {
+                d.drop_withdrawals(peer, |m| matches!(m, AppMessage::Mailbox(_)));
+            });
         }
         MailboxMsg::Hint { hint }
             .encode()
@@ -1599,6 +1609,60 @@ mod tests {
         assert!(matches!(again.as_slice(), [AppMessage::Tracked { id: i, .. }] if i == id));
         l.shared.delivery(|d| d.acked(&c, &[*id]));
         assert!(l.shared.delivery(|d| d.resend(&c)).is_empty());
+    }
+
+    /// N3-1: a hint withdrawal still waiting when the contact is given a
+    /// hint again is dropped, so it can't land after the hint.
+    #[tokio::test]
+    async fn a_newer_hint_cancels_a_waiting_withdrawal() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = node(&dir, "l").await;
+        let (m, c) = (mutual(&l), mutual(&l));
+        l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c]))
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 1)), Some(false));
+        crate::node::lock(&l.shared.peer_features).insert(c, FEATURE_HINTS);
+        l.mailbox_setup_for(&c);
+        l.set_mailbox_hints(Some(m), HintAudience::Nobody).unwrap();
+        let out = l.mailbox_setup_for(&c);
+        let [AppMessage::Tracked { id, .. }] = out.as_slice() else {
+            panic!("the withdrawal is tracked: {out:?}");
+        };
+        // Chosen again before C acknowledged it, and the mailbox gives the
+        // new key that ending the old one asked for.
+        l.set_mailbox_hints(Some(m), HintAudience::Chosen(vec![c]))
+            .unwrap();
+        l.on_grant(m, Some(&grant_from(&m, 2)), Some(false));
+        let hint = l.mailbox_setup_for(&c);
+        assert!(matches!(hint.as_slice(), [AppMessage::Mailbox(_)]));
+        assert!(!is_withdrawal(&hint[0]));
+        assert!(
+            !l.shared.delivery(|d| d.holds(&c, *id)),
+            "the stale withdrawal no longer waits"
+        );
+        assert!(l.shared.delivery(|d| d.resend(&c)).iter().all(|m| match m {
+            AppMessage::Tracked { inner, .. } => !is_withdrawal(inner),
+            _ => true,
+        }));
+    }
+
+    /// N3-6: a holder's answer about our endpoint is not a withdrawal,
+    /// though it decodes as an empty `PushReg`.
+    #[test]
+    fn an_answer_is_not_a_withdrawal() {
+        use threnody_core::push::{PushAnswer, PushAnswerStatus, PushReg};
+        for status in [PushAnswerStatus::Taken, PushAnswerStatus::Refused] {
+            let b = PushAnswer {
+                status,
+                endpoint: [3; 16],
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(PushReg::decode(&b).unwrap(), PushReg(None));
+            assert!(!is_withdrawal(&AppMessage::Push(b)));
+        }
+        let empty = PushReg(None).encode().unwrap();
+        assert!(is_withdrawal(&AppMessage::Push(empty)));
     }
 
     /// H-1: blocking (or removing, or no longer approving) a contact that

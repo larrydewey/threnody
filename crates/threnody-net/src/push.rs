@@ -1010,6 +1010,15 @@ impl Node {
         if changed {
             self.persist_push(&s);
         }
+        drop(s);
+        // A withdrawal still waiting for `peer` is stale now: were it to
+        // arrive after this registration, `peer` would drop the endpoint
+        // (N3-1).
+        if reg.0.is_some() {
+            self.shared.delivery(|d| {
+                d.drop_withdrawals(peer, |m| matches!(m, AppMessage::Push(_)));
+            });
+        }
         reg.encode().ok().map(AppMessage::Push)
     }
 
@@ -1620,6 +1629,53 @@ mod tests {
         assert!(node.shared.delivery(|d| d.resend(&dest)).is_empty());
     }
 
+    /// N3-1: a withdrawal still waiting when the contact is given the
+    /// endpoint again is dropped, so it can't land after the registration
+    /// and make the contact forget it. The same holds for a withdrawal sent
+    /// to a contact connected now.
+    #[tokio::test]
+    async fn a_newer_registration_cancels_a_waiting_withdrawal() {
+        let (_dir, node, dest) = ringable();
+        let t = || PushTarget {
+            url: "https://push.example/up/me".into(),
+            keys: None,
+            dummies_per_day: 0,
+            expires_ms: 0,
+            ring: false,
+        };
+        node.set_push_target(Some(t())).unwrap();
+        node.push_setup_for(&dest).unwrap();
+        node.set_push_target(None).unwrap();
+        let Some(AppMessage::Tracked { id, .. }) = node.push_setup_for(&dest) else {
+            panic!("the withdrawal is tracked");
+        };
+        assert!(node.shared.delivery(|d| d.holds(&dest, id)));
+        // Push on again before the contact acknowledged it.
+        node.set_push_target(Some(t())).unwrap();
+        let reg = node.push_setup_for(&dest).unwrap();
+        assert!(matches!(reg, AppMessage::Push(ref b) if PushReg::decode(b).unwrap().0.is_some()));
+        assert!(
+            !node.shared.delivery(|d| d.holds(&dest, id)),
+            "the stale withdrawal no longer waits"
+        );
+        assert!(node.shared.delivery(|d| d.resend(&dest)).is_empty());
+        // Nothing else waiting for the contact is dropped.
+        let text = AppMessage::Text {
+            sent_ms: 0,
+            body: "hi".into(),
+            expires_in_s: None,
+            id: 1,
+            quote: None,
+            forwarded: false,
+            preview: None,
+            card: None,
+        };
+        node.shared
+            .delivery(|d| d.track(&dest, text, crate::delivery::Tag::NONE));
+        node.push_setup_for(&dest).unwrap();
+        assert_eq!(node.shared.delivery(|d| d.unacked(&dest)), 1);
+    }
+
     /// No endpoint, rings off, or not a contact: one answer, so a caller
     /// can't tell which.
     #[tokio::test]
@@ -1746,6 +1802,8 @@ mod tests {
         node.set_push_recipients(Some(vec![dest])).unwrap();
         node.on_push_answer(other, answer(PushAnswerStatus::Taken, url));
         assert_eq!(node.push_answers(), vec![(dest, true)]);
+        // N3-3: dropped on receipt, not only left out of the list.
+        assert!(!node.push().answers.contains_key(other.as_bytes()));
         // A new endpoint: nothing is confirmed until it is answered.
         node.set_push_recipients(None).unwrap();
         node.set_push_target(Some(t("https://push.example/up/new")))

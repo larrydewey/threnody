@@ -22,6 +22,8 @@ use threnody_core::message::{
 };
 use threnody_core::{AppMessage, PublicIdentity};
 
+use crate::grant::is_withdrawal;
+
 /// Unacknowledged messages kept per peer, and as many changes to
 /// conversations besides; the oldest of each are dropped first.
 pub const MAX_UNACKED: usize = 256;
@@ -260,22 +262,38 @@ impl Delivery {
         let len = m.encoded_len_hint();
         self.unacked_dirty |= len <= MAX_PERSISTED;
         let q = self.unacked.entry(*peer).or_default();
+        // A withdrawal of our endpoint or hint (N3-2) is never pushed out:
+        // the contact has left `given` or `told`, so it would never be told
+        // again. It is tiny, and one of each kind is held at most: a newer
+        // copy replaces an older one.
+        let withdrawal = is_withdrawal(&m);
+        if withdrawal {
+            q.retain(|(_, held, ..)| *held != m);
+        }
         // Changes (deletions, edits, reactions, pins, lists) and other
         // messages each have MAX_UNACKED places, so a run of changes for a
         // device that is away can't push out the texts held for it.
         let change = is_change(&m);
         q.push_back((id, m.clone(), len, tag));
         let mut bytes: usize = q.iter().map(|(_, _, l, _)| l).sum();
-        while q.iter().filter(|(_, m, ..)| is_change(m) == change).count() > MAX_UNACKED {
-            let Some(i) = q.iter().position(|(_, m, ..)| is_change(m) == change) else {
+        let evictable = |m: &AppMessage| is_change(m) == change && !is_withdrawal(m);
+        while !withdrawal && q.iter().filter(|(_, m, ..)| evictable(m)).count() > MAX_UNACKED {
+            let Some(i) = q.iter().position(|(_, m, ..)| evictable(m)) else {
                 break;
             };
             if let Some((_, _, l, _)) = q.remove(i) {
                 bytes -= l;
             }
         }
-        while bytes > MAX_UNACKED_BYTES && q.len() > 1 {
-            if let Some((_, _, l, _)) = q.pop_front() {
+        while bytes > MAX_UNACKED_BYTES {
+            let Some(i) = q
+                .iter()
+                .take(q.len() - 1)
+                .position(|(_, m, ..)| !is_withdrawal(m))
+            else {
+                break;
+            };
+            if let Some((_, _, l, _)) = q.remove(i) {
                 bytes -= l;
             }
         }
@@ -283,6 +301,19 @@ impl Delivery {
             id,
             inner: Box::new(m),
         }
+    }
+
+    /// Whether the message `id` still waits for `peer`'s acknowledgement.
+    pub fn holds(&self, peer: &PublicIdentity, id: u64) -> bool {
+        self.unacked
+            .get(peer)
+            .is_some_and(|q| q.iter().any(|(x, ..)| *x == id))
+    }
+
+    /// Stops sending `peer` the withdrawals `kind` picks out: a newer
+    /// registration or hint has replaced them (N3-1).
+    pub fn drop_withdrawals(&mut self, peer: &PublicIdentity, kind: impl Fn(&AppMessage) -> bool) {
+        self.rewrite(|p, m| (p == peer && kind(m) && is_withdrawal(m)).then_some(None));
     }
 
     /// Everything still unacknowledged for `peer`, to send again.
@@ -584,6 +615,32 @@ mod tests {
             preview: None,
             card: None,
         }
+    }
+
+    /// N3-2: a withdrawal is never pushed out, by texts or by bytes, and
+    /// a newer copy replaces an older one.
+    #[test]
+    fn a_withdrawal_is_never_pushed_out() {
+        let p = Identity::generate().public();
+        let mut d = Delivery::default();
+        let w = AppMessage::Push(threnody_core::push::PushReg(None).encode().unwrap());
+        let AppMessage::Tracked { id: old, .. } = d.track(&p, w.clone(), Tag::NONE) else {
+            panic!()
+        };
+        let AppMessage::Tracked { id, .. } = d.track(&p, w, Tag::NONE) else {
+            panic!()
+        };
+        assert!(!d.holds(&p, old), "one withdrawal of a kind");
+        for i in 0..MAX_UNACKED + 10 {
+            d.track(&p, text(&i.to_string()), Tag::NONE);
+        }
+        assert!(d.holds(&p, id), "not pushed out by texts");
+        let big = "x".repeat(MAX_UNACKED_BYTES / 4);
+        for _ in 0..6 {
+            d.track(&p, text(&big), Tag::NONE);
+        }
+        assert!(d.holds(&p, id), "not pushed out by bytes");
+        assert_eq!(d.unacked(&p), 1 + 3, "the texts still go, oldest first");
     }
 
     #[test]
