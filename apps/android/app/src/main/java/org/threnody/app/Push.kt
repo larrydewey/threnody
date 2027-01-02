@@ -82,13 +82,14 @@ object Push {
         "blurred and a call follows. The mailbox that wakes the phone learns that someone is calling you, " +
         "and when; a household member who calls through their own connection to it also shows it who is " +
         "calling. A device that holds this phone's wake-up address wakes it for a call when any of its own " +
-        "contacts asks. If you chose a mailbox under \u201cWho can wake this phone\u201d, only that mailbox " +
-        "holds the address. Any contact of that mailbox can ask it to wake this phone for a call, not only " +
-        "your own contacts. If you didn't choose one, every approved contact of yours holds the address, so " +
-        "any contact of any of them can ask. Contacts you gave a mailbox hint can ask that mailbox too. Each " +
-        "contact that holds this phone's wake-up address (only your mailbox, if you chose one), if it keeps " +
-        "the rules, wakes it for calls at most 12 times an hour, and at most 20 times an hour for everything " +
-        "together, counted over any hour. Turning this off reaches each of them when it next connects. " +
+        "contacts asks. If you chose mailboxes under \u201cWho can wake this phone\u201d, only the mailboxes " +
+        "you chose hold the address. Any contact of a chosen mailbox can ask it to wake this phone for a call, " +
+        "not only your own contacts. If you didn't choose one, every approved contact of yours holds the " +
+        "address, so any contact of any of them can ask. Contacts you gave a mailbox hint can ask that mailbox " +
+        "too. Each contact that holds this phone's wake-up address (only the mailboxes you chose, if you chose " +
+        "any), if it keeps the rules, wakes it for calls at most 12 times an hour, and at most 20 times an hour " +
+        "for everything together, counted over any hour while it keeps running (a restart starts its count " +
+        "again). Turning this off reaches each of them when it next connects. " +
         "Without this, a call to this phone while it sleeps fails."
 
     /**
@@ -203,14 +204,17 @@ object Push {
         }.apply()
         return try {
             node.setPushMailboxes(after)
-            val renewed = WakeSetup.renews(before, after, enabled(ctx), prefs(ctx).getString(URL, null) != null)
-            if (renewed) {
+            val renews = WakeSetup.renews(before, after, enabled(ctx), prefs(ctx).getString(URL, null) != null)
+            // Whether the distributor dropped the old endpoint and was asked for a new one (N3-5).
+            val ok = if (renews) {
                 Threnody.say("* push: a new endpoint, so contacts left out can't use the old one")
                 renew(ctx)
+            } else {
+                true
             }
             // An endpoint refused before may be taken now.
             apply(ctx, node)
-            WakeSetup.MailboxesResult(null, renewed)
+            WakeSetup.MailboxesResult(null, renewed = renews && ok, renewFailed = renews && !ok)
         } catch (e: Exception) {
             prefs(ctx).edit().apply {
                 if (before == null) remove(MAILBOXES) else putStringSet(MAILBOXES, before.toSet())
@@ -380,14 +384,18 @@ object Push {
     /**
      * Forgets the endpoint and registers again, so the distributor drops
      * the old one and gives a new one ([onEndpoint] hands it to the node).
+     * Returns false if either call failed: the old endpoint may then still
+     * work at the push server.
      */
-    private fun renew(ctx: Context) {
+    private fun renew(ctx: Context): Boolean {
         prefs(ctx).edit().remove(URL).remove(KEY).remove(AUTH).remove(TOOK).remove(REFUSED_BY).apply()
-        try {
+        return try {
             UnifiedPush.unregister(ctx, INSTANCE)
             UnifiedPush.register(ctx, INSTANCE, "Threnody wake-ups")
+            true
         } catch (e: Exception) {
             Threnody.say("! push rotate: ${e.message}")
+            false
         }
     }
 

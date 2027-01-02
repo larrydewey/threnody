@@ -1740,7 +1740,7 @@ class MainActivity : Activity() {
 
     private fun applyPushMailboxes(n: uniffi.threnody_ffi.ThrenodyNode, pick: List<String>?) {
         Threading.background {
-            val (refused, renewed) = Push.setMailboxes(this, n, pick)
+            val (refused, renewed, renewFailed) = Push.setMailboxes(this, n, pick)
             runOnUiThread {
                 // Household builds: with the household's mailbox chosen,
                 // push is the default, offered here with what it gives up.
@@ -1754,7 +1754,13 @@ class MainActivity : Activity() {
                 if (refused == null) wakeSetup()
                 Toast.makeText(
                     this,
-                    WakeSetup.mailboxesSaved(refused, chosen = pick != null, pushOn = Push.enabled(this), renewed = renewed),
+                    WakeSetup.mailboxesSaved(
+                        refused,
+                        chosen = pick != null,
+                        pushOn = Push.enabled(this),
+                        renewed = renewed,
+                        renewFailed = renewFailed,
+                    ),
                     Toast.LENGTH_LONG,
                 ).show()
             }

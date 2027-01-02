@@ -92,15 +92,28 @@ object WakeSetup {
     fun renews(before: List<String>?, after: List<String>?, pushOn: Boolean, hasAddress: Boolean): Boolean =
         narrows(before, after) && pushOn && hasAddress
 
-    /** What [Push.setMailboxes] did: the node's refusal, if any, and whether a new address was asked for. */
-    data class MailboxesResult(val refused: String?, val renewed: Boolean)
+    /**
+     * What [Push.setMailboxes] did: the node's refusal, if any; whether the
+     * old address was dropped and a new one asked for; and whether that was
+     * needed but failed (N3-5).
+     */
+    data class MailboxesResult(val refused: String?, val renewed: Boolean, val renewFailed: Boolean = false)
 
     /** What the choice under "Who can wake this phone" did, said once it is made. */
-    fun mailboxesSaved(refused: String?, chosen: Boolean, pushOn: Boolean, renewed: Boolean): String = when {
+    fun mailboxesSaved(
+        refused: String?,
+        chosen: Boolean,
+        pushOn: Boolean,
+        renewed: Boolean,
+        renewFailed: Boolean = false,
+    ): String = when {
         refused != null -> "Not changed: $refused"
         !pushOn && chosen -> "Saved. Once push is on, only the chosen mailboxes can wake this phone"
         !pushOn -> "Saved. Once push is on, every approved contact holding a message for you can wake this phone"
         !chosen -> "Every approved contact can wake this phone"
+        renewFailed -> "Only the chosen mailboxes get the wake-up address now. A new address couldn't be made, so " +
+            "the old one may still work. Contacts left out are told to forget it, those away when they next " +
+            "connect; one that keeps the rules stops using it within 30 days at most"
         renewed -> "Only the chosen mailboxes can wake this phone. It gets a new wake-up address, and the old " +
             "one stops working; other contacts' messages wait until it next connects"
         else -> "Only the chosen mailboxes can wake this phone; other contacts' messages wait until it next connects"

@@ -65,12 +65,15 @@ class WakeSetupTest {
     fun theRingTextSaysWhoKeepsTheCap() {
         val t = Push.RING_TRADE
         assertTrue(t.contains("Each contact that holds this phone's wake-up address"))
-        assertTrue(t.contains("only your mailbox, if you chose one"))
+        // N3-4: several mailboxes can be chosen.
+        assertTrue(t.contains("only the mailboxes you chose, if you chose any"))
+        assertFalse(t.contains("only your mailbox, if you chose one"))
         assertTrue(t.contains("at most 12 times an hour"))
         assertTrue(t.contains("at most 20 times an hour for everything together"))
         assertFalse(t.contains("Calls can still wake this phone at most 20 times an hour"))
         // M-1: any contact of the mailbox may ask it to ring.
-        assertTrue(t.contains("Any contact of that mailbox can ask it to wake this phone"))
+        assertTrue(t.contains("Any contact of a chosen mailbox can ask it to wake this phone"))
+        assertFalse(t.contains("Any contact of that mailbox"))
         // L-1: turning it off reaches holders as they next connect.
         assertTrue(t.contains("Turning this off reaches each of them when it next connects"))
         assertTrue(WakeSetup.RING_OFF.contains("connected again"))
@@ -116,7 +119,9 @@ class WakeSetupTest {
     fun theRingTextSaysWhoCanAskInBothModes() {
         val t = Push.RING_TRADE
         assertTrue(t.contains("wakes it for a call when any of its own contacts asks"))
-        assertTrue(t.contains("If you chose a mailbox under \u201cWho can wake this phone\u201d, only that mailbox holds the address"))
+        // N3-4: "the mailboxes you chose", since several can be chosen.
+        assertTrue(t.contains("If you chose mailboxes under \u201cWho can wake this phone\u201d, only the mailboxes you chose hold the address"))
+        assertFalse(t.contains("only that mailbox"))
         assertTrue(t.contains("If you didn't choose one, every approved contact of yours holds the address, so any contact of any of them can ask"))
         assertTrue(t.contains("Contacts you gave a mailbox hint can ask that mailbox too"))
         assertTrue(t.contains("if it keeps the rules"))
@@ -141,6 +146,25 @@ class WakeSetupTest {
         val none = WakeSetup.mailboxesSaved(null, chosen = true, pushOn = true, renewed = false)
         assertFalse(none.contains("new wake-up address"))
         assertTrue(none.startsWith("Only the chosen mailboxes can wake this phone"))
+    }
+
+    /** N3-4: the holder's count starts again when it restarts, and the text says so. */
+    @Test
+    fun theRingTextSaysTheCountStartsAgainOnRestart() {
+        val t = Push.RING_TRADE
+        assertTrue(t.contains("counted over any hour while it keeps running (a restart starts its count again)"))
+    }
+
+    /** N3-5: when the old address couldn't be dropped, the toast doesn't say it stops working. */
+    @Test
+    fun theToastSaysWhenTheOldAddressMayStillWork() {
+        val failed = WakeSetup.mailboxesSaved(null, chosen = true, pushOn = true, renewed = false, renewFailed = true)
+        assertFalse(failed.contains("stops working"))
+        assertFalse(failed.contains("can wake this phone"))
+        assertTrue(failed.contains("A new address couldn't be made, so the old one may still work"))
+        assertTrue(failed.contains("within 30 days at most"))
+        // A refusal still comes first.
+        assertEquals("Not changed: no", WakeSetup.mailboxesSaved("no", chosen = true, pushOn = true, renewed = false, renewFailed = true))
     }
 
     /** L-10: the hint question comes again for another mailbox. */
